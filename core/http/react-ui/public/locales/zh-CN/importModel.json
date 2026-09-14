@@ -115,7 +115,7 @@
       "title": "本机"
     },
     "oci": {
-      "title": "OCI registry"
+      "title": "OCI 镜像仓库"
     },
     "ollama": {
       "title": "Ollama"

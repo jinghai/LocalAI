@@ -7,17 +7,17 @@
   "resourceGpu": "GPU",
   "resourceRam": "RAM",
   "greeting": {
-    "morning": "Good morning",
-    "afternoon": "Good afternoon",
-    "evening": "Good evening",
-    "night": "Working late"
+    "morning": "早上好",
+    "afternoon": "下午好",
+    "evening": "晚上好",
+    "night": "夜深了还在忙"
   },
   "statusLine": {
-    "modelsLoaded_one": "{{count}} model loaded",
-    "modelsLoaded_other": "{{count}} models loaded",
-    "noModelsLoaded": "No models loaded",
-    "nodes_one": "{{count}} node",
-    "nodes_other": "{{count}} nodes",
+    "modelsLoaded_one": "已加载 {{count}} 个模型",
+    "modelsLoaded_other": "已加载 {{count}} 个模型",
+    "noModelsLoaded": "未加载任何模型",
+    "nodes_one": "{{count}} 个节点",
+    "nodes_other": "{{count}} 个节点",
     "loadedLabel": "Loaded",
     "nodesLabel": "Nodes"
   },
@@ -80,6 +80,21 @@
     "noModelsTitle": "暂无可用模型",
     "noModelsBody": "尚未安装模型。请联系您的管理员设置模型，以便开始聊天。"
   },
+  "starters": {
+    "title": "为你的硬件推荐",
+    "tier": {
+      "cpu": "纯 CPU",
+      "gpu-small": "GPU",
+      "gpu-mid": "GPU",
+      "gpu-large": "GPU"
+    },
+    "cpuNote": "未检测到 GPU——这些小模型在 CPU 上也能保持流畅。",
+    "gpuNote": "按你的可用显存挑选,并为上下文留出余量。",
+    "install": "安装",
+    "installing": "安装中",
+    "installStarted": "正在安装 {{model}}…",
+    "installFailed": "安装失败:{{message}}"
+  },
   "connect": {
     "title": "一个端点，所有 API",
     "subtitle": "LocalAI 提供自己的完整 API——图像与视频生成、深度、目标检测、重排序、音频、人脸与声音识别，以及通过 WebRTC 和 WebSocket 的实时语音。在此之上，即插即用的兼容层让任何为 OpenAI、Anthropic、Ollama 或 OpenAI Responses 构建的应用无需改动即可使用。",
@@ -88,17 +103,17 @@
     "apiReference": "完整 API 参考",
     "copy": "复制",
     "copied": "已复制",
-    "browse": "Browse the API",
-    "hide": "Hide endpoints",
+    "browse": "浏览 API",
+    "hide": "收起端点",
     "dismiss": "Dismiss"
   },
   "jump": {
-    "heading": "Jump back in",
+    "heading": "继续上次",
     "models": "Models",
-    "modelsSummary": "Explore, install, and manage models",
+    "modelsSummary": "浏览、安装和管理模型",
     "create": "Create",
-    "createSummary": "Open a chat, image or voice session",
+    "createSummary": "打开聊天、图像或语音会话",
     "operate": "Operate",
-    "operateSummary": "{{models}} models configured · nodes, activity and traces"
+    "operateSummary": "已配置 {{models}} 个模型 · 节点、动态与追踪"
   }
 }

@@ -33,6 +33,8 @@
     "title": "聊天设置",
     "manageMode": "管理模式",
     "manageModeDesc": "允许此聊天通过与 LocalAI 对话来安装模型、切换后端和编辑配置。",
+    "focusMode": "专注模式",
+    "focusModeDesc": "对话进行时收起侧栏并精简顶栏。按 Esc 可临时恢复完整布局;关闭此项则始终保留完整布局。",
     "systemPrompt": "系统提示",
     "systemPromptPlaceholder": "你是一个有用的助手...",
     "temperature": "温度",
@@ -76,11 +78,20 @@
     "save": "保存",
     "cancel": "取消",
     "regenerate": "重新生成",
-    "jumpToLatest": "Jump to latest"
+    "branch": "从这里分叉",
+    "jumpToLatest": "跳到最新"
   },
   "streaming": {
     "transferring": "正在传输模型...",
-    "transferringTo": "正在传输模型到 {{node}}..."
+    "transferringTo": "正在传输模型到 {{node}}...",
+    "onNode": "于 {{node}}",
+    "eta": "剩余约 {{value}}",
+    "modelState": {
+      "pending": "正在准备加载模型…",
+      "installing": "正在安装后端…",
+      "staging": "正在就位模型文件…",
+      "loading": "正在加载模型…"
+    }
   },
   "tokens": {
     "perSec": "{{count}} tok/s",
@@ -90,6 +101,7 @@
   "input": {
     "placeholder": "消息...",
     "attachFile": "附加文件",
+    "send": "发送消息",
     "stopGenerating": "停止生成",
     "canvasTitle": "Canvas — 将代码块和媒体提取到侧边栏以便预览、复制和下载",
     "canvasLabel": "Canvas",
@@ -103,7 +115,9 @@
   "toasts": {
     "selectModel": "请选择一个模型",
     "copied": "已复制到剪贴板",
-    "copyFailed": "无法复制到剪贴板"
+    "copyFailed": "无法复制到剪贴板",
+    "chatCopied": "对话已复制到剪贴板",
+    "forked": "已创建新对话"
   },
   "menu": {
     "trigger": "聊天",
@@ -113,6 +127,8 @@
     "noMatch": "没有对话匹配您的搜索",
     "noConversations": "暂无对话",
     "rename": "重命名",
+    "duplicate": "复制对话",
+    "copyChat": "复制对话内容",
     "exportMarkdown": "导出为 Markdown",
     "deleteChat": "删除聊天",
     "newChat": "新对话",

@@ -2,7 +2,7 @@
   "title": "智能体",
   "subtitle": "管理自主 AI 智能体",
   "actions": {
-    "agentHub": "Agent Hub",
+    "agentHub": "Agent 中心",
     "import": "导入",
     "createAgent": "创建智能体",
     "edit": "编辑",
