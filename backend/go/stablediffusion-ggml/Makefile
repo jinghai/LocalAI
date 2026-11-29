@@ -66,7 +66,7 @@ ifeq ($(BUILD_TYPE),sycl_f32)
 endif
 
 sources/stablediffusion-ggml.cpp:
-	git clone --recursive $(STABLEDIFFUSION_GGML_REPO) sources/stablediffusion-ggml.cpp && \
+	@test -d $@/.git && echo "[skip] sources already present" || (git clone --recursive $(STABLEDIFFUSION_GGML_REPO) $@) && \
 	cd sources/stablediffusion-ggml.cpp && \
 	git checkout $(STABLEDIFFUSION_GGML_VERSION) && \
 	git submodule update --init --recursive --depth 1 --single-branch
