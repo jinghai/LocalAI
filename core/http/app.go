@@ -17,9 +17,11 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
 
+	"github.com/mudler/LocalAI/pkg/clientip"
 	"github.com/mudler/LocalAI/pkg/model"
 
 	corebackend "github.com/mudler/LocalAI/core/backend"
+	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/http/auth"
 	"github.com/mudler/LocalAI/core/http/endpoints/localai"
 
@@ -27,13 +29,16 @@ import (
 	"github.com/mudler/LocalAI/core/http/routes"
 
 	"github.com/mudler/LocalAI/core/application"
+	clusterep "github.com/mudler/LocalAI/core/http/endpoints/cluster"
 	"github.com/mudler/LocalAI/core/schema"
+	"github.com/mudler/LocalAI/core/services/cluster"
 	"github.com/mudler/LocalAI/core/services/distributed"
 	"github.com/mudler/LocalAI/core/services/finetune"
 	"github.com/mudler/LocalAI/core/services/galleryop"
 	"github.com/mudler/LocalAI/core/services/messaging"
 	"github.com/mudler/LocalAI/core/services/nodes"
 	"github.com/mudler/LocalAI/core/services/quantization"
+	"github.com/mudler/LocalAI/core/services/tunnel"
 
 	"github.com/mudler/xlog"
 )
@@ -62,6 +67,37 @@ func defaultBodyLimitSkipper(c echo.Context) bool {
 	return c.Request().Method == http.MethodPost && c.Path() == "/3d/remesh"
 }
 
+// bodyLimitSkipper skips the general body limit for the routes that bring
+// their own. The upload of the Files page and a chat message with attachments
+// are two of them unless the operator set --upload-limit: then that value
+// wins, lower or higher. Without it the workspace limits each file to its own
+// cap, and the message handler limits the whole message, while they read the
+// body.
+func bodyLimitSkipper(cfg *config.ApplicationConfig) func(echo.Context) bool {
+	return func(c echo.Context) bool {
+		if defaultBodyLimitSkipper(c) {
+			return true
+		}
+		if cfg.UploadLimitSet() {
+			return false
+		}
+		r := c.Request()
+		switch {
+		case r.Method == http.MethodPut && c.Path() == "/api/chats/files/content":
+			return true
+		case r.Method == http.MethodPost && c.Path() == "/api/addons/files":
+			// An add-on zip streams to the owner in chunks, which enforces
+			// the add-on size limit while it receives.
+			return true
+		case r.Method == http.MethodPost && c.Path() == "/api/chats/:id/messages":
+			// Only the multipart form carries files; a JSON message keeps the
+			// general limit.
+			return strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data")
+		}
+		return false
+	}
+}
+
 // applyModelLoadCooldown maps a ModelLoadCooldownError anywhere in err's chain
 // to HTTP 503 with a Retry-After header (whole seconds, floor 1), so a client
 // polling a model whose load recently failed backs off instead of triggering a
@@ -76,6 +112,41 @@ func applyModelLoadCooldown(err error, code int, c echo.Context) int {
 		secs = 1
 	}
 	c.Response().Header().Set("Retry-After", strconv.Itoa(secs))
+	c.Response().Header().Set(model.LoadFailedHeader, "true")
+	if coolErr.BackendMissing {
+		c.Response().Header().Set(model.LoadCauseHeader, model.LoadCauseBackendMissing)
+	}
+	if coolErr.OutdatedBackend != "" {
+		c.Response().Header().Set(model.LoadCauseHeader, model.LoadCauseBackendOutdated)
+		c.Response().Header().Set(model.LoadBackendHeader, coolErr.OutdatedBackend)
+	}
+	return http.StatusServiceUnavailable
+}
+
+// modelUpgradeRetryAfter is the Retry-After of a load refused while the model
+// is upgraded: the switch of the files takes seconds, not minutes.
+const modelUpgradeRetryAfter = "10"
+
+// applyModelLoadsBlocked maps a load refused during a model upgrade to 503 with
+// a Retry-After header: the model comes back once its files are switched.
+func applyModelLoadsBlocked(err error, code int, c echo.Context) int {
+	var blocked *model.ModelLoadsBlockedError
+	if !errors.As(err, &blocked) {
+		return code
+	}
+	c.Response().Header().Set("Retry-After", modelUpgradeRetryAfter)
+	return http.StatusServiceUnavailable
+}
+
+// applyModelSwapDisabled maps a load refused because model swap is off and no
+// room is free to 503 with a Retry-After header (whole seconds, floor 1).
+func applyModelSwapDisabled(err error, code int, c echo.Context) int {
+	var swapErr *model.ModelSwapDisabledError
+	if !errors.As(err, &swapErr) {
+		return code
+	}
+	secs := max(int(math.Ceil(swapErr.RetryAfter.Seconds())), 1)
+	c.Response().Header().Set("Retry-After", strconv.Itoa(secs))
 	return http.StatusServiceUnavailable
 }
 
@@ -85,7 +156,29 @@ func applyBackendAdmission(err error, code int, c echo.Context) int {
 		return code
 	}
 	c.Response().Header().Set("Retry-After", strconv.Itoa(int(capacityErr.RetryAfter.Seconds())))
-	return http.StatusServiceUnavailable
+	return http.StatusTooManyRequests
+}
+
+// noAvailableNodesRetryAfter is the Retry-After of a request that found no
+// node for its model. Failover, a node that recovers, or the reconciler can
+// change that within seconds, so the client is told to come back soon.
+const noAvailableNodesRetryAfter = "10"
+
+// applyNoAvailableNodes maps scheduler "no available nodes" errors to 503 with
+// a Retry-After header. When the cluster has no healthy node to serve a model
+// (all are full, no node has enough free memory, a node selector excludes
+// every candidate, the model's scheduling rule cannot be read, or eviction
+// could not free a slot) the request is retryable, not a server bug. Without
+// this the error fell through to 500, which tells clients something is broken
+// when they just need to wait for a node.
+func applyNoAvailableNodes(err error, code int, c echo.Context) int {
+	if errors.Is(err, nodes.ErrNoAvailableNodes) {
+		if c.Response().Header().Get("Retry-After") == "" {
+			c.Response().Header().Set("Retry-After", noAvailableNodesRetryAfter)
+		}
+		return http.StatusServiceUnavailable
+	}
+	return code
 }
 
 // respondModelLoading answers a request whose model is still cold-loading with
@@ -172,8 +265,6 @@ func setModelLoadingRetryAfter(loadErr *nodes.ModelLoadingError, c echo.Context)
 // @tag.description Prometheus metrics, backend status, system information
 // @tag.name mcp
 // @tag.description Model Context Protocol — tool-augmented chat with MCP servers
-// @tag.name agent-jobs
-// @tag.description Agent task and job management
 // @tag.name p2p
 // @tag.description Peer-to-peer networking nodes and tokens
 // @tag.name rerank
@@ -184,13 +275,20 @@ func setModelLoadingRetryAfter(loadErr *nodes.ModelLoadingError, c echo.Context)
 func API(application *application.Application) (*echo.Echo, error) {
 	e := echo.New()
 
-	// Set body limit
-	if application.ApplicationConfig().UploadLimitMB > 0 {
-		e.Use(middleware.BodyLimitWithConfig(middleware.BodyLimitConfig{
-			Limit:   fmt.Sprintf("%dM", application.ApplicationConfig().UploadLimitMB),
-			Skipper: defaultBodyLimitSkipper,
-		}))
+	// One resolver decides the client address for every consumer (access log,
+	// login throttling, traces). Without an IPExtractor echo's RealIP trusts
+	// X-Forwarded-For and X-Real-Ip from anyone.
+	clientAddrs, err := clientip.Parse(application.ApplicationConfig().TrustedProxies)
+	if err != nil {
+		return nil, fmt.Errorf("invalid --trusted-proxies: %w", err)
 	}
+	e.IPExtractor = clientAddrs.Extractor()
+
+	// Set body limit
+	e.Use(middleware.BodyLimitWithConfig(middleware.BodyLimitConfig{
+		Limit:   fmt.Sprintf("%dM", application.ApplicationConfig().GeneralUploadLimitMB()),
+		Skipper: bodyLimitSkipper(application.ApplicationConfig()),
+	}))
 
 	// SPA fallback handler, set later when React UI is available
 	var spaFallback func(echo.Context) error
@@ -207,7 +305,10 @@ func API(application *application.Application) (*echo.Echo, error) {
 				code = he.Code
 			}
 			code = applyModelLoadCooldown(err, code, c)
+			code = applyModelLoadsBlocked(err, code, c)
+			code = applyModelSwapDisabled(err, code, c)
 			code = applyBackendAdmission(err, code, c)
+			code = applyNoAvailableNodes(err, code, c)
 
 			// Handle 404 errors: serve React SPA for HTML requests, JSON otherwise
 			if code == http.StatusNotFound {
@@ -224,8 +325,13 @@ func API(application *application.Application) (*echo.Echo, error) {
 			}
 
 			// Send custom error page
+			errType := ""
+			var capErr *corebackend.BackendAdmissionError
+			if errors.As(err, &capErr) {
+				errType = "rate_limit_error"
+			}
 			c.JSON(code, schema.ErrorResponse{
-				Error: &schema.APIError{Message: err.Error(), Code: code},
+				Error: &schema.APIError{Message: err.Error(), Code: code, Type: errType},
 			})
 		}
 	} else {
@@ -236,20 +342,25 @@ func API(application *application.Application) (*echo.Echo, error) {
 				code = he.Code
 			}
 			code = applyModelLoadCooldown(err, code, c)
+			code = applyModelLoadsBlocked(err, code, c)
+			code = applyModelSwapDisabled(err, code, c)
 			code = applyBackendAdmission(err, code, c)
 			// Opaque errors deliberately withhold the body, so a still-loading
 			// model gets the status and Retry-After but no progress detail.
 			code = applyModelLoading(err, code, c)
+			code = applyNoAvailableNodes(err, code, c)
 			c.NoContent(code)
 		}
 	}
 
-	// Set renderer
-	e.Renderer = renderEngine()
-
 	// Hide banner
 	e.HideBanner = true
 	e.HidePort = true
+
+	// StripPathPrefix, BaseURL and the prefix redirects believe
+	// X-Forwarded-Proto/Host/Prefix only from a trusted peer, so the resolver
+	// must be in the context before them.
+	e.Pre(httpMiddleware.TrustedProxies(clientAddrs))
 
 	// Middleware - StripPathPrefix must be registered early as it uses Rewrite which runs before routing
 	e.Pre(httpMiddleware.StripPathPrefix())
@@ -290,45 +401,7 @@ func API(application *application.Application) (*echo.Echo, error) {
 	}
 
 	// Custom logger middleware using xlog
-	e.Use(func(next echo.HandlerFunc) echo.HandlerFunc {
-		return func(c echo.Context) error {
-			req := c.Request()
-			res := c.Response()
-			err := next(c)
-
-			// Echo's central HTTPErrorHandler runs *after* this middleware
-			// returns, so res.Status still reads the default 200 here when a
-			// handler returned an error without writing a response. Mirror
-			// echo.DefaultHTTPErrorHandler's status derivation so the access
-			// log reflects the status the client actually receives — without
-			// this, every silent handler error logs as 200.
-			status := res.Status
-			if err != nil && !res.Committed {
-				status = http.StatusInternalServerError
-				var he *echo.HTTPError
-				if errors.As(err, &he) {
-					status = he.Code
-				}
-			}
-
-			// Fix for #7989: Reduce log verbosity of Web UI polling, resources API, and health checks
-			// These paths are logged at DEBUG level (hidden by default) instead of INFO.
-			isQuietPath := false
-			for _, path := range quietPaths {
-				if req.URL.Path == path {
-					isQuietPath = true
-					break
-				}
-			}
-
-			if isQuietPath && status == 200 {
-				xlog.Debug("HTTP request", "method", req.Method, "path", req.URL.Path, "status", status)
-			} else {
-				xlog.Info("HTTP request", "method", req.Method, "path", req.URL.Path, "status", status)
-			}
-			return err
-		}
-	})
+	e.Use(accessLog(application.ApplicationConfig().LogClient, clientAddrs))
 
 	// Recover middleware
 	if !application.ApplicationConfig().Debug {
@@ -350,11 +423,12 @@ func API(application *application.Application) (*echo.Echo, error) {
 	}
 
 	// Health Checks should always be exempt from auth, so register these first
-	routes.HealthRoutes(e, application.Ready)
+	routes.HealthRoutes(e, routes.Readiness{Ready: application.Ready, Draining: application.Draining, Unavailable: application.Unavailable})
 
 	// Build auth middleware: use the new auth.Middleware when auth is enabled or
 	// as a unified replacement for the legacy key-auth middleware.
-	authMiddleware := auth.Middleware(application.AuthDB(), application.ApplicationConfig())
+	authMiddleware := auth.WithWebSocketTickets(application.WebSocketTickets(),
+		auth.Middleware(application.AuthDB(), application.ApplicationConfig()))
 
 	// Favicon handler
 	e.GET("/favicon.svg", func(c echo.Context) error {
@@ -364,6 +438,16 @@ func API(application *application.Application) (*echo.Echo, error) {
 		}
 		c.Response().Header().Set("Content-Type", "image/svg+xml")
 		return c.Blob(http.StatusOK, "image/svg+xml", data)
+	})
+
+	// iOS draws the home-screen icon from an apple-touch-icon PNG and ignores
+	// the SVG favicon, so it falls back to the first letter of the page title.
+	e.GET("/apple-touch-icon.png", func(c echo.Context) error {
+		data, err := embedDirStatic.ReadFile("static/apple-touch-icon.png")
+		if err != nil {
+			return c.NoContent(http.StatusNotFound)
+		}
+		return c.Blob(http.StatusOK, "image/png", data)
 	})
 
 	// Static files - use fs.Sub to create a filesystem rooted at "static"
@@ -405,10 +489,16 @@ func API(application *application.Application) (*echo.Echo, error) {
 	// the role of the exempt-path logic inside the middleware.
 	e.Use(authMiddleware)
 
+	// The incognito level of a web UI request: after auth, which it reads, and
+	// before every route middleware that keeps something (traces, usage).
+	e.Use(httpMiddleware.Incognito(application.ApplicationConfig(), application.AuthDB() != nil))
+
 	// Feature and model access control (after auth middleware, before routes)
 	if application.AuthDB() != nil {
 		e.Use(auth.RequireRouteFeature(application.AuthDB()))
 		e.Use(auth.RequireModelAccess(application.AuthDB()))
+		// A client key names a model of its own list, on every request.
+		e.Use(auth.RequireClientModels(application.ModelConfigLoader().ClientModelProblem))
 		e.Use(auth.RequireQuota(application.AuthDB()))
 	}
 
@@ -437,34 +527,7 @@ func API(application *application.Application) (*echo.Echo, error) {
 	// could never read a token to send back.
 	if !application.ApplicationConfig().DisableCSRF {
 		xlog.Debug("Enabling CSRF middleware (Sec-Fetch-Site mode)")
-		e.Use(middleware.CSRFWithConfig(middleware.CSRFConfig{
-			Skipper: func(c echo.Context) bool {
-				// Skip CSRF for API clients using auth headers (may be cross-origin)
-				if c.Request().Header.Get("Authorization") != "" {
-					return true
-				}
-				if c.Request().Header.Get("x-api-key") != "" || c.Request().Header.Get("xi-api-key") != "" {
-					return true
-				}
-				// Skip when Sec-Fetch-Site header is absent (older browsers, reverse
-				// proxies that strip the header). The SameSite=Lax cookie attribute
-				// provides baseline CSRF protection for these clients.
-				if c.Request().Header.Get("Sec-Fetch-Site") == "" {
-					return true
-				}
-				return false
-			},
-			// Allow same-site requests (subdomains / different ports) in addition
-			// to same-origin which Echo already permits by default.
-			AllowSecFetchSiteFunc: func(c echo.Context) (bool, error) {
-				secFetchSite := c.Request().Header.Get("Sec-Fetch-Site")
-				if secFetchSite == "same-site" {
-					return true, nil
-				}
-				// cross-site: block
-				return false, nil
-			},
-		}))
+		e.Use(auth.CSRFMiddleware())
 	}
 
 	// Admin middleware: enforces admin role when auth is enabled, no-op otherwise
@@ -476,36 +539,23 @@ func API(application *application.Application) (*echo.Echo, error) {
 	}
 
 	// Feature middlewares: per-feature access control
-	agentsMw := auth.RequireFeature(application.AuthDB(), auth.FeatureAgents)
-	skillsMw := auth.RequireFeature(application.AuthDB(), auth.FeatureSkills)
 	collectionsMw := auth.RequireFeature(application.AuthDB(), auth.FeatureCollections)
-	mcpJobsMw := auth.RequireFeature(application.AuthDB(), auth.FeatureMCPJobs)
 
 	requestExtractor := httpMiddleware.NewRequestExtractor(application.ModelConfigLoader(), application.ModelLoader(), application.ApplicationConfig())
-
-	// Register auth routes (login, callback, API keys, user management)
-	routes.RegisterAuthRoutes(e, application)
-
-	// Register routing-module usage endpoints. Unlike /api/auth/usage
-	// these go through the StatsRecorder and work in no-auth single-user
-	// mode by attributing requests to the synthetic "local" user.
-	routes.RegisterUsageRoutes(e, application)
-	routes.RegisterPIIRoutes(e, application)
-	routes.RegisterMiddlewareRoutes(e, application)
-
-	routes.RegisterElevenLabsRoutes(e, requestExtractor, application.ModelConfigLoader(), application.ModelLoader(), application.ApplicationConfig())
+	requestExtractor.SetFailoverManager(application.FailoverManager())
 
 	// Create opcache for tracking UI operations (used by both UI and LocalAI routes)
 	var opcache *galleryop.OpCache
 	if !application.ApplicationConfig().DisableWebUI {
 		opcache = galleryop.NewOpCache(application.GalleryService())
+		application.SetOperationCache(opcache)
 		// In distributed mode, wire the NATS client + gallery store so this
 		// replica's OpCache stays in sync with peers — without this the
 		// /api/operations endpoint returns whatever this single replica
 		// happened to admit, and a load-balanced UI poll alternates between
 		// "operation visible" and "operation gone" between replicas.
 		if d := application.Distributed(); d != nil {
-			opcache.SetMessagingClient(d.Nats)
+			opcache.SetMessagingClient(d.Broadcaster)
 			if d.DistStores != nil && d.DistStores.Gallery != nil {
 				opcache.SetGalleryStore(d.DistStores.Gallery)
 			}
@@ -515,76 +565,187 @@ func API(application *application.Application) (*echo.Echo, error) {
 		}
 	}
 
-	mcpMw := auth.RequireFeature(application.AuthDB(), auth.FeatureMCP)
-	routes.RegisterLocalAIRoutes(e, requestExtractor, application.ModelConfigLoader(), application.ModelLoader(), application.ApplicationConfig(), application.GalleryService(), opcache, application.TemplatesEvaluator(), application, adminMiddleware, mcpJobsMw, mcpMw)
-	routes.RegisterAgentPoolRoutes(e, application, agentsMw, skillsMw, collectionsMw)
-	// Fine-tuning routes
-	fineTuningMw := auth.RequireFeature(application.AuthDB(), auth.FeatureFineTuning)
-	// In distributed mode pass the shared NATS client + PostgreSQL store so
-	// fine-tune jobs stay consistent across replicas (the SyncedMap broadcasts
-	// mutations and hydrates from the DB); standalone passes nil for both.
-	var ftNats messaging.MessagingClient
-	var ftStore *distributed.FineTuneStore
-	if d := application.Distributed(); d != nil {
-		ftNats = d.Nats
-		if d.DistStores != nil && d.DistStores.FineTune != nil {
-			ftStore = d.DistStores.FineTune
+	// Register auth routes (login, callback, API keys, user management)
+	routes.RegisterAuthRoutes(e, application)
+	// Routes of paired clients: pairing, client keys and what a client key may reach.
+	routes.RegisterClientRoutes(e, application, adminMiddleware)
+	routes.RegisterP2PRoutes(e, application, adminMiddleware)
+	// With add-ons off, no real add-on, fine-tuning or quantization handler is
+	// registered. One handler per prefix answers the same unavailable response
+	// whether or not the path exists, so the off state does not reveal the route
+	// list. With add-ons on, the real routes sit behind the same gate.
+	addonsOn := application.ApplicationConfig().Addons.Enabled
+	if addonsOn {
+		gate := httpMiddleware.RequireAddonsFeature(application)
+		routes.RegisterAddonRoutes(e, application, opcache, gate)
+		if err := routes.RegisterAddonNavigationRoutes(e, application, gate); err != nil {
+			return nil, fmt.Errorf("register the add-on navigation routes: %w", err)
 		}
+		if err := routes.RegisterAddonUserSettingsRoutesFor(e, application, gate); err != nil {
+			return nil, fmt.Errorf("register the add-on user settings routes: %w", err)
+		}
+	} else {
+		routes.RegisterAddonsUnavailable(e, "/api/addons")
+		// Sharing lives in the add-on owner's policy store, so it is off too.
+		routes.RegisterAddonsUnavailable(e, "/api/shares")
 	}
-	ftService := finetune.NewFineTuneService(
-		application.ApplicationConfig(),
-		application.ModelLoader(),
-		application.ModelConfigLoader(),
-		ftNats,
-		ftStore,
-	)
-	routes.RegisterFineTuningRoutes(e, ftService, application.ApplicationConfig(), application, fineTuningMw)
 
-	// Quantization routes
-	quantizationMw := auth.RequireFeature(application.AuthDB(), auth.FeatureQuantization)
-	// In distributed mode pass the shared NATS client + PostgreSQL store so
-	// quantization jobs stay consistent across replicas (the SyncedMap broadcasts
-	// mutations and hydrates from the DB); standalone passes nil for both.
-	var quantNats messaging.MessagingClient
-	var quantStore *distributed.QuantStore
-	if d := application.Distributed(); d != nil {
-		quantNats = d.Nats
-		if d.DistStores != nil && d.DistStores.Quant != nil {
-			quantStore = d.DistStores.Quant
+	// Register routing-module usage endpoints. Unlike /api/auth/usage
+	// these go through the StatsRecorder and work in no-auth single-user
+	// mode by attributing requests to the synthetic "local" user.
+	routes.RegisterUsageRoutes(e, application)
+	routes.RegisterPIIRoutes(e, application)
+	routes.RegisterSystemOneRoutes(e, application)
+	routes.RegisterMiddlewareRoutes(e, application)
+
+	routes.RegisterElevenLabsRoutes(e, requestExtractor, application.ModelConfigLoader(), application.ModelLoader(), application.ApplicationConfig(), application.AuthDB())
+
+	mcpMw := auth.RequireFeature(application.AuthDB(), auth.FeatureMCP)
+	routes.RegisterLocalAIRoutes(e, requestExtractor, application.ModelConfigLoader(), application.ModelLoader(), application.ApplicationConfig(), application.GalleryService(), opcache, application.TemplatesEvaluator(), application, adminMiddleware, mcpMw)
+	routes.RegisterCollectionsRoutes(e, application, collectionsMw)
+	// Plugins compatible with the Claude Code plugin format. The routes answer
+	// 503 with the reason when the service is off.
+	routes.RegisterPluginRoutes(e, application, opcache, adminMiddleware)
+	if addonsOn {
+		// Fine-tuning routes
+		fineTuningMw := auth.RequireFeature(application.AuthDB(), auth.FeatureFineTuning)
+		// In distributed mode pass the shared NATS client + PostgreSQL store so
+		// fine-tune jobs stay consistent across replicas (the SyncedMap broadcasts
+		// mutations and hydrates from the DB); standalone passes nil for both.
+		var ftNats messaging.Broadcaster
+		var ftStore *distributed.FineTuneStore
+		if d := application.Distributed(); d != nil {
+			ftNats = d.Broadcaster
+			if d.DistStores != nil && d.DistStores.FineTune != nil {
+				ftStore = d.DistStores.FineTune
+			}
 		}
+		ftService := finetune.NewFineTuneService(
+			application.ApplicationConfig(),
+			application.ModelLoader(),
+			application.ModelConfigLoader(),
+			ftNats,
+			ftStore,
+		)
+		routes.RegisterFineTuningRoutes(e, ftService, application.ApplicationConfig(), application, fineTuningMw)
+
+		// Quantization routes
+		quantizationMw := auth.RequireFeature(application.AuthDB(), auth.FeatureQuantization)
+		// In distributed mode pass the shared NATS client + PostgreSQL store so
+		// quantization jobs stay consistent across replicas (the SyncedMap broadcasts
+		// mutations and hydrates from the DB); standalone passes nil for both.
+		var quantNats messaging.Broadcaster
+		var quantStore *distributed.QuantStore
+		if d := application.Distributed(); d != nil {
+			quantNats = d.Broadcaster
+			if d.DistStores != nil && d.DistStores.Quant != nil {
+				quantStore = d.DistStores.Quant
+			}
+		}
+		qService := quantization.NewQuantizationService(
+			application.ApplicationConfig(),
+			application.ModelLoader(),
+			application.ModelConfigLoader(),
+			quantNats,
+			quantStore,
+		)
+		routes.RegisterQuantizationRoutes(e, qService, application.ApplicationConfig(), application, quantizationMw)
+
+		// The add-on host operations reach the same services as the routes. Only the
+		// owner of an add-on host has a broker, so elsewhere this registers nothing.
+		engineBackends := localai.EngineBackends{AppConfig: application.ApplicationConfig(), Capabilities: routes.ClusterCapabilityProviderFor(application), Installed: routes.ClusterInstalledProviderFor(application)}
+		if err := application.RegisterAddonEngineJobs(localai.FineTuneJobs{Svc: ftService}, localai.QuantizationJobs{Svc: qService}, engineBackends); err != nil {
+			return nil, err
+		}
+		if err := application.RegisterAddonEngineProgress(localai.FineTuneProgress{Svc: ftService}, localai.QuantizationProgress{Svc: qService}); err != nil {
+			return nil, err
+		}
+		if err := application.RegisterAddonEngineModels(localai.FineTuneModels{Svc: ftService}, localai.QuantizationModels{Svc: qService}); err != nil {
+			return nil, err
+		}
+		if err := application.RegisterAddonEngineDatasets(localai.NewFineTuneDatasets(ftService)); err != nil {
+			return nil, err
+		}
+		if err := application.RegisterAddonWorkspace(application.StudioFiles()); err != nil {
+			return nil, err
+		}
+		if err := application.RegisterAddonEgress(); err != nil {
+			return nil, err
+		}
+		if err := application.RegisterAddonClientJobs(); err != nil {
+			return nil, err
+		}
+		if err := application.RegisterAddonClientList(); err != nil {
+			return nil, err
+		}
+		if err := application.RegisterAddonEvents(); err != nil {
+			return nil, err
+		}
+		if err := application.RegisterAddonClientFolders(application.StudioFiles()); err != nil {
+			return nil, err
+		}
+		if err := application.RegisterAddonConnector(); err != nil {
+			return nil, err
+		}
+	} else {
+		routes.RegisterAddonsUnavailable(e, "/api/fine-tuning")
+		routes.RegisterAddonsUnavailable(e, "/api/quantization")
 	}
-	qService := quantization.NewQuantizationService(
-		application.ApplicationConfig(),
-		application.ModelLoader(),
-		application.ModelConfigLoader(),
-		quantNats,
-		quantStore,
-	)
-	routes.RegisterQuantizationRoutes(e, qService, application.ApplicationConfig(), application, quantizationMw)
 
 	// Node management routes (distributed mode)
 	distCfg := application.ApplicationConfig().Distributed
 	var registry *nodes.NodeRegistry
 	var remoteUnloader nodes.NodeCommandSender
+	var workerHTTPDial nodes.WorkerNetDialerFor
+	var tunnels *tunnel.Registry
+	var registerOpts []localai.RegisterOption
 	if d := application.Distributed(); d != nil {
 		registry = d.Registry
+		workerHTTPDial = d.WorkerHTTPDial
+		tunnels = d.Tunnels
+		registerOpts = append(registerOpts, localai.WithTunnelDisconnector(d))
+		registerOpts = append(registerOpts, localai.WithNATSHandover(d.NATS))
+		// A worker may register with a join token, and gets the data plane
+		// token in the answer, so it never needs the registration token.
+		registerOpts = append(registerOpts, localai.WithJoinTokens(d.JoinTokens, d.JoinLimiter))
+		registerOpts = append(registerOpts, localai.WithWorkerToken(distCfg.WorkerAuthToken()))
+		// A worker that joined with a worker invite registers over P2P with
+		// its peer ID, and opens its tunnel there.
+		registerOpts = append(registerOpts, localai.WithWorkerPeers(application))
+		// Backend nodes learn the model-split workers attached to them.
+		registerOpts = append(registerOpts, localai.WithSplitNodes(application))
+		// The node list shows the route state the health monitor judges by.
+		if d.Health != nil {
+			registerOpts = append(registerOpts, localai.WithRouteStates(d.Health.RouteJudge()))
+		}
+		p2pTunnels := clusterep.P2PTunnelServer{Registry: d.Registry, Tunnels: d.Tunnels}
+		application.ServeP2PTunnels(p2pTunnels.ServeConn)
 		if d.Router != nil {
 			remoteUnloader = d.Router.Unloader()
 		}
 	}
 	natsCfg := distCfg.NatsAuthConfig()
-	routes.RegisterNodeSelfServiceRoutes(e, registry, distCfg.RegistrationToken, distCfg.AutoApproveNodes, application.AuthDB(), application.ApplicationConfig().Auth.APIKeyHMACSecret, natsCfg)
-	routes.RegisterNodeAdminRoutes(e, registry, remoteUnloader, application.GalleryService(), opcache, application.ApplicationConfig(), adminMiddleware, application.AuthDB(), application.ApplicationConfig().Auth.APIKeyHMACSecret, application.ApplicationConfig().Distributed.RegistrationToken, natsCfg)
-
-	// Distributed SSE routes (job progress + agent events via NATS)
+	routes.RegisterNodeSelfServiceRoutes(e, registry, distCfg.RegistrationToken, distCfg.AutoApproveNodes, application.AuthDB(), application.ApplicationConfig().Auth.APIKeyHMACSecret, natsCfg, registerOpts...)
+	var (
+		instances *cluster.Registry
+		onPeer    func(string, *tunnel.Session)
+	)
 	if d := application.Distributed(); d != nil {
-		if d.Dispatcher != nil {
-			e.GET("/api/agent/jobs/:id/progress", d.Dispatcher.SSEHandler(), mcpJobsMw)
-		}
-		if d.AgentBridge != nil {
-			e.GET("/api/agents/:name/sse/distributed", d.AgentBridge.SSEHandler(), agentsMw)
-		}
+		instances = d.Instances
+		onPeer = d.PeerSessions.Accept
 	}
+	routes.RegisterClusterRoutes(e, registry, tunnels, instances, onPeer)
+	var clusterAdmin routes.ClusterAdmin
+	if d := application.Distributed(); d != nil {
+		clusterAdmin = routes.ClusterAdmin{Settings: d.Settings, NATS: d.NATS, State: d.NATS, JoinTokens: d.JoinTokens}
+	}
+	routes.RegisterClusterAdminRoutes(e, adminMiddleware, clusterAdmin)
+	if d := application.Distributed(); d != nil {
+		routes.RegisterJoinScriptRoutes(e, d.JoinTokens, d.JoinLimiter)
+	} else {
+		routes.RegisterJoinScriptRoutes(e, nil, nil)
+	}
+	routes.RegisterNodeAdminRoutes(e, registry, remoteUnloader, application.GalleryService(), opcache, application.ApplicationConfig(), adminMiddleware, application.AuthDB(), application.ApplicationConfig().Auth.APIKeyHMACSecret, application.ApplicationConfig().Distributed.WorkerAuthToken(), natsCfg, workerHTTPDial, application.UpgradeChecker(), registerOpts...)
 
 	routes.RegisterOpenAIRoutes(e, requestExtractor, application)
 	routes.RegisterAnthropicRoutes(e, requestExtractor, application)
@@ -611,13 +772,13 @@ func API(application *application.Application) (*echo.Echo, error) {
 				// be cached: a stale copy pins the browser to the previous
 				// deploy's assets.
 				c.Response().Header().Set("Cache-Control", "no-cache")
-				// Inject <base href> for reverse-proxy support; baseURL comes
-				// from attacker-controllable Host / X-Forwarded-Host headers.
-				baseURL := httpMiddleware.BaseURL(c)
-				if baseURL != "" {
-					baseTag := `<base href="` + httpMiddleware.SecureBaseHref(baseURL) + `" />`
-					indexHTML = []byte(strings.Replace(string(indexHTML), "<head>", "<head>\n  "+baseTag, 1))
-				}
+				// Inject a path-only <base href> for reverse-proxy support (see
+				// BaseHrefPath for why it carries no scheme or host). The path
+				// can come from X-Forwarded-Prefix, so escape it.
+				basePath := httpMiddleware.BaseHrefPath(c)
+				safeBase := httpMiddleware.SecureBaseHref(basePath)
+				baseTag := `<base href="` + safeBase + `" />`
+				indexHTML = []byte(strings.Replace(string(indexHTML), "<head>", "<head>\n  "+baseTag, 1))
 				// <base href> only changes how relative URLs resolve; path-absolute
 				// URLs (those starting with `/`) still resolve against the origin
 				// and would bypass the reverse-proxy prefix. Rewrite the internal
@@ -630,11 +791,11 @@ func API(application *application.Application) (*echo.Echo, error) {
 				// shapes (// prefix, backslashes, control chars), not attribute
 				// breakout characters like `"`. Escaping makes this resilient
 				// even if the validator ever loosens.
-				if prefix := httpMiddleware.BasePathPrefix(c); prefix != "/" {
-					safePrefix := httpMiddleware.SecureBaseHref(prefix)
+				if basePath != "/" {
 					html := string(indexHTML)
-					html = strings.ReplaceAll(html, `="/assets/`, `="`+safePrefix+`assets/`)
-					html = strings.ReplaceAll(html, `="/favicon.svg"`, `="`+safePrefix+`favicon.svg"`)
+					html = strings.ReplaceAll(html, `="/assets/`, `="`+safeBase+`assets/`)
+					html = strings.ReplaceAll(html, `="/favicon.svg"`, `="`+safeBase+`favicon.svg"`)
+					html = strings.ReplaceAll(html, `="/apple-touch-icon.png"`, `="`+safeBase+`apple-touch-icon.png"`)
 					indexHTML = []byte(html)
 				}
 				return c.HTMLBlob(http.StatusOK, indexHTML)
@@ -648,11 +809,14 @@ func API(application *application.Application) (*echo.Echo, error) {
 			e.GET("/app/*", serveIndex)
 
 			// prefixRedirect performs a redirect that preserves X-Forwarded-Prefix
-			// for reverse-proxy support. The prefix is forgeable on misconfigured
-			// proxy chains, so reject anything that isn't a same-origin path.
+			// for reverse-proxy support. The header counts only from a trusted
+			// proxy, and the prefix is still forgeable on misconfigured proxy
+			// chains, so reject anything that isn't a same-origin path.
 			prefixRedirect := func(c echo.Context, target string) error {
-				if prefix, ok := httpMiddleware.SafeForwardedPrefix(c.Request().Header.Get("X-Forwarded-Prefix")); ok {
-					target = strings.TrimSuffix(prefix, "/") + target
+				if httpMiddleware.ForwardedHeadersTrusted(c) {
+					if prefix, ok := httpMiddleware.SafeForwardedPrefix(c.Request().Header.Get("X-Forwarded-Prefix")); ok {
+						target = strings.TrimSuffix(prefix, "/") + target
+					}
 				}
 				return c.Redirect(http.StatusMovedPermanently, target)
 			}
@@ -702,6 +866,16 @@ func API(application *application.Application) (*echo.Echo, error) {
 			// they only get a short TTL.
 			e.GET("/assets/*", serveReactSubdir("assets", immutableAssetCacheControl))
 			e.GET("/locales/*", serveReactSubdir("locales", "public, max-age=300"))
+			// The service worker of browser push. It must not be cached for
+			// long: a browser checks it for updates on its own schedule.
+			e.GET("/chats-sw.js", func(c echo.Context) error {
+				raw, err := fs.ReadFile(reactFS, "chats-sw.js")
+				if err != nil {
+					return echo.NewHTTPError(http.StatusNotFound)
+				}
+				c.Response().Header().Set("Cache-Control", "no-cache")
+				return c.Blob(http.StatusOK, "text/javascript; charset=utf-8", raw)
+			})
 		}
 	}
 	routes.RegisterJINARoutes(e, requestExtractor, application.ModelConfigLoader(), application.ModelLoader(), application.ApplicationConfig())
@@ -727,6 +901,15 @@ func API(application *application.Application) (*echo.Echo, error) {
 	e.Server.RegisterOnShutdown(func() {
 		xlog.Info("LocalAI API server shutting down")
 	})
+
+	routes.RegisterStudioRoutes(e, application.StudioService(), routes.NewStudioModelChecker(application), adminMiddleware, routes.NewStudioOAuth(application), routes.NewStudioUserLookup(application), routes.NewStudioIncognito(application))
+	// The notification center works with the chats on or off.
+	routes.RegisterNotificationRoutes(e, application.Notifier(), application.NotifyPusher(), application.StudioService() != nil)
+
+	// The studio loop reaches the model through this router, in memory.
+	if sp := application.StudioProvider(); sp != nil {
+		sp.Transport().SetHandler(e)
+	}
 
 	return e, nil
 }

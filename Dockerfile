@@ -17,11 +17,11 @@ ENV DEBIAN_FRONTEND=noninteractive
 # GPUs at all, so the image reports "No GPU detected" (see issue #10941).
 RUN --mount=type=bind,source=.docker/apt-mirror.sh,target=/usr/local/sbin/apt-mirror \
     APT_MIRROR="${APT_MIRROR}" APT_PORTS_MIRROR="${APT_PORTS_MIRROR}" sh /usr/local/sbin/apt-mirror && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends \
+    sh /usr/local/sbin/apt-mirror apt-get update && \
+    sh /usr/local/sbin/apt-mirror apt-get install -y --no-install-recommends \
         ca-certificates curl wget espeak-ng libgomp1 \
         ffmpeg libopenblas0 libopenblas-dev libopus0 sox \
-        hwdata && \
+        hwdata e2fsprogs && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 
@@ -32,6 +32,12 @@ ARG BUILD_TYPE
 ARG CUDA_MAJOR_VERSION=12
 ARG CUDA_MINOR_VERSION=0
 ARG SKIP_DRIVERS=false
+# ROCm packages installed when BUILD_TYPE=hipblas. The default matches the
+# ROCm 10.1 repository (stable.repo.amd.com/rocm/core) configured in the
+# rocm/dev-ubuntu-24.04:10.1.0-full base image; amdrocm-blas-dev10.1 carries
+# the hipBLAS, rocBLAS and hipBLASLt headers. A build on ROCm 7.x overrides
+# this together with BASE_IMAGE: "hipblas-dev hipblaslt-dev rocblas-dev".
+ARG ROCM_PACKAGES="amdrocm-blas-dev10.1"
 ARG TARGETARCH
 ARG TARGETVARIANT
 ENV BUILD_TYPE=${BUILD_TYPE}
@@ -159,10 +165,7 @@ RUN if [ "${BUILD_TYPE}" = "clblas" ] && [ "${SKIP_DRIVERS}" = "false" ]; then \
 
 RUN if [ "${BUILD_TYPE}" = "hipblas" ] && [ "${SKIP_DRIVERS}" = "false" ]; then \
         apt-get update && \
-        apt-get install -y --no-install-recommends \
-            hipblas-dev \
-            hipblaslt-dev \
-            rocblas-dev && \
+        apt-get install -y --no-install-recommends ${ROCM_PACKAGES} && \
         apt-get clean && \
         rm -rf /var/lib/apt/lists/* && \
         echo "amd" > /run/localai/capability && \
@@ -171,8 +174,12 @@ RUN if [ "${BUILD_TYPE}" = "hipblas" ] && [ "${SKIP_DRIVERS}" = "false" ]; then 
         ldconfig \
     ; fi
 
-RUN if [ "${BUILD_TYPE}" = "hipblas" ]; then \
-    ln -s /opt/rocm-**/lib/llvm/lib/libomp.so /usr/lib/libomp.so \
+# ROCm 7.x and 10.x lay out /opt/rocm differently (10.x: /opt/rocm/core-<ver>/,
+# no /opt/rocm/llvm). The script links /usr/lib/libomp.so and /opt/rocm/llvm
+# for both layouts; see the comment at its top.
+RUN --mount=type=bind,source=.docker/rocm-compat-links.sh,target=/usr/local/sbin/rocm-compat-links \
+    if [ "${BUILD_TYPE}" = "hipblas" ]; then \
+        sh /usr/local/sbin/rocm-compat-links \
     ; fi
 
 # ROCm's bundled libdrm_amdgpu is built with a hardcoded fallback lookup path
@@ -206,8 +213,9 @@ ARG CMAKE_FROM_SOURCE=false
 ARG TARGETARCH
 ARG TARGETVARIANT
 
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
+RUN --mount=type=bind,source=.docker/apt-mirror.sh,target=/usr/local/sbin/apt-mirror \
+    sh /usr/local/sbin/apt-mirror apt-get update && \
+    sh /usr/local/sbin/apt-mirror apt-get install -y --no-install-recommends \
         build-essential \
         ccache \
         ca-certificates espeak-ng \
@@ -220,12 +228,12 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 # Install CMake (the version in 22.04 is too old)
-RUN <<EOT bash
+RUN --mount=type=bind,source=.docker/apt-mirror.sh,target=/usr/local/sbin/apt-mirror <<EOT bash
     if [ "${CMAKE_FROM_SOURCE}" = "true" ]; then
         curl -L -s https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}.tar.gz -o cmake.tar.gz && tar xvf cmake.tar.gz && cd cmake-${CMAKE_VERSION} && ./configure && make && make install
     else
-        apt-get update && \
-        apt-get install -y \
+        sh /usr/local/sbin/apt-mirror apt-get update && \
+        sh /usr/local/sbin/apt-mirror apt-get install -y \
             cmake && \
         apt-get clean && \
         rm -rf /var/lib/apt/lists/*
@@ -271,8 +279,8 @@ gpg --yes --dearmor --output /usr/share/keyrings/intel-graphics.gpg
 RUN echo "deb [arch=amd64 signed-by=/usr/share/keyrings/intel-graphics.gpg] https://repositories.intel.com/gpu/ubuntu ${UBUNTU_CODENAME}/lts/2350 unified" > /etc/apt/sources.list.d/intel-graphics.list
 RUN --mount=type=bind,source=.docker/apt-mirror.sh,target=/usr/local/sbin/apt-mirror \
     APT_MIRROR="${APT_MIRROR}" APT_PORTS_MIRROR="${APT_PORTS_MIRROR}" sh /usr/local/sbin/apt-mirror && \
-    apt-get update && \
-    apt-get install -y --no-install-recommends \
+    sh /usr/local/sbin/apt-mirror apt-get update && \
+    sh /usr/local/sbin/apt-mirror apt-get install -y --no-install-recommends \
         intel-oneapi-runtime-libs && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
@@ -284,7 +292,7 @@ RUN --mount=type=bind,source=.docker/apt-mirror.sh,target=/usr/local/sbin/apt-mi
 
 FROM build-requirements AS builder-base
 
-ARG GO_TAGS="auth"
+ARG GO_TAGS="auth nosqlite purego_utp"
 ARG GRPC_BACKENDS
 ARG MAKEFLAGS
 ARG LD_FLAGS="-s -w"
@@ -297,6 +305,14 @@ ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
 ENV NVIDIA_REQUIRE_CUDA="cuda>=${CUDA_MAJOR_VERSION}.0"
 ENV NVIDIA_VISIBLE_DEVICES=all
 ENV LD_FLAGS=${LD_FLAGS}
+# The default model and backend source of the binary. The Makefile picks the
+# gallery on a commit that carries a tag, so a tagged image would read other
+# sources than a release binary, which the release workflow cuts over to the
+# libraries. Pin the libraries here so both read the same sources.
+ARG LOCALAI_MODEL_SOURCE=library
+ARG LOCALAI_BACKEND_SOURCE=library
+ENV LOCALAI_MODEL_SOURCE=${LOCALAI_MODEL_SOURCE}
+ENV LOCALAI_BACKEND_SOURCE=${LOCALAI_BACKEND_SOURCE}
 
 RUN echo "GO_TAGS: $GO_TAGS" && echo "TARGETARCH: $TARGETARCH"
 
@@ -346,6 +362,7 @@ COPY ./.git ./.git
 
 # Some of the Go backends use libs from the main src, we could further optimize the caching by building the CPP backends before here
 COPY ./pkg/grpc ./pkg/grpc
+COPY ./pkg/motion ./pkg/motion
 COPY ./pkg/utils ./pkg/utils
 
 RUN ls -l ./
@@ -407,6 +424,9 @@ ENV NVIDIA_VISIBLE_DEVICES=all
 
 WORKDIR /
 
+COPY deploy/addons/host-policy.json /etc/localai/addons/host-policy.json
+ENV LOCALAI_ADDON_HOST_POLICY=/etc/localai/addons/host-policy.json
+
 COPY ./entrypoint.sh .
 COPY ./scripts/build/healthcheck.sh .
 
@@ -418,6 +438,30 @@ RUN --mount=from=builder,src=/build/,dst=/mnt/build \
 
 # Make sure the models directory exists
 RUN mkdir -p /models /backends /data
+
+# The unprivileged user that entrypoint.sh drops to. The image still starts as
+# root so that the entrypoint can hand a volume created by an older image over
+# to this user; the Sandbox add-on refuses to run as root.
+# Its home is in the data volume: LocalAI, Python and the backends keep caches
+# there, and a recreated container keeps them. A container started with
+# --user gets the same HOME, and entrypoint.sh moves it when it is not
+# writable.
+RUN groupadd --gid 10001 localai && \
+    useradd --uid 10001 --gid 10001 --home-dir /data/home --no-create-home --shell /usr/sbin/nologin localai && \
+    mkdir -p /data/home && \
+    chown localai:localai /models /backends /data /data/home
+ENV HOME=/data/home
+
+# The default staging directory sits next to the binary, which is the root
+# directory here, and the unprivileged user cannot write there. Stage the
+# in-flight downloads in the data volume instead of the RAM-backed /tmp.
+ENV LOCALAI_DOWNLOAD_STAGING_PATH=/data/downloading
+
+# Generated images, audio and video, and the files of the files API, default
+# to the temp folder, which a container loses on restart and which is not
+# writable with a read-only root. Keep them in the data volume.
+ENV LOCALAI_GENERATED_CONTENT_PATH=/data/generated
+ENV LOCALAI_UPLOAD_PATH=/data/upload
 
 # Define the health check command.
 #

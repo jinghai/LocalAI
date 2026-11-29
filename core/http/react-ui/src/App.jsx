@@ -2,48 +2,78 @@ import { useState, useEffect, useRef, Suspense } from 'react'
 import { Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 import Sidebar from './components/Sidebar'
-import OperationsBar from './components/OperationsBar'
 import { ToastContainer, useToast } from './components/Toast'
 import { systemApi } from './utils/api'
 import { useTheme } from './contexts/ThemeContext'
 import { useBranding } from './contexts/BrandingContext'
+import BrandName from './components/BrandName'
 import { useAuth } from './context/AuthContext'
 import RouteFallback from './components/RouteFallback'
-import { consoles, consolePaths } from './components/console/consoleConfig'
-
-const COLLAPSED_KEY = 'localai_sidebar_collapsed'
+import { hubs, hubOwnsPath, operateHub } from './components/hub/hubConfig'
+import Icon from './components/Icon'
+// eslint-disable-next-line no-unused-vars
+import AppearanceSync from './components/wellknown/AppearanceSync'
+import SoundSync from './components/wellknown/SoundSync'
+import { displayVersion } from './utils/version'
+import { apiUrl } from './utils/basePath'
+import { InboxProvider } from './contexts/InboxContext'
+import { UpdatesProvider } from './contexts/UpdatesContext'
+import { OperateSummaryProvider } from './contexts/OperateSummaryContext'
+import { MobileInboxButton } from './components/inbox/InboxTriggers'
+import { readSidebarCollapsed } from './utils/sidebarState'
+import { ViewAsProvider } from './contexts/ViewAsContext'
+import ViewAsBar from './components/viewas/ViewAsBar'
+import { ViewAsNotice } from './components/viewas/parts'
 
 // The page wrapper is keyed so its transition replays on navigation. Within a
-// console, collapse the key to the console id so the layout (and its rail)
-// persists across item-to-item nav instead of remounting and flashing — only
+// hub, collapse the key to the hub id so the layout (and its tab bar)
+// persists across tab-to-tab nav instead of remounting and flashing — only
 // the inner page swaps. Normal routes keep their per-path key.
+//
+// A model's own page (/app/models/<id>) is a child of the Models list, which
+// stays mounted behind it so Back finds the list as it was. It shares the
+// list's key for the same reason.
+// The chat page fills the window and scrolls its own thread. Its sibling
+// pages under /app/chats/ (connectors, conversion) are ordinary pages.
+const CHAT_PAGE = /\/chats(\/(?!(skills|agents|triggers|connectors|conversion)\/?$)[^/]+)?\/?$/
+
 function pageTransitionKey(pathname) {
-  for (const c of consoles) {
-    if (consolePaths(c).some(p => pathname.startsWith(p))) return `console:${c.id}`
+  // A new chat and an open one are one page: starting or leaving a chat must
+  // not mount it again.
+  if (CHAT_PAGE.test(pathname)) return '/app/chats'
+  for (const h of hubs) {
+    if (hubOwnsPath(h, pathname)) return `hub:${h.id}`
   }
+  if (/^\/app\/models(\/|$)/.test(pathname)) return '/app/models'
   return pathname
 }
 
 export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false)
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
-    try { return localStorage.getItem(COLLAPSED_KEY) === 'true' } catch (_) { return false }
-  })
-  const { toasts, addToast, removeToast } = useToast()
+  // Read once; the Sidebar owns the stored value and announces changes.
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(readSidebarCollapsed)
+  const { toasts, addToast, removeToast, dropToast } = useToast()
   const [version, setVersion] = useState('')
+  // The server's feature switches, read once for the sidebar and the inbox.
+  // {} when the answer failed, so a failed read does not hold the inbox off for ever.
+  const [features, setFeatures] = useState(null)
   const location = useLocation()
   const navigate = useNavigate()
   const { theme, toggleTheme } = useTheme()
-  const { authEnabled, user } = useAuth()
+  const { authEnabled, user, isAdmin } = useAuth()
   const branding = useBranding()
   const { t } = useTranslation('nav')
   const hamburgerRef = useRef(null)
-  const isChatRoute = location.pathname.match(/\/chat(\/|$)/) || location.pathname.match(/\/agents\/[^/]+\/chat/)
+  const isChatRoute = CHAT_PAGE.test(location.pathname)
 
   useEffect(() => {
     systemApi.version()
-      .then(data => setVersion(typeof data === 'string' ? data : (data?.version || '')))
+      .then(data => setVersion(displayVersion(typeof data === 'string' ? data : (data?.version || ''))))
       .catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    fetch(apiUrl('/api/features')).then(r => r.json()).then(f => setFeatures(f || {})).catch(() => setFeatures({}))
   }, [])
 
   useEffect(() => {
@@ -77,7 +107,7 @@ export default function App() {
 
   // Reset scroll to the top on every route change. The default (non-chat)
   // layout uses the document as its scroll container, so without this a new
-  // page opens at the previous page's scroll position - navigating the console
+  // page opens at the previous page's scroll position - navigating a hub
   // rail from a scrolled page would land mid-view instead of at the top.
   useEffect(() => {
     window.scrollTo(0, 0)
@@ -93,94 +123,112 @@ export default function App() {
   const accountLabel = user?.name || user?.email || t('account')
   const themeToggleLabel = theme === 'dark' ? t('switchToLightMode') : t('switchToDarkMode')
 
+  // Updates sits above the inbox: the panel's footer shows the number of
+  // updates and the way to the Updates page.
   return (
-    <div className={layoutClasses}>
-      <Sidebar isOpen={sidebarOpen} onClose={() => setSidebarOpen(false)} />
-      <main className="main-content" {...(sidebarOpen ? { 'aria-hidden': 'true', inert: '' } : {})}>
-        <OperationsBar />
-        {/* Mobile header — primary actions reachable without opening the
-            drawer. Hamburger is the only way to expand the nav on phones;
-            theme toggle and account avatar are mirrored from the sidebar
-            footer so they remain one tap away. */}
-        <header className="mobile-header">
-          <button
-            ref={hamburgerRef}
-            className="hamburger-btn"
-            onClick={() => setSidebarOpen(true)}
-            aria-label={t('openMenu')}
-            aria-expanded={sidebarOpen}
-            aria-controls="app-sidebar"
-          >
-            <i className="fas fa-bars" aria-hidden="true" />
-          </button>
-          <span className="mobile-title">{branding.instanceName}</span>
-          <div className="mobile-header-actions">
+    <ViewAsProvider>
+    <UpdatesProvider features={features}>
+    <InboxProvider features={features}>
+    {/* The Administration sidebar draws its counts from the summary, so the
+        provider sits above it; it asks for nothing off an Administration page. */}
+    <OperateSummaryProvider enabled={isAdmin && hubOwnsPath(operateHub, location.pathname)}>
+      {/* "View as": above the whole shell, on every page. */}
+      <ViewAsBar addToast={addToast} />
+      <div className={layoutClasses}>
+        <AppearanceSync />
+        <SoundSync />
+        <Sidebar isOpen={sidebarOpen} onClose={() => setSidebarOpen(false)} features={features} />
+        <main className="main-content" {...(sidebarOpen ? { 'aria-hidden': 'true', inert: '' } : {})}>
+          {/* Mobile header — primary actions reachable without opening the
+              drawer. Hamburger is the only way to expand the nav on phones;
+              theme toggle and account avatar are mirrored from the sidebar
+              footer so they remain one tap away. */}
+          <header className="mobile-header">
             <button
-              type="button"
-              className="mobile-header-btn"
-              onClick={toggleTheme}
-              aria-label={themeToggleLabel}
-              title={themeToggleLabel}
+              ref={hamburgerRef}
+              className="hamburger-btn"
+              onClick={() => setSidebarOpen(true)}
+              aria-label={t('openMenu')}
+              aria-expanded={sidebarOpen}
+              aria-controls="app-sidebar"
             >
-              <i className={`fas ${theme === 'dark' ? 'fa-sun' : 'fa-moon'}`} aria-hidden="true" />
+              <Icon name="menu" />
             </button>
-            {showAvatar && (
+            <span className="mobile-title"><BrandName /></span>
+            <div className="mobile-header-actions">
+              <MobileInboxButton />
               <button
                 type="button"
-                className="mobile-header-btn mobile-header-avatar"
-                onClick={() => navigate('/app/account')}
-                aria-label={t('accountFor', { name: accountLabel })}
-                title={accountLabel}
+                className="mobile-header-btn"
+                onClick={toggleTheme}
+                aria-label={themeToggleLabel}
+                title={themeToggleLabel}
               >
-                {user.avatarUrl ? (
-                  <img src={user.avatarUrl} alt="" />
-                ) : (
-                  <i className="fas fa-user-circle" aria-hidden="true" />
-                )}
+                <Icon name={theme === 'dark' ? 'sun' : 'moon'} />
               </button>
-            )}
-          </div>
-        </header>
-        <div className="main-content-inner">
-          <div className="page-transition" key={pageTransitionKey(location.pathname)}>
-            {/* Per-route Suspense catches React.lazy chunk loads (router.jsx)
-                here, inside the App layout. Without it, suspension would bubble
-                up to main.jsx's outer boundary and unmount the sidebar/header
-                on every navigation. RouteFallback shows a delayed loader so the
-                content area isn't blank while a chunk arrives (console pages get
-                their own boundary in ConsoleLayout so the rail stays put). */}
-            <Suspense fallback={<RouteFallback />}>
-              <Outlet context={{ addToast }} />
-            </Suspense>
-          </div>
-        </div>
-        {!isChatRoute && (
-          <footer className="app-footer">
-            <div className="app-footer-inner">
-              {version && (
-                <span className="app-footer-version">
-                  {branding.instanceName} <span style={{ fontWeight: 500 }}>{version}</span>
-                </span>
+              {showAvatar && (
+                <button
+                  type="button"
+                  className="mobile-header-btn mobile-header-avatar"
+                  onClick={() => navigate('/app/account')}
+                  aria-label={t('accountFor', { name: accountLabel })}
+                  title={accountLabel}
+                >
+                  {user.avatarUrl ? (
+                    <img src={user.avatarUrl} alt="" />
+                  ) : (
+                    <Icon name="user" />
+                  )}
+                </button>
               )}
-              <div className="app-footer-links">
-                <a href="https://github.com/mudler/LocalAI" target="_blank" rel="noopener noreferrer">
-                  <i className="fab fa-github" /> {t('footer.github')}
-                </a>
-                <a href="https://localai.io" target="_blank" rel="noopener noreferrer">
-                  <i className="fas fa-book" /> {t('footer.documentation')}
-                </a>
-                <a href="https://mudler.pm" target="_blank" rel="noopener noreferrer">
-                  <i className="fas fa-user" /> {t('footer.author')}
-                </a>
-              </div>
-              <span className="app-footer-copyright">
-                &copy; 2023-2026 <a href="https://mudler.pm" target="_blank" rel="noopener noreferrer">Ettore Di Giacinto</a>
-              </span>
             </div>
-          </footer>
-        )}
-      </main>
-      <ToastContainer toasts={toasts} removeToast={removeToast} />
-    </div>
+          </header>
+          <div className="main-content-inner">
+            <ViewAsNotice />
+            <div className="page-transition" key={pageTransitionKey(location.pathname)}>
+              {/* Per-route Suspense catches React.lazy chunk loads (router.jsx)
+                  here, inside the App layout. Without it, suspension would bubble
+                  up to main.jsx's outer boundary and unmount the sidebar/header
+                  on every navigation. RouteFallback shows a delayed loader so the
+                  content area isn't blank while a chunk arrives (hub pages get
+                  their own boundary in HubLayout so the tab bar stays put). */}
+              <Suspense fallback={<RouteFallback />}>
+                <Outlet context={{ addToast, features }} />
+              </Suspense>
+            </div>
+          </div>
+          {!isChatRoute && (
+            <footer className="app-footer">
+              <div className="app-footer-inner">
+                {version && (
+                  <span className="app-footer-version">
+                    {branding.instanceName} <span style={{ fontWeight: 500 }}>{version}</span>
+                  </span>
+                )}
+                <div className="app-footer-links">
+                  <a href="https://github.com/mudler/LocalAI" target="_blank" rel="noopener noreferrer">
+                    <Icon name="github" /> {t('footer.github')}
+                  </a>
+                  <a href="https://localai.io" target="_blank" rel="noopener noreferrer">
+                    <Icon name="book" /> {t('footer.documentation')}
+                  </a>
+                  <a href="https://mudler.pm" target="_blank" rel="noopener noreferrer">
+                    <Icon name="user" /> {t('footer.author')}
+                  </a>
+                </div>
+                <span className="app-footer-copyright">
+                  &copy; 2023-2026 <a href="https://mudler.pm" target="_blank" rel="noopener noreferrer">Ettore Di Giacinto</a>
+                </span>
+              </div>
+            </footer>
+          )}
+        </main>
+        {/* On a chat page the stack rises above the composer. */}
+        <ToastContainer toasts={toasts} removeToast={removeToast} dropToast={dropToast} lift={isChatRoute} />
+      </div>
+    </OperateSummaryProvider>
+    </InboxProvider>
+    </UpdatesProvider>
+    </ViewAsProvider>
   )
 }

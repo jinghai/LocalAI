@@ -6,27 +6,26 @@
       "tts": "TTS",
       "sound": "声音",
       "transform": "Transform",
-      "threed": "3D",
       "overview": "Overview"
     },
     "overview": {
-      "eyebrow": "{{total}} 种能力中 {{ready}} 种就绪",
+      "eyebrow": "{{ready}} of {{total}} modalities ready",
       "title": "Studio",
-      "subtitle": "用本机模型生成图像、视频、3D、语音和声音。",
-      "canMake": "你能生成什么",
-      "running": "正在运行",
-      "recent": "最近产出",
-      "noModel": "未安装模型",
-      "install": "安装模型",
+      "subtitle": "Generate images, video, 3D, speech and sound with the models on this machine.",
+      "canMake": "What you can make",
+      "running": "Running now",
+      "recent": "Recent outputs",
+      "noModel": "No model installed",
+      "install": "Install a model",
       "ready": "Ready",
       "seconds": "{{seconds}}s",
       "describe": {
-        "images": "文生图、图生图、参考图生成",
-        "video": "文生视频与图生视频",
-        "threed": "图像转 3D 网格重建",
-        "tts": "使用音色库进行语音合成",
-        "sound": "从文字生成音乐与音效",
-        "transform": "人声分离、增强与变声"
+        "images": "Text to image, image to image, reference images",
+        "video": "Text to video and image to video",
+        "threed": "Image to mesh reconstruction",
+        "tts": "Text to speech using your voice library",
+        "sound": "Music and sound effects from a prompt",
+        "transform": "Separation, enhancement and voice conversion"
       }
     },
     "groups": {
@@ -97,59 +96,6 @@
       "noResults": "未生成视频"
     }
   },
-  "threed": {
-    "title": "3D 生成",
-    "labels": {
-      "model": "模型",
-      "image": "输入图像",
-      "quality": "质量",
-      "quality_auto": "自动(最佳可用)",
-      "quality_coarse": "粗略预览(快)",
-      "quality_512": "512³ 精细",
-      "quality_1024": "1024³ 级联(慢)",
-      "background": "背景",
-      "background_auto": "自动去除纯色背景",
-      "background_keep": "保留原背景",
-      "background_black": "去除黑色背景",
-      "background_white": "去除白色背景",
-      "advanced": "高级设置",
-      "steps": "形状步数",
-      "textureSteps": "材质步数",
-      "guidance": "引导强度",
-      "seed": "随机种子",
-      "seedPlaceholder": "随机"
-    },
-    "actions": {
-      "generate": "生成",
-      "generating": "生成中…",
-      "remesh": "应用重建网格",
-      "remeshing": "正在重建网格…",
-      "showOriginal": "显示原图",
-      "download": "下载 GLB"
-    },
-    "remesh": {
-      "title": "水密打印重建网格",
-      "detail": "重建网格细节",
-      "coarser": "更粗 · 更快",
-      "finer": "更细 · 更慢",
-      "hint": "细节决定保留的最小特征,包围偏移会随之自动调整。",
-      "ready": "正在预览水密重建后的模型,下载时将使用该版本。"
-    },
-    "viewer": {
-      "wireframe": "线框",
-      "autoRotate": "自动旋转",
-      "noWebgl": "当前浏览器不支持 WebGL2——请下载 GLB 到其他软件查看。",
-      "contextLost": "3D 视图丢失了 GPU 上下文——刷新页面即可恢复。",
-      "stats": "{{verts}} 个顶点 · {{tris}} 个三角面",
-      "hint": "拖动:旋转 · 双指/滚轮:缩放 · 双指/右键拖动:平移 · 双击:复位"
-    },
-    "empty": "生成的 3D 模型将显示在这里",
-    "toasts": {
-      "noImage": "请先提供输入图像",
-      "noModel": "请先选择模型",
-      "noResults": "未生成模型"
-    }
-  },
   "tts": {
     "title": "文字转语音",
     "labels": {
@@ -157,7 +103,10 @@
       "voice": "声音",
       "voicePlaceholder": "可选的声音 ID",
       "input": "文本",
-      "inputPlaceholder": "输入要合成的文本..."
+      "inputPlaceholder": "输入要合成的文本...",
+      "instructions": "朗读指令",
+      "instructionsPlaceholder": "例如：缓慢、温暖地朗读",
+      "instructionsHint": "可选的表达方式指导。是否支持取决于后端。"
     },
     "actions": {
       "generate": "生成音频",
@@ -167,175 +116,7 @@
     "toasts": {
       "noText": "请输入文本",
       "noModel": "请选择一个模型",
-      "generated": "语音已生成",
       "generateFailed": "生成失败"
-    },
-    "voiceLibrary": {
-      "cloningReady": "声音克隆",
-      "loading": "正在加载已保存的音色…",
-      "modelDefault": "使用模型默认音色",
-      "empty": "还没有保存的音色。",
-      "create": "创建一个",
-      "manage": "管理音色库",
-      "namedVoiceHint": "该模型不支持参考音频音色,但可输入其引擎支持的音色名称。"
-    }
-  },
-  "voiceLibrary": {
-    "title": "音色库",
-    "subtitle": "创建并管理可复用的参考音色,供所有支持声音克隆的已装模型使用。",
-    "loading": "正在加载已保存的音色…",
-    "listLabel": "已保存的音色配置",
-    "status": {
-      "ready": "就绪"
-    },
-    "summary": {
-      "label": "音色库状态",
-      "profiles": "个已存音色",
-      "modelsReady_one": "{{count}} 个兼容模型就绪",
-      "modelsReady_other": "{{count}} 个兼容模型就绪",
-      "noModels": "未安装兼容模型"
-    },
-    "search": {
-      "label": "搜索音色配置",
-      "placeholder": "搜索音色、语言或转写文本"
-    },
-    "filters": {
-      "language": "按语言筛选",
-      "allLanguages": "全部语言"
-    },
-    "empty": {
-      "title": "音色库还是空的",
-      "body": "录制或上传一段获得授权的参考音频,填写逐字转写,即可在兼容的 TTS 模型中复用。"
-    },
-    "noResults": {
-      "title": "没有符合条件的音色",
-      "body": "换个搜索词,或显示全部语言。"
-    },
-    "detail": {
-      "eyebrow": "已选音色",
-      "emptyTitle": "选择一个音色查看详情",
-      "emptyBody": "参考音频、转写文本、兼容性与授权信息将显示在这里。",
-      "referenceAudio": "参考音频",
-      "transcript": "参考转写"
-    },
-    "metadata": {
-      "language": "语言",
-      "languageUnknown": "未指定",
-      "duration": "时长",
-      "sampleRate": "采样率",
-      "created": "创建时间"
-    },
-    "consent": {
-      "confirmed": "已确认授权",
-      "confirmedAt": "于 {{date}} 确认"
-    },
-    "modelSetup": {
-      "title": "安装一个支持声音克隆的模型",
-      "body": "该音色已就绪,但需要支持参考音频的模型。请从服务器验证过的模型中选择。",
-      "loading": "正在从画廊查找兼容模型…",
-      "backendUnknown": "安装时确定后端",
-      "install": "安装",
-      "installing": "安装中…",
-      "loadFailed": "无法加载兼容推荐。",
-      "noneAvailable": "已配置的画廊中没有可安装的兼容模型。",
-      "capabilityNote": "推荐基于模型能力元数据生成,并非浏览器端模型列表。"
-    },
-    "api": {
-      "title": "API 用法与兼容模型",
-      "summary": "在浏览器外使用该音色,或查看模型支持情况",
-      "body": "每次语音请求都带上该音色的固定 URI。LocalAI 在生成时解析私有参考音频与转写文本,不会修改模型 YAML。",
-      "compatibleModels": "兼容的已安装模型",
-      "noInstalledModels": "暂无。请先安装上方服务器验证过的模型,再发送此请求。",
-      "curlExample": "cURL 示例",
-      "copy": "复制请求",
-      "endpointNote": "同样的 model、input、voice 字段也适用于 POST /tts。"
-    },
-    "actions": {
-      "create": "创建音色",
-      "createFirst": "创建你的第一个音色",
-      "retry": "重试",
-      "clearFilters": "清除筛选",
-      "useInTTS": "在语音合成中使用",
-      "delete": "删除音色",
-      "installModel": "安装兼容模型",
-      "browseModels": "浏览全部模型"
-    },
-    "deleteDialog": {
-      "title": "删除该音色?",
-      "message": "「{{name}}」及其参考音频将被永久移除。现有模型 YAML 不会被更改。",
-      "deleting": "删除中…"
-    },
-    "toasts": {
-      "deleted": "已删除 {{name}}",
-      "installStarted": "正在安装 {{name}}。进度可在「动态」中查看。",
-      "installFailed": "无法开始安装:{{message}}",
-      "apiCopied": "API 请求已复制",
-      "copyFailed": "无法复制 API 请求"
-    }
-  },
-  "voiceCreate": {
-    "eyebrow": "音色库",
-    "title": "创建可复用音色",
-    "subtitle": "添加一段干净的参考音频及其逐字转写。引擎相关的克隆参数由 LocalAI 在生成时自动处理。",
-    "sections": {
-      "reference": {
-        "title": "参考音频",
-        "body": "在浏览器中录制或上传现有音频。语音应干净、自然,且来自单一位说话者。"
-      },
-      "details": {
-        "title": "名称与转写",
-        "body": "取一个易于辨认的名称,并逐字转写音频内容(包括语气词和标点)。"
-      },
-      "consent": {
-        "title": "授权确认",
-        "body": "声音克隆涉及敏感信息。保存该参考音频前,请确认已获得授权。"
-      }
-    },
-    "audio": {
-      "label": "参考音频",
-      "normalizing": "正在生成安全的 PCM WAV…",
-      "preview": "标准化后的参考音频",
-      "durationError": "参考音频时长须在 1 秒到 2 分钟之间。",
-      "decodeError": "当前浏览器无法解码所选音频文件。",
-      "qualityReady": "推荐时长",
-      "qualityHint": "6–30 秒通常能获得更好的克隆效果"
-    },
-    "fields": {
-      "name": "音色名称",
-      "namePlaceholder": "例如:纪录片旁白",
-      "language": "语言(可选)",
-      "languagePlaceholder": "例如:zh-CN",
-      "description": "描述(可选)",
-      "descriptionPlaceholder": "音色特点、来源或用途",
-      "transcript": "逐字转写",
-      "transcriptPlaceholder": "逐字输入参考音频中说出的每个字…",
-      "transcriptHint": "请与录音完全一致,不要改写语法,也不要删掉停顿和语气词。"
-    },
-    "consent": {
-      "title": "我确认该音色已获克隆授权",
-      "body": "我已获得说话者的许可,或具有其他合法依据,可存储并使用该录音生成合成语音。"
-    },
-    "readiness": {
-      "title": "配置完整度",
-      "body": "全部必填项完成后,该音色即可在语音合成中使用。",
-      "audio": "有效的 PCM WAV 参考音频",
-      "quality": "6–30 秒的推荐时长",
-      "name": "易于辨认的音色名称",
-      "transcript": "逐字参考转写",
-      "consent": "已确认授权"
-    },
-    "privacy": {
-      "title": "默认私有。",
-      "body": "参考音频存储在 LocalAI 数据目录中,权限受限,且永不以模型目录路径形式暴露。"
-    },
-    "actions": {
-      "back": "返回音色库",
-      "cancel": "取消",
-      "save": "保存音色",
-      "saving": "保存中…"
-    },
-    "toasts": {
-      "created": "{{name}} 已可使用"
     }
   },
   "sound": {
@@ -344,22 +125,14 @@
       "model": "模型",
       "prompt": "提示词",
       "promptPlaceholder": "描述您想要生成的声音...",
-      "instrumental": "纯音乐(无人声)",
-      "bpm": "BPM",
       "duration": "时长（秒）",
       "language": "语言",
-      "timesignature": "拍号",
-      "keyscale": "调式/音阶",
       "vocalLanguage": "声乐语言",
-      "vocalLanguagePlaceholder": "例如:中文",
-      "caption": "描述文案",
       "lyrics": "歌词（可选）",
       "lyricsPlaceholder": "用于声乐生成的歌词",
-      "simple": "简单模式",
       "advanced": "高级设置",
       "seed": "随机种子",
-      "seedPlaceholder": "随机",
-      "thinkMode": "思考模式"
+      "seedPlaceholder": "随机"
     },
     "actions": {
       "generate": "生成",
@@ -371,45 +144,6 @@
       "noModel": "请选择一个模型",
       "generateFailed": "生成失败"
     }
-  },
-  "audioTransform": {
-    "title": "音频变换",
-    "labels": {
-      "model": "模型",
-      "audio": "音频(必填)",
-      "reference": "参考(可选)",
-      "referenceHelp": "回声消除填环回/远端信号,变声填目标说话者音频。留空则为无条件变换。",
-      "advancedParameters": "高级参数",
-      "advancedParametersHelp": "引擎相关(每行一条 key=value,如 noise_gate=true)",
-      "advancedParametersPlaceholder": "# 可选。LocalVQE 示例:\n# noise_gate=true\n# noise_gate_threshold_dbfs=-50"
-    },
-    "input": {
-      "upload": "上传",
-      "uploadDescription": "将文件拖到这里,或",
-      "uploadBrowse": "浏览选择",
-      "record": "录音",
-      "startRecording": "开始录音",
-      "stop": "停止",
-      "encoding": "编码中…",
-      "clear": "清除",
-      "microphoneUnavailable": "当前浏览器无法使用麦克风采集。",
-      "echoNotice": "浏览器通常默认启用自带的 WebRTC 回声消除与降噪,这往往比让 LocalVQE 处理原始音频效果更差。",
-      "echoTest": "回声测试(播放参考音频的同时录制麦克风)",
-      "stopEchoTest": "停止回声测试"
-    },
-    "result": {
-      "audio": "音频",
-      "reference": "参考信号",
-      "inputSpectrum": "输入频谱",
-      "outputSpectrum": "输出频谱",
-      "outputSpectrumHint": "选择变换对象以对比衰减",
-      "output": "输出"
-    },
-    "actions": {
-      "transform": "开始变换",
-      "processing": "处理中…"
-    },
-    "empty": "选择一个音频文件(及可选参考音频)开始变换"
   },
   "talk": {
     "title": "通话",
@@ -455,7 +189,7 @@
   },
   "request": {
     "heading": "Request",
-    "copyCurl": "复制为 cURL",
+    "copyCurl": "Copy as curl",
     "copied": "Copied"
   }
 }

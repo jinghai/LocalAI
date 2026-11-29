@@ -11,8 +11,11 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/mudler/LocalAI/core/backend"
 	"github.com/mudler/LocalAI/core/config"
+	"github.com/mudler/LocalAI/core/http/auth"
 	mcpTools "github.com/mudler/LocalAI/core/http/endpoints/mcp"
 	"github.com/mudler/LocalAI/core/http/middleware"
+	"github.com/mudler/LocalAI/core/priority"
+	"github.com/mudler/LocalAI/core/privacy"
 	"github.com/mudler/LocalAI/core/schema"
 	"github.com/mudler/LocalAI/core/services/cloudproxy"
 	"github.com/mudler/LocalAI/pkg/functions"
@@ -23,6 +26,7 @@ import (
 	"github.com/mudler/LocalAI/pkg/model"
 
 	"github.com/mudler/xlog"
+	"gorm.io/gorm"
 )
 
 // messageText returns the textual content of a message, preferring the
@@ -212,13 +216,92 @@ func applyAutoparserOverride(
 	return []schema.Choice{newChoice}
 }
 
+// requestedToolNames names the tools a request already carries, so server-side
+// MCP injection does not offer the same tool twice. When a host (e.g. studio)
+// executes the tools it sent, running the model-configured server copy as well
+// would duplicate the schema sent to the model and race the two executors.
+func requestedToolNames(input *schema.OpenAIRequest) map[string]struct{} {
+	out := map[string]struct{}{}
+	if input == nil {
+		return out
+	}
+	for _, fn := range input.Functions {
+		if fn.Name != "" {
+			out[fn.Name] = struct{}{}
+		}
+	}
+	for _, tool := range input.Tools {
+		if tool.Function.Name != "" {
+			out[tool.Function.Name] = struct{}{}
+		}
+	}
+	return out
+}
+
+// selectMCPServers returns the MCP servers a chat request enables: the ones
+// named in metadata.mcp_servers or, with mcp.auto, every configured server when
+// the request names none. mcp.auto exists because plain OpenAI clients cannot
+// send that metadata and would otherwise never reach server-side tools. The
+// assistant modality brings its own tools and is left alone. autoPermitted is
+// consulted only when the automatic path would apply, so plain chat requests
+// on models without mcp.auto pay no permission lookup.
+func selectMCPServers(cfg *config.ModelConfig, requested []string, assistantMode bool, autoPermitted func() bool) []string {
+	if len(requested) > 0 || assistantMode || !cfg.MCP.Auto || !cfg.MCP.HasMCPServers() {
+		return requested
+	}
+	if autoPermitted != nil && !autoPermitted() {
+		return requested
+	}
+	names, err := cfg.MCP.ServerNames()
+	if err != nil {
+		xlog.Error("Failed to parse MCP config", "error", err)
+		return requested
+	}
+	return names
+}
+
+// mcpAutoPermitted reports whether mcp.auto may turn this chat request into a
+// server-side MCP request. It applies the same controls as the dedicated MCP
+// routes: the instance switch (LOCALAI_DISABLE_MCP) and, when auth is on, the
+// caller's "mcp" feature. A denied request is answered as a plain chat rather
+// than refused, because the client did not ask for MCP; it only reached a
+// model that offers it. Without an auth database only the instance switch
+// applies, matching auth.RequireFeature.
+func mcpAutoPermitted(c echo.Context, appConfig *config.ApplicationConfig, authDB *gorm.DB) bool {
+	if appConfig != nil && appConfig.DisableMCP {
+		return false
+	}
+	if authDB == nil {
+		return true
+	}
+	return auth.HasFeatureAccess(authDB, auth.GetUser(c), auth.FeatureMCP)
+}
+
+// dropOfferedTools hides from exec the tools the request already carries, so
+// they are neither discovered, recognised nor executed server-side. A request
+// that offers no tools gets exec back unchanged.
+func dropOfferedTools(exec mcpTools.ToolExecutor, input *schema.OpenAIRequest) mcpTools.ToolExecutor {
+	requested := requestedToolNames(input)
+	if len(requested) == 0 {
+		return exec
+	}
+	return mcpTools.Only(exec, func(name string) bool {
+		_, offered := requested[name]
+		return !offered
+	})
+}
+
 // ChatEndpoint is the OpenAI Completion API endpoint https://platform.openai.com/docs/api-reference/chat/create
 // @Summary Generate a chat completions for a given prompt and model.
 // @Tags inference
 // @Param request body schema.OpenAIRequest true "query params"
 // @Success 200 {object} schema.OpenAIResponse "Response"
 // @Router /v1/chat/completions [post]
-func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator *templates.Evaluator, startupOptions *config.ApplicationConfig, natsClient mcpTools.MCPNATSClient, assistantHolder *mcpTools.LocalAIAssistantHolder, compressor middleware.ChatCompressor) echo.HandlerFunc {
+func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator *templates.Evaluator, startupOptions *config.ApplicationConfig, agentControl mcpTools.AgentControl, assistantHolder *mcpTools.LocalAIAssistantHolder, addonTools *mcpTools.AddonToolProvider, compressor middleware.ChatCompressor, authDB ...*gorm.DB) echo.HandlerFunc {
+	var db *gorm.DB
+	if len(authDB) > 0 {
+		db = authDB[0]
+	}
 	return func(c echo.Context) error {
 		var textContentToReturn string
 		id := uuid.New().String()
@@ -277,18 +360,15 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 		// per-model MCP servers in the same chat session by design).
 		assistantMode := mcpTools.LocalAIAssistantFromMetadata(input.Metadata)
 		if assistantMode {
-			if err := requireAssistantAccess(c, startupOptions.Auth.Enabled); err != nil {
+			if err := requireAssistantOn(c, startupOptions.Auth.Enabled, startupOptions.DisableChatsLocalAIAdmin); err != nil {
 				return err
-			}
-			// Read the disable flag live: an admin can flip it via /api/settings
-			// and the next request must see the change without a restart.
-			if startupOptions.DisableLocalAIAssistant {
-				return echo.NewHTTPError(http.StatusServiceUnavailable, "LocalAI Assistant is disabled on this server")
 			}
 			if assistantHolder == nil || !assistantHolder.HasTools() {
 				return echo.NewHTTPError(http.StatusServiceUnavailable, "LocalAI Assistant is not available on this server")
 			}
-			mcpExecutor = assistantHolder.Executor()
+			// The tools act as the person who asked: a request that the
+			// person may not make fails the same way as it does over the API.
+			mcpExecutor = mcpTools.AsUser(assistantHolder.Executor(), auth.GetUser(c))
 			mcpFuncs, discErr := mcpExecutor.DiscoverTools(c.Request().Context())
 			if discErr != nil {
 				xlog.Error("Failed to discover LocalAI Assistant tools", "error", discErr)
@@ -313,17 +393,23 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 			xlog.Debug("LocalAI Assistant tools injected", "count", len(mcpFuncs))
 		}
 
+		mcpServers = selectMCPServers(config, mcpServers, assistantMode, func() bool {
+			return mcpAutoPermitted(c, startupOptions, db)
+		})
+
 		// MCP prompt and resource injection (extracted before tool injection)
 		mcpPromptName, mcpPromptArgs := mcpTools.MCPPromptFromMetadata(input.Metadata)
 		mcpResourceURIs := mcpTools.MCPResourcesFromMetadata(input.Metadata)
 
+		serverTools := false
 		if (len(mcpServers) > 0 || mcpPromptName != "" || len(mcpResourceURIs) > 0) && (config.MCP.Servers != "" || config.MCP.Stdio != "") {
 			remote, stdio, mcpErr := config.MCP.MCPConfigFromYAML()
 			if mcpErr == nil {
-				mcpExecutor = mcpTools.NewToolExecutor(c.Request().Context(), natsClient, config.Name, remote, stdio, mcpServers)
+				mcpExecutor = mcpTools.NewToolExecutor(c.Request().Context(), agentControl, config.MCPSessionKey(), remote, stdio, mcpServers)
+				mcpExecutor = dropOfferedTools(mcpExecutor, input)
 
 				// Prompt and resource injection (pre-processing step — resolves locally regardless of distributed mode)
-				namedSessions, sessErr := mcpTools.NamedSessionsFromMCPConfig(config.Name, remote, stdio, mcpServers)
+				namedSessions, sessErr := mcpTools.NamedSessionsFromMCPConfig(config.MCPSessionKey(), remote, stdio, mcpServers)
 				if sessErr == nil && len(namedSessions) > 0 {
 					mcpCtx, _ := mcpTools.InjectMCPContext(c.Request().Context(), namedSessions, mcpPromptName, mcpPromptArgs, mcpResourceURIs)
 					if mcpCtx != nil {
@@ -341,6 +427,7 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 							input.Tools = append(input.Tools, functions.Tool{Type: "function", Function: fn})
 						}
 						shouldUseFn = len(funcs) > 0 && config.ShouldUseFunctions()
+						serverTools = len(mcpFuncs) > 0
 						xlog.Debug("MCP tools injected", "count", len(mcpFuncs), "total_funcs", len(funcs))
 					} else {
 						xlog.Error("Failed to discover MCP tools", "error", discErr)
@@ -350,6 +437,34 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 				xlog.Error("Failed to parse MCP config", "error", mcpErr)
 			}
 		}
+
+		// Add-on tools: bound to the authenticated principal of this request
+		// and served by the host broker. They are added next to the tools
+		// above; a surface that is not wired for them answers with a typed
+		// error rather than ignoring the opt-in.
+		if addonOn, addonIDs := mcpTools.AddonToolsSelectionFromMetadata(input.Metadata); addonOn {
+			if addonTools == nil {
+				return mcpTools.RejectAddonTools(c)
+			}
+			addonExec, addonErr := addonTools.ExecutorForAddons(c, addonIDs)
+			if addonErr != nil {
+				xlog.Warn("Add-on tools refused", "error", addonErr)
+				return mcpTools.AddonToolsHTTPError(addonErr)
+			}
+			if addonExec.HasTools() {
+				addonFuncs, _ := addonExec.DiscoverTools(c.Request().Context())
+				for _, fn := range addonFuncs {
+					funcs = append(funcs, fn)
+					input.Tools = append(input.Tools, functions.Tool{Type: "function", Function: fn})
+				}
+				shouldUseFn = len(funcs) > 0 && config.ShouldUseFunctions()
+				mcpExecutor = mcpTools.CombineExecutors(mcpExecutor, addonExec)
+				xlog.Debug("Add-on tools injected", "count", len(addonFuncs))
+			}
+		}
+		// Before compression, which may summarise away numbers the client sent.
+		evidence := newEvidenceGate(config, input.Messages)
+		require := newToolRequirement(config, input, serverTools && !assistantMode, shouldUseFn)
 		if err := middleware.CompressChatRequest(c, compressor); err != nil {
 			return err
 		}
@@ -409,7 +524,7 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 				fs := &functions.JSONFunctionStructure{
 					AnyOf: []functions.Item{d.JsonSchema.Schema},
 				}
-				g, err := fs.Grammar(config.FunctionsConfig.GrammarOptions()...)
+				g, err := config.SchemaGrammar(*fs)
 				if err == nil {
 					input.Grammar = g
 				} else {
@@ -442,6 +557,14 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 
 			// Append the no action function
 			if !config.FunctionsConfig.DisableNoAction && !strictMode {
+				if require != nil {
+					g, err := config.SchemaGrammar(config.FunctionsConfig.ToJSONStructure(funcs))
+					if err == nil {
+						require.grammar = g
+					} else {
+						xlog.Error("Failed generating grammar", "error", err)
+					}
+				}
 				funcs = append(funcs, noActionGrammar)
 			}
 
@@ -451,15 +574,18 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 			}
 
 			// Update input grammar or json_schema based on use_llama_grammar option
-			jsStruct := funcs.ToJSONStructure(config.FunctionsConfig.FunctionNameKey, config.FunctionsConfig.FunctionNameKey)
-			g, err := jsStruct.Grammar(config.FunctionsConfig.GrammarOptions()...)
+			jsStruct := config.FunctionsConfig.ToJSONStructure(funcs)
+			g, err := config.SchemaGrammar(jsStruct)
 			if err == nil {
 				config.Grammar = g
 			} else {
 				xlog.Error("Failed generating grammar", "error", err)
 			}
+			if require != nil {
+				require.clientGrammar = config.Grammar
+			}
 		case input.JSONFunctionGrammarObject != nil:
-			g, err := input.JSONFunctionGrammarObject.Grammar(config.FunctionsConfig.GrammarOptions()...)
+			g, err := config.SchemaGrammar(*input.JSONFunctionGrammarObject)
 			if err == nil {
 				config.Grammar = g
 			} else {
@@ -487,7 +613,7 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 		if !config.TemplateConfig.UseTokenizerTemplate {
 			predInput = evaluator.TemplateMessages(*input, input.Messages, config, funcs, shouldUseFn)
 
-			xlog.Debug("Prompt (after templating)", "prompt", predInput)
+			xlog.Debug("Prompt (after templating)", "prompt", privacy.Redact(c.Request().Context(), predInput))
 			if config.Grammar != "" {
 				xlog.Debug("Grammar", "grammar", config.Grammar)
 			}
@@ -501,6 +627,8 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 			c.Response().Header().Set("Cache-Control", "no-cache")
 			c.Response().Header().Set("Connection", "keep-alive")
 			c.Response().Header().Set("X-Correlation-ID", id)
+			// The tier that applied, which OpenAI echoes in every chunk.
+			serviceTier := priority.Of(input.Context).ServiceTier()
 
 			mcpStreamMaxIterations := 10
 			if config.Agent.MaxIterations > 0 {
@@ -522,6 +650,7 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 						xlog.Debug("MCP stream re-templating", "iteration", mcpStreamIter)
 					}
 				}
+				require.apply(input, config, mcpStreamIter)
 
 				responses := make(chan schema.OpenAIResponse)
 				ended := make(chan streamWorkerResult, 1)
@@ -537,9 +666,71 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 				}()
 
 				var finalUsage backend.TokenUsage
+				// wroteChunk records whether this iteration sent anything. The
+				// chunks go to the raw writer, so c.Response().Committed stays
+				// false and cannot tell.
+				wroteChunk := false
 				toolsCalled := false
 				var collectedToolCalls []schema.ToolCall
-				var collectedContent string
+				var collectedContent strings.Builder
+				var chunk sseChunkWriter
+
+				// sendChunk writes one chunk without flushing it, and reports
+				// whether it wrote anything.
+				sendChunk := func(ev schema.OpenAIResponse) (bool, error) {
+					if len(ev.Choices) == 0 {
+						xlog.Debug("No choices in the response, skipping")
+						return false, nil
+					}
+					if len(ev.Choices[0].Delta.ToolCalls) > 0 {
+						toolsCalled = true
+						// Collect and merge tool call deltas for MCP execution
+						if hasMCPToolsStream {
+							collectedToolCalls = mergeToolCallDeltas(collectedToolCalls, ev.Choices[0].Delta.ToolCalls)
+						}
+					}
+					// Extract the raw content delta string once per chunk;
+					// both the MCP collector and the PII filter need it
+					// and the type-switch is otherwise duplicated.
+					var rawContent string
+					haveContent := false
+					if ev.Choices[0].Delta != nil && ev.Choices[0].Delta.Content != nil {
+						switch v := ev.Choices[0].Delta.Content.(type) {
+						case string:
+							rawContent = v
+							haveContent = true
+						case *string:
+							if v != nil {
+								rawContent = *v
+								haveContent = true
+							}
+						}
+					}
+					// Collect content for MCP conversation history and automatic tool parsing fallback.
+					// We collect the RAW (unfiltered) content so the model's tool-call
+					// markup keeps parsing correctly even when PII redaction would mask
+					// substrings.
+					if (hasMCPToolsStream || config.FunctionsConfig.AutomaticToolParsingFallback || evidence != nil) && haveContent {
+						collectedContent.WriteString(rawContent)
+					}
+					// OpenAI echoes the tier that applied in every chunk.
+					ev.ServiceTier = serviceTier
+					respData, err := chunk.encode(ev)
+					if err != nil {
+						xlog.Debug("Failed to marshal response", "error", err)
+						input.Cancel()
+						return false, nil
+					}
+					xlog.Debug("Sending chunk", "chunk", redactedJSON{ctx: c.Request().Context(), data: chunk.payload()})
+					_, err = c.Response().Writer.Write(respData)
+					if err != nil {
+						xlog.Debug("Sending chunk failed", "error", err)
+						input.Cancel()
+						return false, err
+					}
+					wroteChunk = true
+					return true, nil
+				}
 
 			LOOP:
 				for {
@@ -550,61 +741,51 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 						input.Cancel()
 						break LOOP
 					case ev := <-responses:
-						if len(ev.Choices) == 0 {
-							xlog.Debug("No choices in the response, skipping")
-							continue
-						}
-						if len(ev.Choices[0].Delta.ToolCalls) > 0 {
-							toolsCalled = true
-							// Collect and merge tool call deltas for MCP execution
-							if hasMCPToolsStream {
-								collectedToolCalls = mergeToolCallDeltas(collectedToolCalls, ev.Choices[0].Delta.ToolCalls)
-							}
-						}
-						// Extract the raw content delta string once per chunk;
-						// both the MCP collector and the PII filter need it
-						// and the type-switch is otherwise duplicated.
-						var rawContent string
-						haveContent := false
-						if ev.Choices[0].Delta != nil && ev.Choices[0].Delta.Content != nil {
-							switch v := ev.Choices[0].Delta.Content.(type) {
-							case string:
-								rawContent = v
-								haveContent = true
-							case *string:
-								if v != nil {
-									rawContent = *v
-									haveContent = true
-								}
-							}
-						}
-						// Collect content for MCP conversation history and automatic tool parsing fallback.
-						// We collect the RAW (unfiltered) content so the model's tool-call
-						// markup keeps parsing correctly even when PII redaction would mask
-						// substrings.
-						if (hasMCPToolsStream || config.FunctionsConfig.AutomaticToolParsingFallback) && haveContent {
-							collectedContent += rawContent
-						}
-						respData, err := json.Marshal(ev)
+						wrote, err := sendChunk(ev)
 						if err != nil {
-							xlog.Debug("Failed to marshal response", "error", err)
-							input.Cancel()
-							continue
-						}
-						xlog.Debug("Sending chunk", "chunk", string(respData))
-						_, err = fmt.Fprintf(c.Response().Writer, "data: %s\n\n", string(respData))
-						if err != nil {
-							xlog.Debug("Sending chunk failed", "error", err)
-							input.Cancel()
 							return err
 						}
-						c.Response().Flush()
+						// Write the chunks the worker already has ready, then
+						// flush once: each flush is a write to the socket. A
+						// chunk that is not ready is not waited for, and the
+						// batch is capped so a cancelled request is noticed.
+					BATCH:
+						for range maxChunksPerFlush {
+							select {
+							case next, ok := <-responses:
+								if !ok {
+									break BATCH
+								}
+								w, err := sendChunk(next)
+								if err != nil {
+									return err
+								}
+								wrote = wrote || w
+							default:
+								break BATCH
+							}
+						}
+						if wrote {
+							c.Response().Flush()
+						}
 					case res := <-ended:
 						if res.err == nil {
 							finalUsage = res.usage
 							break LOOP
 						}
 						xlog.Error("Stream ended with error", "error", res.err)
+
+						// Nothing was sent yet, so the status line is still
+						// open: answer with a real HTTP error instead of an
+						// error chunk on a 200 stream. Clients then handle it
+						// like the same failure on a non-streaming request.
+						if mcpStreamIter == 0 && !wroteChunk {
+							h := c.Response().Header()
+							h.Del("Content-Type")
+							h.Del("Cache-Control")
+							h.Del("Connection")
+							return backendRequestError(res.err)
+						}
 
 						errorResp := schema.ErrorResponse{
 							Error: &schema.APIError{
@@ -651,7 +832,7 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 						// Append assistant message with tool_calls
 						assistantMsg := schema.Message{
 							Role:      "assistant",
-							Content:   collectedContent,
+							Content:   collectedContent.String(),
 							ToolCalls: collectedToolCalls,
 						}
 						input.Messages = append(input.Messages, assistantMsg)
@@ -666,6 +847,9 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 							if toolErr != nil {
 								xlog.Error("MCP tool execution failed", "tool", tc.FunctionCall.Name, "error", toolErr)
 								toolResult = fmt.Sprintf("Error: %v", toolErr)
+							} else {
+								// A failed call delivers no evidence for the answer.
+								evidence.markToolExecuted(toolResult)
 							}
 							input.Messages = append(input.Messages, schema.Message{
 								Role:          "tool",
@@ -694,8 +878,8 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 
 				// Automatic tool parsing fallback for streaming: when no tools were
 				// requested but the model emitted tool call markup, parse and emit them.
-				if !shouldUseFn && config.FunctionsConfig.AutomaticToolParsingFallback && collectedContent != "" && !toolsCalled {
-					parsed := functions.ParseFunctionCall(collectedContent, config.FunctionsConfig)
+				if !shouldUseFn && config.FunctionsConfig.AutomaticToolParsingFallback && collectedContent.Len() > 0 && !toolsCalled {
+					parsed := functions.ParseFunctionCall(collectedContent.String(), config.FunctionsConfig)
 					for i, fc := range parsed {
 						toolCallID := fc.ID
 						if toolCallID == "" {
@@ -720,12 +904,31 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 								},
 								Index: 0,
 							}},
-							Object: "chat.completion.chunk",
+							Object:      "chat.completion.chunk",
+							ServiceTier: serviceTier,
 						}
 						respData, _ := json.Marshal(toolCallMsg)
 						fmt.Fprintf(c.Response().Writer, "data: %s\n\n", respData)
 						c.Response().Flush()
 						toolsCalled = true
+					}
+				}
+
+				// The answer has been streamed already, so the note can only
+				// follow it as one more content delta.
+				if !toolsCalled {
+					if note := evidence.suffix(collectedContent.String()); note != "" {
+						noteChunk := schema.OpenAIResponse{
+							ID:          id,
+							Created:     created,
+							Model:       input.Model,
+							Choices:     []schema.Choice{{Index: 0, Delta: &schema.Message{Content: &note}}},
+							Object:      "chat.completion.chunk",
+							ServiceTier: serviceTier,
+						}
+						noteData, _ := json.Marshal(noteChunk)
+						fmt.Fprintf(c.Response().Writer, "data: %s\n\n", noteData)
+						c.Response().Flush()
 					}
 				}
 
@@ -755,7 +958,8 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 							Delta:        &schema.Message{},
 						},
 					},
-					Object: "chat.completion.chunk",
+					Object:      "chat.completion.chunk",
+					ServiceTier: serviceTier,
 				}
 				respData, _ := json.Marshal(resp)
 
@@ -776,7 +980,7 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 				if input.StreamOptions != nil && input.StreamOptions.IncludeUsage {
 					trailerUsage := streamUsageFromTokenUsage(finalUsage, extraUsage)
 					trailerUsage.CompressionMeta = middleware.CompressionMetadata(c)
-					trailer := streamUsageTrailerJSON(id, input.Model, created, trailerUsage)
+					trailer := streamUsageTrailerJSON(id, input.Model, created, trailerUsage, serviceTier)
 					_, _ = fmt.Fprintf(c.Response().Writer, "data: %s\n\n", trailer)
 				}
 
@@ -810,6 +1014,7 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 						xlog.Debug("MCP re-templating", "iteration", mcpIteration, "prompt_len", len(predInput))
 					}
 				}
+				require.apply(input, config, mcpIteration)
 
 				// Detect if thinking token is already in prompt or template
 				var template string
@@ -818,7 +1023,7 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 				} else {
 					template = predInput
 				}
-				thinkingStartToken := reason.DetectThinkingStartToken(template, &config.ReasoningConfig)
+				thinkingStartToken := thinkingStartTokenFor(config, template)
 
 				xlog.Debug("Thinking start token", "thinkingStartToken", thinkingStartToken, "template", template)
 
@@ -878,7 +1083,7 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 					},
 				)
 				if err != nil {
-					return err
+					return backendRequestError(err)
 				}
 
 				// For non-tool requests: prefer C++ autoparser chat deltas over
@@ -1088,11 +1293,14 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 							if mcpExecutor == nil || !mcpExecutor.IsTool(tc.FunctionCall.Name) {
 								continue
 							}
-							xlog.Debug("Executing MCP tool", "tool", tc.FunctionCall.Name, "arguments", tc.FunctionCall.Arguments, "iteration", mcpIteration)
+							xlog.Debug("Executing MCP tool", "tool", tc.FunctionCall.Name, "arguments", privacy.Redact(c.Request().Context(), tc.FunctionCall.Arguments), "iteration", mcpIteration)
 							toolResult, toolErr := mcpExecutor.ExecuteTool(c.Request().Context(), tc.FunctionCall.Name, tc.FunctionCall.Arguments)
 							if toolErr != nil {
 								xlog.Error("MCP tool execution failed", "tool", tc.FunctionCall.Name, "error", toolErr)
 								toolResult = fmt.Sprintf("Error: %v", toolErr)
+							} else {
+								// A failed call delivers no evidence for the answer.
+								evidence.markToolExecuted(toolResult)
 							}
 							input.Messages = append(input.Messages, schema.Message{
 								Role:          "tool",
@@ -1123,6 +1331,8 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 					}
 				}
 
+				evidence.apply(result)
+
 				// No MCP tools to execute (or no MCP tools configured), return response
 				usage := schema.OpenAIUsage{
 					PromptTokens:     tokenUsage.Prompt,
@@ -1142,9 +1352,11 @@ func ChatEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator
 					Choices: result,
 					Object:  "chat.completion",
 					Usage:   &usage,
+					// The tier that applied, as OpenAI echoes it.
+					ServiceTier: priority.Of(input.Context).ServiceTier(),
 				}
 				respData, _ := json.Marshal(resp)
-				xlog.Debug("Response", "response", string(respData))
+				xlog.Debug("Response", "response", privacy.Redact(c.Request().Context(), string(respData)))
 
 				middleware.StampUsage(c, input.Model, usage.PromptTokens, usage.CompletionTokens)
 
@@ -1180,9 +1392,9 @@ func handleQuestion(config *config.ModelConfig, funcResults []functions.FuncCall
 		switch message := m.(type) {
 		case string:
 			if message != "" {
-				xlog.Debug("Reply received from LLM", "message", message)
+				xlog.Debug("Reply received from LLM", "message", config.FunctionsConfig.LogText(message))
 				message = backend.Finetune(*config, prompt, message)
-				xlog.Debug("Reply received from LLM(finetuned)", "message", message)
+				xlog.Debug("Reply received from LLM(finetuned)", "message", config.FunctionsConfig.LogText(message))
 
 				return message, nil
 			}

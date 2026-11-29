@@ -13,6 +13,8 @@ import (
 	"github.com/mudler/LocalAI/core/backend"
 	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/services/routing/corpus"
+	"github.com/mudler/LocalAI/core/services/routing/router"
+	"github.com/mudler/LocalAI/pkg/reasoning"
 	"gopkg.in/yaml.v3"
 )
 
@@ -64,16 +66,16 @@ func (l *lazyScorer) Score(ctx context.Context, prompt string, stablePrefixLen i
 
 // TokenCounter returns a func so the middleware's literal field type accepts
 // it as a method value without importing core/http/middleware from here.
-func (a *Application) TokenCounter(modelName string) func(string) (int, error) {
+func (a *Application) TokenCounter(modelName string) router.Tokenizer {
 	if a.adapterConfig(modelName) == nil {
 		return nil
 	}
-	return func(text string) (int, error) {
+	return func(ctx context.Context, text string) (int, error) {
 		cfg := a.adapterConfig(modelName)
 		if cfg == nil {
 			return 0, fmt.Errorf("token counter: model %q no longer available", modelName)
 		}
-		resp, err := backend.ModelTokenize(text, a.modelLoader, *cfg, a.applicationConfig)
+		resp, err := backend.ModelTokenizeCtx(ctx, text, a.modelLoader, *cfg, a.applicationConfig)
 		if err != nil {
 			return 0, err
 		}
@@ -119,7 +121,14 @@ func (a *Application) EmbedderFingerprint(modelName string) (string, error) {
 	if cfg == nil {
 		return "", fmt.Errorf("embedding model %q not available", modelName)
 	}
-	raw, err := yaml.Marshal(cfg)
+	// Reasoning never changes the embedding space, but a chat request against
+	// this model may persist probed reasoning slots into the shared config
+	// (persistProbedReasoning). Hashing them would move the fingerprint on
+	// such a request and leave every knn router built on this embedder failing
+	// with ErrLiveEmbeddingMismatch until restart.
+	hashed := *cfg
+	hashed.ReasoningConfig = reasoning.Config{}
+	raw, err := yaml.Marshal(&hashed)
 	if err != nil {
 		return "", fmt.Errorf("fingerprint embedding model %q config: %w", modelName, err)
 	}

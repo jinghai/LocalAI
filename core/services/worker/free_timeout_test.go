@@ -3,9 +3,7 @@ package worker
 import (
 	"context"
 	"net"
-	"os"
-	"strconv"
-	"syscall"
+	"os/exec"
 
 	process "github.com/mudler/go-processmanager"
 	gogrpc "google.golang.org/grpc"
@@ -20,18 +18,6 @@ import (
 // liveness helpers all go through go-processmanager's pidfile, which Stop
 // deletes as part of releasing the handle, so they report "not alive" even if
 // the signal never landed. Only asking the kernel proves termination.
-func pidAlive(pid string) bool {
-	n, err := strconv.Atoi(pid)
-	if err != nil {
-		return false
-	}
-	proc, err := os.FindProcess(n)
-	if err != nil {
-		return false
-	}
-	return proc.Signal(syscall.Signal(0)) == nil
-}
-
 // hangingBackend is a real gRPC backend server whose Free handler never
 // returns. It models the production failure mode: 37 Python backends default to
 // PYTHON_GRPC_MAX_WORKERS=1, so while a LoadModel handler is wedged (e.g.
@@ -82,9 +68,11 @@ var _ = Describe("Stopping a backend whose Free never returns", func() {
 		// actually dead afterwards, not merely that Stop() returned. It
 		// outlives every timeout below, so if it is gone at the end it is
 		// because the supervisor signalled it.
+		sleepPath, err := exec.LookPath("sleep")
+		Expect(err).NotTo(HaveOccurred())
 		proc = process.New(
 			process.WithTemporaryStateDir(),
-			process.WithName("/bin/sleep"),
+			process.WithName(sleepPath),
 			process.WithArgs("300"),
 		)
 		Expect(proc.Run()).To(Succeed())

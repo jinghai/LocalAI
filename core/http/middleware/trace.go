@@ -3,6 +3,8 @@ package middleware
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net"
@@ -18,6 +20,8 @@ import (
 	"github.com/labstack/echo/v4"
 	"github.com/mudler/LocalAI/core/application"
 	"github.com/mudler/LocalAI/core/http/auth"
+	"github.com/mudler/LocalAI/core/privacy"
+	"github.com/mudler/LocalAI/core/schema"
 	"github.com/mudler/LocalAI/core/trace/tracepersist"
 	"github.com/mudler/xlog"
 )
@@ -51,8 +55,8 @@ type APIExchange struct {
 	Error     string              `json:"error,omitempty"`
 	UserID    string              `json:"user_id,omitempty"`
 	UserName  string              `json:"user_name,omitempty"`
-	// ClientIP is the caller's address as resolved by echo (honours
-	// X-Forwarded-For / X-Real-IP behind a trusted proxy), and UserAgent
+	// ClientIP is the caller's address as resolved by echo's IPExtractor (forwarding
+	// headers count only from a trusted proxy), and UserAgent
 	// is the raw User-Agent header. Both are surfaced in the admin Traces
 	// UI so an operator can tell who/what issued each request.
 	ClientIP  string `json:"client_ip,omitempty"`
@@ -84,7 +88,7 @@ func initializeTracing(dataPath string, maxItems int) {
 	}
 	key := filepath.Join(dataPath, strconv.Itoa(maxItems))
 	mu.Lock()
-	if traceBuffer != nil && traceStoreKey == key {
+	if traceBuffer != nil && traceStoreKey == key && (traceStore == nil || !traceStore.Closed()) {
 		mu.Unlock()
 		return
 	}
@@ -134,7 +138,7 @@ func initializeTracing(dataPath string, maxItems int) {
 				}
 				mu.Unlock()
 				if command.store != nil {
-					if err := command.store.Append(exchange.ID, exchange); err != nil {
+					if err := command.store.Append(exchange.ID, exchange); err != nil && !errors.Is(err, tracepersist.ErrClosed) {
 						xlog.Warn("Failed to persist API trace", "error", err)
 					}
 				}
@@ -214,13 +218,14 @@ func (w *bodyWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 // land in the in-memory trace buffer. Keys are canonical — http.Header
 // stores them that way, so range yields canonical keys directly.
 var sensitiveTraceHeaders = map[string]struct{}{
-	"Authorization":       {},
-	"Proxy-Authorization": {},
-	"Cookie":              {},
-	"Set-Cookie":          {},
-	"X-Api-Key":           {},
-	"Xi-Api-Key":          {},
-	"X-Auth-Token":        {},
+	"Authorization":          {},
+	"Proxy-Authorization":    {},
+	"Cookie":                 {},
+	"Set-Cookie":             {},
+	"X-Api-Key":              {},
+	"Xi-Api-Key":             {},
+	"X-Auth-Token":           {},
+	"Sec-Websocket-Protocol": {},
 }
 
 func redactSensitiveHeaders(h http.Header) http.Header {
@@ -233,7 +238,7 @@ func redactSensitiveHeaders(h http.Header) http.Header {
 	return out
 }
 
-// TraceMiddleware intercepts and logs JSON API requests and responses
+// TraceMiddleware logs JSON exchanges and transcription upload metadata.
 func TraceMiddleware(app *application.Application) echo.MiddlewareFunc {
 	initializeTracing(app.ApplicationConfig().DataPath, app.ApplicationConfig().TracingMaxItems)
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
@@ -241,20 +246,44 @@ func TraceMiddleware(app *application.Application) echo.MiddlewareFunc {
 			if !app.ApplicationConfig().EnableTracing {
 				return next(c)
 			}
-
-			ct, _, _ := mime.ParseMediaType(c.Request().Header.Get("Content-Type"))
-			if ct != "application/json" {
+			// A zero-retention request leaves no trace: it would hold the bodies.
+			if !privacy.Allows(c.Request().Context(), privacy.StoreTrace) {
 				return next(c)
 			}
 
-			body, err := io.ReadAll(c.Request().Body)
-			if err != nil {
-				xlog.Error("Failed to read request body")
-				return err
+			// Biometric routes can carry vectors in either direction and JSON
+			// diarization carries base64 audio even without profile export.
+			// Exclude the whole exchange before reading or wrapping bodies,
+			// including registration if tracing is installed globally later.
+			switch c.Path() {
+			case "/v1/audio/diarization", "/audio/diarization", "/v1/voice/register":
+				return next(c)
+			// A join token is a credential: the mint response holds it in plain
+			// text, and a worker sends a token in the body of its registration.
+			case "/api/cluster/join-tokens", "/api/node/register":
+				return next(c)
 			}
 
-			// Restore the body for downstream handlers
-			c.Request().Body = io.NopCloser(bytes.NewBuffer(body))
+			ct, _, _ := mime.ParseMediaType(c.Request().Header.Get("Content-Type"))
+			multipartTranscription := ct == "multipart/form-data" && (c.Path() == "/v1/audio/transcriptions" || c.Path() == "/audio/transcriptions")
+			if ct != "application/json" && !multipartTranscription {
+				return next(c)
+			}
+
+			var body []byte
+			if !multipartTranscription {
+				var err error
+				body, err = io.ReadAll(c.Request().Body)
+				if err != nil {
+					xlog.Error("Failed to read request body")
+					return err
+				}
+				c.Request().Body = io.NopCloser(bytes.NewBuffer(body))
+			} else {
+				// Leave the upload untouched. Only the endpoint should parse or
+				// spool audio, regardless of the configured trace capture limit.
+				body = []byte(`{"body_omitted":"multipart upload omitted"}`)
+			}
 
 			startTime := time.Now()
 
@@ -306,14 +335,30 @@ func TraceMiddleware(app *application.Application) echo.MiddlewareFunc {
 			c.Response().Writer = mw
 
 			handlerErr := next(c)
+			if multipartTranscription {
+				metadata := map[string]string{"body_omitted": "multipart upload omitted"}
+				if input, ok := c.Get(CONTEXT_LOCALS_KEY_LOCALAI_REQUEST).(*schema.OpenAIRequest); ok && input != nil {
+					metadata["model"] = input.Model
+				}
+				body, _ = json.Marshal(metadata)
+				metadataBody, truncated := truncateForTrace(body, maxBodyBytes)
+				exchange.Request.Body = &metadataBody
+				exchange.Request.BodyTruncated = truncated
+				exchange.Request.BodyBytes = len(body)
+			}
 
 			// Restore original writer unconditionally
 			c.Response().Writer = mw.ResponseWriter
 
-			// Determine response status (use 500 if handler errored and no status was set)
+			// Echo renders returned errors after middleware unwinds. Its default
+			// response status is already 200, so use the error while uncommitted.
 			status := c.Response().Status
-			if status == 0 && handlerErr != nil {
+			if handlerErr != nil && !c.Response().Committed {
 				status = http.StatusInternalServerError
+				var httpErr *echo.HTTPError
+				if errors.As(handlerErr, &httpErr) {
+					status = httpErr.Code
+				}
 			}
 
 			// Create exchange log (always, even on error). Sensitive headers

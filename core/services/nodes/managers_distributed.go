@@ -6,28 +6,29 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/gallery"
 	"github.com/mudler/LocalAI/core/services/galleryop"
-	"github.com/mudler/LocalAI/core/services/messaging"
+	"github.com/mudler/LocalAI/core/services/workerctl"
 	"github.com/mudler/LocalAI/pkg/model"
 	"github.com/mudler/LocalAI/pkg/system"
 	"github.com/mudler/xlog"
-	"github.com/nats-io/nats.go"
 )
 
 // DistributedModelManager wraps a local ModelManager and adds NATS fan-out
 // for model deletion so worker nodes clean up stale files.
 type DistributedModelManager struct {
 	local   galleryop.ModelManager
-	adapter *RemoteUnloaderAdapter
+	adapter NodeControl
 }
 
 // NewDistributedModelManager creates a DistributedModelManager.
 // Backend auto-install is disabled because the frontend node delegates
 // inference to workers and never runs backends locally.
-func NewDistributedModelManager(appConfig *config.ApplicationConfig, ml *model.ModelLoader, adapter *RemoteUnloaderAdapter) *DistributedModelManager {
+func NewDistributedModelManager(appConfig *config.ApplicationConfig, ml *model.ModelLoader, adapter NodeControl) *DistributedModelManager {
 	local := galleryop.NewLocalModelManager(appConfig, ml)
 	local.SetAutoInstallBackend(false)
 	return &DistributedModelManager{
@@ -60,17 +61,19 @@ type nodeProgressSink interface {
 // for backend deletion so worker nodes clean up stale files.
 type DistributedBackendManager struct {
 	local            galleryop.BackendManager
-	adapter          *RemoteUnloaderAdapter
+	adapter          NodeControl
 	registry         *NodeRegistry
 	backendGalleries []config.Gallery
 	systemState      *system.SystemState
 	progressSink     nodeProgressSink
+	// maxConcurrent returns max_concurrent_backend_operations. nil means 1.
+	maxConcurrent func() int
 }
 
 // NewDistributedBackendManager creates a DistributedBackendManager.
 // progressSink may be nil to disable per-node OpStatus writes (single-node
 // tests don't need it).
-func NewDistributedBackendManager(appConfig *config.ApplicationConfig, ml *model.ModelLoader, adapter *RemoteUnloaderAdapter, registry *NodeRegistry, progressSink nodeProgressSink) *DistributedBackendManager {
+func NewDistributedBackendManager(appConfig *config.ApplicationConfig, ml *model.ModelLoader, adapter NodeControl, registry *NodeRegistry, progressSink nodeProgressSink) *DistributedBackendManager {
 	return &DistributedBackendManager{
 		local:            galleryop.NewLocalBackendManager(appConfig, ml),
 		adapter:          adapter,
@@ -78,6 +81,7 @@ func NewDistributedBackendManager(appConfig *config.ApplicationConfig, ml *model
 		backendGalleries: appConfig.BackendGalleries,
 		systemState:      appConfig.SystemState,
 		progressSink:     progressSink,
+		maxConcurrent:    appConfig.BackendOperationLimit,
 	}
 }
 
@@ -90,6 +94,12 @@ type NodeOpStatus struct {
 	NodeName string `json:"node_name"`
 	Status   string `json:"status"`
 	Error    string `json:"error,omitempty"`
+	// ErrorKey is the gallery.UpgradeFailureCode of a failed backend upgrade
+	// on the node. Empty for every other operation and outcome.
+	ErrorKey string `json:"error_key,omitempty"`
+	// err is the error of the node as the operation returned it, so a
+	// cluster upgrade keeps its code through the aggregation.
+	err error
 }
 
 // BackendOpResult aggregates per-node outcomes.
@@ -114,6 +124,43 @@ func (r BackendOpResult) Err() error {
 		return nil
 	}
 	return errors.New(strings.Join(failures, "; "))
+}
+
+// UpgradeErr is Err for a backend upgrade. When a node failed or rolled
+// back, it returns a *gallery.UpgradeNodesError that keeps the outcome of
+// every node (updated, failed, rolled back, unconfirmed or queued) with its
+// code, so a reader shows each node instead of one joined string, and
+// errors.Is and gallery.UpgradeCodeOf still see the codes. It is nil when no
+// node failed.
+func (r BackendOpResult) UpgradeErr() error {
+	failed := false
+	nodes := make([]gallery.UpgradeNodeResult, 0, len(r.Nodes))
+	for _, n := range r.Nodes {
+		res := gallery.UpgradeNodeResult{NodeID: n.NodeID, NodeName: n.NodeName, Message: n.Error, Code: gallery.UpgradeFailureCode(n.ErrorKey)}
+		switch n.Status {
+		case galleryop.NodeStatusSuccess:
+			res.Phase = gallery.UpgradeNodeUpdated
+		case galleryop.NodeStatusRolledBack:
+			res.Phase, res.Err, failed = gallery.UpgradeNodeRolledBack, n.err, true
+		case galleryop.NodeStatusError:
+			res.Phase, res.Err, failed = gallery.UpgradeNodeFailed, n.err, true
+			if res.Err == nil {
+				res.Err = gallery.WithUpgradeCode(gallery.UpgradeFailureUnknown, errors.New(n.Error))
+			}
+			if res.Code == "" {
+				res.Code = gallery.UpgradeCodeOf(res.Err)
+			}
+		case galleryop.NodeStatusUnconfirmed, galleryop.NodeStatusRunningOnWorker:
+			res.Phase = gallery.UpgradeNodeUnconfirmed
+		default:
+			res.Phase = gallery.UpgradeNodeQueued
+		}
+		nodes = append(nodes, res)
+	}
+	if !failed {
+		return nil
+	}
+	return &gallery.UpgradeNodesError{Nodes: nodes}
 }
 
 // enqueueAndDrainBackendOp is the shared scaffolding for
@@ -149,19 +196,22 @@ func (d *DistributedBackendManager) enqueueAndDrainBackendOp(ctx context.Context
 	// and opID is known). Keeping it inline avoids drift between the
 	// BackendOpResult view and the sink view - they're written from the same
 	// code path on the same terminal statuses.
-	emitNodeProgress := func(node BackendNode, status, errMsg string) {
+	emitNodeProgress := func(node BackendNode, status NodeOpStatus) {
 		if d.progressSink == nil || opID == "" {
 			return
 		}
 		d.progressSink.UpdateNodeProgress(opID, node.ID, galleryop.NodeProgress{
 			NodeID:   node.ID,
 			NodeName: node.Name,
-			Status:   status,
-			Error:    errMsg,
+			Status:   status.Status,
+			Error:    status.Error,
+			ErrorKey: status.ErrorKey,
 		})
 	}
 
-	result := BackendOpResult{Nodes: make([]NodeOpStatus, 0, len(allNodes))}
+	// Pick the nodes first, in registry order, so the result keeps that order
+	// whatever the send order is.
+	targets := make([]BackendNode, 0, len(allNodes))
 	for _, node := range allNodes {
 		// Pending nodes haven't been approved yet - no intent to apply.
 		if node.Status == StatusPending {
@@ -177,77 +227,154 @@ func (d *DistributedBackendManager) enqueueAndDrainBackendOp(ctx context.Context
 		if targetNodeIDs != nil && !targetNodeIDs[node.ID] {
 			continue
 		}
-		if err := d.registry.UpsertPendingBackendOp(ctx, node.ID, backend, op, galleriesJSON); err != nil {
-			xlog.Warn("Failed to enqueue backend op", "op", op, "node", node.Name, "backend", backend, "error", err)
-			errMsg := fmt.Sprintf("enqueue failed: %v", err)
-			result.Nodes = append(result.Nodes, NodeOpStatus{
-				NodeID: node.ID, NodeName: node.Name, Status: galleryop.NodeStatusError,
-				Error: errMsg,
-			})
-			emitNodeProgress(node, galleryop.NodeStatusError, errMsg)
-			continue
-		}
-
-		if node.Status != StatusHealthy {
-			// Intent is recorded; reconciler will retry when the node recovers.
-			errMsg := fmt.Sprintf("node %s, will retry when healthy", node.Status)
-			result.Nodes = append(result.Nodes, NodeOpStatus{
-				NodeID: node.ID, NodeName: node.Name, Status: galleryop.NodeStatusQueued,
-				Error: errMsg,
-			})
-			emitNodeProgress(node, galleryop.NodeStatusQueued, errMsg)
-			continue
-		}
-
-		applyErr := apply(node)
-		if applyErr == nil {
-			// Find the row we just upserted and delete it; cheap but requires
-			// a lookup since UpsertPendingBackendOp doesn't return the ID.
-			if err := d.deletePendingRow(ctx, node.ID, backend, op); err != nil {
-				xlog.Debug("Failed to clear pending backend op after success", "error", err)
-			}
-			result.Nodes = append(result.Nodes, NodeOpStatus{
-				NodeID: node.ID, NodeName: node.Name, Status: galleryop.NodeStatusSuccess,
-			})
-			emitNodeProgress(node, galleryop.NodeStatusSuccess, "")
-			continue
-		}
-
-		// Record failure for backoff. If it's an ErrNoResponders, the node's
-		// gone AWOL - mark unhealthy so the router stops picking it too.
-		errMsg := applyErr.Error()
-
-		// Worker-still-installing is a "soft" failure: the worker is most
-		// likely still pulling the OCI image. Keep the row, push NextRetryAt
-		// out so the reconciler does not immediately re-fire another install
-		// while the worker is still busy, and report the in-progress state
-		// to the caller. The next reconciler pass / backend.list confirms
-		// the actual outcome.
-		if errors.Is(applyErr, galleryop.ErrWorkerStillInstalling) {
-			if id, err := d.findPendingRow(ctx, node.ID, backend, op); err == nil {
-				_ = d.registry.RecordPendingBackendOpInFlight(ctx, id, errMsg, d.adapter.InstallTimeout())
-			}
-			result.Nodes = append(result.Nodes, NodeOpStatus{
-				NodeID: node.ID, NodeName: node.Name, Status: galleryop.NodeStatusRunningOnWorker, Error: errMsg,
-			})
-			emitNodeProgress(node, galleryop.NodeStatusRunningOnWorker, errMsg)
-			continue
-		}
-
-		if errors.Is(applyErr, nats.ErrNoResponders) {
-			xlog.Warn("No NATS responders for node, marking unhealthy", "node", node.Name, "nodeID", node.ID)
-			d.registry.MarkUnhealthy(ctx, node.ID)
-		}
-		if id, err := d.findPendingRow(ctx, node.ID, backend, op); err == nil {
-			_ = d.registry.RecordPendingBackendOpFailure(ctx, id, errMsg)
-		}
-		result.Nodes = append(result.Nodes, NodeOpStatus{
-			NodeID: node.ID, NodeName: node.Name, Status: galleryop.NodeStatusError, Error: errMsg,
-		})
-		emitNodeProgress(node, galleryop.NodeStatusError, errMsg)
+		targets = append(targets, node)
 	}
+
+	// Nodes are independent, so they are served in parallel, up to the
+	// max_concurrent_backend_operations setting. With a limit of 1 they are
+	// visited one after the other. Each result goes to its own slot.
+	statuses := make([]NodeOpStatus, len(targets))
+	limit := d.fanOutLimit()
+	sem := make(chan struct{}, limit)
+	var wg sync.WaitGroup
+	for i, node := range targets {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			statuses[i] = d.applyToNode(ctx, node, backend, op, galleriesJSON, apply, emitNodeProgress)
+		}()
+	}
+	wg.Wait()
+
+	result := BackendOpResult{Nodes: statuses}
 	return result, nil
 }
+
+// fanOutLimit is how many nodes one operation may talk to at once.
+func (d *DistributedBackendManager) fanOutLimit() int {
+	if d.maxConcurrent != nil {
+		if n := d.maxConcurrent(); n > 1 {
+			return n
+		}
+	}
+	return 1
+}
+
+// applyToNode records the intent for one node and, when the node is healthy,
+// sends the operation and settles the pending row. It holds the (node,
+// backend) lock for the whole time so the reconciler does not send the same
+// operation in parallel.
+func (d *DistributedBackendManager) applyToNode(ctx context.Context, node BackendNode, backend, op string, galleriesJSON []byte, apply func(node BackendNode) error, emitNodeProgress func(node BackendNode, status NodeOpStatus)) NodeOpStatus {
+	finish := func(st NodeOpStatus) NodeOpStatus {
+		st.NodeID, st.NodeName = node.ID, node.Name
+		emitNodeProgress(node, st)
+		return st
+	}
+	fail := func(status, errMsg string) NodeOpStatus {
+		return finish(NodeOpStatus{Status: status, Error: errMsg})
+	}
+
+	unlock, lockErr := d.registry.backendOpLocks.lock(ctx, node.ID, backend)
+	if lockErr != nil {
+		return fail(galleryop.NodeStatusError, fmt.Sprintf("waiting for the node: %v", lockErr))
+	}
+	defer unlock()
+
+	if err := d.registry.UpsertPendingBackendOp(ctx, node.ID, backend, op, galleriesJSON); err != nil {
+		xlog.Warn("Failed to enqueue backend op", "op", op, "node", node.Name, "backend", backend, "error", err)
+		return fail(galleryop.NodeStatusError, fmt.Sprintf("enqueue failed: %v", err))
+	}
+
+	if node.Status != StatusHealthy {
+		// Intent is recorded; reconciler will retry when the node recovers.
+		return fail(galleryop.NodeStatusQueued, fmt.Sprintf("node %s, will retry when healthy", node.Status))
+	}
+
+	applyErr := apply(node)
+	if applyErr == nil {
+		// Find the row we just upserted and delete it; cheap but requires
+		// a lookup since UpsertPendingBackendOp doesn't return the ID.
+		if err := d.deletePendingRow(ctx, node.ID, backend, op); err != nil {
+			xlog.Debug("Failed to clear pending backend op after success", "error", err)
+		}
+		return fail(galleryop.NodeStatusSuccess, "")
+	}
+
+	// Record failure for backoff. If there is no route to the node, mark it
+	// unhealthy so the router stops picking it too.
+	errMsg := applyErr.Error()
+
+	// Worker-still-installing is a "soft" failure: the worker is most
+	// likely still pulling the OCI image. Keep the row, push NextRetryAt
+	// out so the reconciler does not immediately re-fire another install
+	// while the worker is still busy, and report the in-progress state
+	// to the caller. The next reconciler pass / backend.list confirms
+	// the actual outcome.
+	if errors.Is(applyErr, galleryop.ErrWorkerStillInstalling) {
+		if id, err := d.findPendingRow(ctx, node.ID, backend, op); err == nil {
+			_ = d.registry.RecordPendingBackendOpInFlight(ctx, id, errMsg, d.adapter.InstallTimeout())
+		}
+		if op == OpBackendUpgrade {
+			// No reply means no outcome: an upgrade is never read as failed
+			// or updated without the answer of the worker.
+			return fail(galleryop.NodeStatusUnconfirmed, errMsg)
+		}
+		return fail(galleryop.NodeStatusRunningOnWorker, errMsg)
+	}
+
+	if op == OpBackendUpgrade && gallery.UpgradeRolledBack(applyErr) {
+		// The worker answered: the new build did not start and the previous
+		// one runs again. Retrying would download the same build and fail the
+		// same way, so the intent is settled, not queued.
+		if err := d.deletePendingRow(ctx, node.ID, backend, op); err != nil {
+			xlog.Debug("Failed to clear pending backend op after a rolled back upgrade", "error", err)
+		}
+		return finish(NodeOpStatus{Status: galleryop.NodeStatusRolledBack, Error: errMsg, ErrorKey: string(gallery.UpgradeCodeOf(applyErr)), err: applyErr})
+	}
+
+	if errors.Is(applyErr, ErrWorkerTooOld) {
+		// The worker answered that it does not serve the verb: it is present,
+		// so the node stays healthy, and a retry cannot help until the worker
+		// is upgraded, so the intent waits without counting an attempt.
+		xlog.Warn("The worker is older than backend.upgrade; upgrade the worker", "node", node.Name, "nodeID", node.ID)
+		if id, err := d.findPendingRow(ctx, node.ID, backend, op); err == nil {
+			_ = d.registry.RecordPendingBackendOpInFlight(ctx, id, errMsg, workerTooOldRetry)
+		}
+		st := NodeOpStatus{Status: galleryop.NodeStatusError, Error: errMsg, err: applyErr}
+		if op == OpBackendUpgrade {
+			st.ErrorKey = string(gallery.UpgradeFailureUnknown)
+			st.err = gallery.WithUpgradeCode(gallery.UpgradeFailureUnknown, applyErr)
+		}
+		return finish(st)
+	}
+
+	if errors.Is(applyErr, ErrNoRoute) {
+		xlog.Warn("No route to node, marking unhealthy", "node", node.Name, "nodeID", node.ID)
+		if err := d.registry.MarkUnhealthy(ctx, node.ID); err != nil {
+			xlog.Warn("Failed to mark node unhealthy", "node", node.Name, "nodeID", node.ID, "error", err)
+		}
+	}
+	if id, err := d.findPendingRow(ctx, node.ID, backend, op); err == nil {
+		_ = d.registry.RecordPendingBackendOpFailure(ctx, id, errMsg)
+	}
+	st := NodeOpStatus{Status: galleryop.NodeStatusError, Error: errMsg, err: applyErr}
+	if op == OpBackendUpgrade {
+		code := gallery.UpgradeCodeOf(applyErr)
+		if code == "" {
+			code = gallery.UpgradeFailureUnknown
+			st.err = gallery.WithUpgradeCode(code, applyErr)
+		}
+		st.ErrorKey = string(code)
+	}
+	return finish(st)
+}
+
+// workerTooOldRetry is how long a pending upgrade on a worker that is older
+// than backend.upgrade waits before the reconciler asks again. It is the cap
+// of the backoff: the worker has to be upgraded first.
+const workerTooOldRetry = 15 * time.Minute
 
 // findPendingRow looks up the ID of a pending_backend_ops row by its
 // composite key. Used to hand off to RecordPendingBackendOpFailure /
@@ -333,7 +460,7 @@ func (d *DistributedBackendManager) DeleteBackendDetailed(ctx context.Context, n
 // Pending/offline/draining nodes are skipped because they aren't expected to
 // answer NATS requests, and so are non-backend workers, which do not subscribe
 // to backend.list at all; unhealthy backend nodes are still queried —
-// ErrNoResponders then marks them unhealthy and the loop continues.
+// ErrNoRoute then marks them unhealthy and the loop continues.
 func (d *DistributedBackendManager) ListBackends() (gallery.SystemBackends, error) {
 	result := make(gallery.SystemBackends)
 	allNodes, err := d.registry.List(context.Background())
@@ -346,7 +473,7 @@ func (d *DistributedBackendManager) ListBackends() (gallery.SystemBackends, erro
 			continue
 		}
 		// Only backend workers subscribe to backend.list. Asking an agent
-		// worker can only answer "no responders", which the error handling
+		// worker can only answer "no route", which the error handling
 		// below reads as a node that has gone away, so every poll of this view
 		// marked every agent node unhealthy and its next heartbeat marked it
 		// healthy again. The backend-op fan-out skips them for the same reason.
@@ -355,9 +482,11 @@ func (d *DistributedBackendManager) ListBackends() (gallery.SystemBackends, erro
 		}
 		reply, err := d.adapter.ListBackends(node.ID)
 		if err != nil {
-			if errors.Is(err, nats.ErrNoResponders) {
-				xlog.Warn("No NATS responders for node, marking unhealthy", "node", node.Name, "nodeID", node.ID)
-				d.registry.MarkUnhealthy(context.Background(), node.ID)
+			if errors.Is(err, ErrNoRoute) {
+				xlog.Warn("No route to node, marking unhealthy", "node", node.Name, "nodeID", node.ID)
+				if err := d.registry.MarkUnhealthy(context.Background(), node.ID); err != nil {
+					xlog.Warn("Failed to mark node unhealthy", "node", node.Name, "nodeID", node.ID, "error", err)
+				}
 				continue
 			}
 			xlog.Warn("Failed to list backends on worker", "node", node.Name, "error", err)
@@ -385,6 +514,7 @@ func (d *DistributedBackendManager) ListBackends() (gallery.SystemBackends, erro
 					IsMeta:   b.IsMeta,
 					Metadata: &gallery.BackendMetadata{
 						Name:        b.Name,
+						Alias:       b.Alias,
 						InstalledAt: b.InstalledAt,
 						GalleryURL:  b.GalleryURL,
 						Version:     b.Version,
@@ -461,6 +591,9 @@ func (d *DistributedBackendManager) clearSatisfiedInstallRows(ctx context.Contex
 // behavior so the periodic reconciler and /api/backends/install/:id keep
 // working unchanged.
 func (d *DistributedBackendManager) InstallBackend(ctx context.Context, op *galleryop.ManagementOp[gallery.GalleryBackend, any], progressCb galleryop.ProgressCallback) error {
+	if d.systemState.DisableBackendInstall {
+		return fmt.Errorf("%w: %s", gallery.ErrBackendInstallDisabled, op.GalleryElementName)
+	}
 	galleriesJSON, _ := json.Marshal(op.Galleries)
 	backendName := op.GalleryElementName
 
@@ -476,7 +609,7 @@ func (d *DistributedBackendManager) InstallBackend(ctx context.Context, op *gall
 		// per-node sink (so OpStatus.Nodes gets a "downloading" tick
 		// per file/percentage with node attribution). Defined inside the
 		// loop so each node captures its own node.Name into the closure.
-		onProgress := func(ev messaging.BackendInstallProgressEvent) {
+		onProgress := func(ev workerctl.BackendInstallProgressEvent) {
 			if progressCb != nil {
 				progressCb(ev.FileName, ev.Current, ev.Total, ev.Percentage)
 			}
@@ -496,7 +629,7 @@ func (d *DistributedBackendManager) InstallBackend(ctx context.Context, op *gall
 		// nil-callback shortcut: when there is nothing to deliver to,
 		// hand the adapter a nil onProgress so it skips the per-op NATS
 		// subscription. Matches the pre-Phase-4 bridgeProgressCb semantics.
-		var onProgressArg func(messaging.BackendInstallProgressEvent)
+		var onProgressArg func(workerctl.BackendInstallProgressEvent)
 		if progressCb != nil || d.progressSink != nil {
 			onProgressArg = onProgress
 		}
@@ -538,11 +671,14 @@ func (d *DistributedBackendManager) InstallBackend(ctx context.Context, op *gall
 // worker has no platform variant for a linux-only backend) and leaves a
 // forever-retrying pending_backend_ops row.
 //
-// Rolling-update fallback: when a worker returns nats.ErrNoResponders on
-// backend.upgrade, we try the legacy backend.install Force=true path so a
-// new master + old worker still converges. Drop the fallback once every
-// worker in the fleet is on 2026-05-08 or newer.
+// A worker that does not serve backend.upgrade answers ErrNoRoute, and that
+// is an error of the upgrade: there is no fallback to a forced install. A
+// worker that old has to be upgraded with the frontend (see the rolling
+// upgrade notes of distributed mode).
 func (d *DistributedBackendManager) UpgradeBackend(ctx context.Context, op *galleryop.ManagementOp[gallery.GalleryBackend, any], progressCb galleryop.ProgressCallback) error {
+	if d.systemState.DisableBackendInstall {
+		return fmt.Errorf("%w: %s", gallery.ErrBackendInstallDisabled, op.GalleryElementName)
+	}
 	opID := op.ID
 	name := op.GalleryElementName
 	galleriesJSON, _ := json.Marshal(d.backendGalleries)
@@ -553,7 +689,7 @@ func (d *DistributedBackendManager) UpgradeBackend(ctx context.Context, op *gall
 	}
 	entry, ok := installed[name]
 	if !ok || len(entry.Nodes) == 0 {
-		return fmt.Errorf("backend %q is not installed on any node", name)
+		return gallery.WithUpgradeCode(gallery.UpgradeFailureNotInstalled, fmt.Errorf("backend %q is not installed on any node", name))
 	}
 	targetNodeIDs := make(map[string]bool, len(entry.Nodes))
 	for _, n := range entry.Nodes {
@@ -565,7 +701,7 @@ func (d *DistributedBackendManager) UpgradeBackend(ctx context.Context, op *gall
 	// and leaves a forever-retrying pending_backend_ops row.
 	if op.TargetNodeID != "" {
 		if !targetNodeIDs[op.TargetNodeID] {
-			return fmt.Errorf("backend %q is not installed on node %s", name, op.TargetNodeID)
+			return gallery.WithUpgradeCode(gallery.UpgradeFailureNotInstalled, fmt.Errorf("backend %q is not installed on node %s", name, op.TargetNodeID))
 		}
 		targetNodeIDs = map[string]bool{op.TargetNodeID: true}
 	}
@@ -576,7 +712,7 @@ func (d *DistributedBackendManager) UpgradeBackend(ctx context.Context, op *gall
 		// InstallBackend does. Defined per-node so each closure captures its own
 		// node.Name. Without this an upgrade blocks opaque at progress 0 for the
 		// whole 15m round-trip (the original "reinstalling but nothing happens").
-		onProgress := func(ev messaging.BackendInstallProgressEvent) {
+		onProgress := func(ev workerctl.BackendInstallProgressEvent) {
 			if progressCb != nil {
 				progressCb(ev.FileName, ev.Current, ev.Total, ev.Percentage)
 			}
@@ -593,52 +729,82 @@ func (d *DistributedBackendManager) UpgradeBackend(ctx context.Context, op *gall
 				})
 			}
 		}
-		var onProgressArg func(messaging.BackendInstallProgressEvent)
+		var onProgressArg func(workerctl.BackendInstallProgressEvent)
 		if progressCb != nil || d.progressSink != nil {
 			onProgressArg = onProgress
 		}
 		reply, err := d.adapter.UpgradeBackend(node.ID, name, string(galleriesJSON), "", "", "", 0, opID, onProgressArg)
 		if err != nil {
-			// Rolling-update fallback: an older worker doesn't know
-			// backend.upgrade. Try the legacy install-with-force path.
-			if errors.Is(err, nats.ErrNoResponders) {
-				instReply, instErr := d.adapter.installWithForceFallback(node.ID, name, string(galleriesJSON), "", "", "", 0, opID, onProgressArg)
-				if instErr != nil {
-					return instErr
-				}
-				if !instReply.Success {
-					return fmt.Errorf("upgrade (legacy fallback) failed: %s", instReply.Error)
-				}
-				return nil
-			}
 			return err
 		}
-		if !reply.Success {
-			return fmt.Errorf("upgrade failed: %s", reply.Error)
-		}
-		return nil
+		return UpgradeReplyError(reply)
 	})
 	if err != nil {
 		return err
 	}
-	if hardErr := result.Err(); hardErr != nil {
+	if hardErr := result.UpgradeErr(); hardErr != nil {
 		return hardErr
 	}
-	// Same in-progress surfacing as InstallBackend: a long-running worker
-	// upgrade that timed out the NATS round-trip must not be reported as
-	// green success.
+	// A node whose reply never arrived has no known outcome. Report it as
+	// in progress, never as success: the reconciler and the next check of the
+	// node settle it.
 	for _, n := range result.Nodes {
-		if n.Status == galleryop.NodeStatusRunningOnWorker {
+		if n.Status == galleryop.NodeStatusUnconfirmed {
 			return fmt.Errorf("%w: %s", galleryop.ErrWorkerStillInstalling, summarizeRunningOnWorker(result.Nodes))
 		}
 	}
 	return nil
 }
 
+// UpgradeReplyError turns the answer of a worker to backend.upgrade into the
+// error of the upgrade on that node: nil on success, else an
+// *gallery.UpgradeError with the code the worker sent, whether it rolled
+// back, and the cause of a failed start in the text. A code this frontend
+// does not know is read as unknown.
+func UpgradeReplyError(reply *workerctl.BackendUpgradeReply) error {
+	if reply == nil {
+		return gallery.WithUpgradeCode(gallery.UpgradeFailureUnknown, errors.New("upgrade failed: empty reply"))
+	}
+	if reply.Success {
+		return nil
+	}
+	// The reply may come from an adapter that did not clean it on receipt.
+	clean := *reply
+	clean.Sanitize()
+	reply = &clean
+	code := gallery.UpgradeFailureCode(reply.Code)
+	if !knownUpgradeCode(code) {
+		code = gallery.UpgradeFailureUnknown
+	}
+	msg := "upgrade failed: " + reply.Error
+	if reply.Cause != "" && !strings.Contains(reply.Error, reply.Cause) {
+		msg += " (cause: " + reply.Cause + ")"
+	}
+	return &gallery.UpgradeError{Code: code, RolledBack: reply.RolledBack, Err: errors.New(msg)}
+}
+
+func knownUpgradeCode(code gallery.UpgradeFailureCode) bool {
+	switch code {
+	case gallery.UpgradeFailureDownload, gallery.UpgradeFailureVerify, gallery.UpgradeFailureSwap,
+		gallery.UpgradeFailureStart, gallery.UpgradeFailureNotInstalled, gallery.UpgradeFailureNoUpdate,
+		gallery.UpgradeFailureStale, gallery.UpgradeFailureUnknown:
+		return true
+	}
+	return false
+}
+
 // IsDistributed reports that installs from this manager fan out across the
 // cluster. The HTTP layer reads this to gate hardware-specific installs on
 // /api/backends/apply (which would otherwise silently land on every node).
 func (d *DistributedBackendManager) IsDistributed() bool { return true }
+
+func (d *DistributedBackendManager) BackendAvailable(name string) (bool, error) {
+	backends, err := d.ListBackends()
+	if err != nil {
+		return false, err
+	}
+	return gallery.AvailableOnCluster(backends, name), nil
+}
 
 // CheckUpgrades checks for available backend upgrades across the cluster.
 //
@@ -665,7 +831,7 @@ func (d *DistributedBackendManager) CheckUpgrades(ctx context.Context) (map[stri
 func summarizeRunningOnWorker(nodes []NodeOpStatus) string {
 	var names []string
 	for _, n := range nodes {
-		if n.Status == galleryop.NodeStatusRunningOnWorker {
+		if n.Status == galleryop.NodeStatusRunningOnWorker || n.Status == galleryop.NodeStatusUnconfirmed {
 			names = append(names, n.NodeName)
 		}
 	}

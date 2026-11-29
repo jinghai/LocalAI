@@ -1,5 +1,6 @@
-import { useRef, useState, useEffect, useCallback } from 'react'
+import { useRef, useState, useEffect, useCallback, useId } from 'react'
 import Popover from './Popover'
+import Icon from './Icon'
 
 // ActionMenu renders a kebab (three-dot) button that opens a popover with a
 // list of row actions. Replaces the inline cluster of icon buttons that made
@@ -18,10 +19,32 @@ import Popover from './Popover'
 //   ArrowUp / ArrowDown  — move highlight (skipping dividers + badges)
 //   Enter / Space        — activate
 //   Escape               — close, return focus to trigger
-export default function ActionMenu({ items, ariaLabel = 'Actions', triggerLabel, compact = false }) {
+//
+// icon and triggerClassName restyle the kebab, for example as the chevron of
+// a split button. triggerTabIndex takes the kebab out of the tab order (-1) for
+// a list whose rows already carry the same actions in their detail.
+//
+// A context menu: pass `at` ({ x, y, returnFocus }) instead of using the
+// kebab. The menu opens at that point with no trigger while `at` is set, and
+// onClose clears it; focus goes back to returnFocus. menuId sets the id of the
+// menu, so the button that opens it can name it in aria-controls.
+export default function ActionMenu({ items, ariaLabel = 'Actions', triggerLabel, compact = false, at, onClose, icon = 'more-vertical', triggerClassName = '', triggerTabIndex, menuId: menuIdProp }) {
   const triggerRef = useRef(null)
-  const [open, setOpen] = useState(false)
+  const pointRef = useRef(null)
+  const menuId = useId()
+  const [ownOpen, setOpen] = useState(false)
   const [activeIdx, setActiveIdx] = useState(-1)
+  const controlled = at !== undefined
+  const open = controlled ? !!at : ownOpen
+  if (at) {
+    pointRef.current = {
+      getBoundingClientRect: () => ({ left: at.x, right: at.x, top: at.y, bottom: at.y, width: 0, height: 0 }),
+      contains: () => false,
+      focus: (opts) => at.returnFocus?.focus?.(opts),
+    }
+  }
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
 
   const interactive = (Array.isArray(items) ? items : []).filter(it => it && !it.divider && it.type !== 'badge' && !it.hidden)
   const visible = (Array.isArray(items) ? items : []).filter(it => it && !it.hidden)
@@ -29,7 +52,8 @@ export default function ActionMenu({ items, ariaLabel = 'Actions', triggerLabel,
   const close = useCallback(() => {
     setOpen(false)
     setActiveIdx(-1)
-  }, [])
+    if (controlled) onCloseRef.current?.()
+  }, [controlled])
 
   // Move highlight to the first interactive item when opening, so keyboard
   // users land somewhere meaningful instead of having to arrow into the menu.
@@ -48,7 +72,12 @@ export default function ActionMenu({ items, ariaLabel = 'Actions', triggerLabel,
   }
 
   const handleMenuKeyDown = (e) => {
-    if (e.key === 'ArrowDown') {
+    if (e.key === 'Escape') {
+      // Keep the same Escape press from also closing a surrounding inspector.
+      e.preventDefault()
+      e.stopPropagation()
+      close()
+    } else if (e.key === 'ArrowDown') {
       e.preventDefault()
       setActiveIdx(i => Math.min(interactive.length - 1, (i < 0 ? -1 : i) + 1))
     } else if (e.key === 'ArrowUp') {
@@ -65,7 +94,7 @@ export default function ActionMenu({ items, ariaLabel = 'Actions', triggerLabel,
       const item = interactive[activeIdx]
       if (item && !item.disabled) {
         close()
-        item.onClick?.()
+        item.onClick?.(triggerRef.current)
       }
     }
   }
@@ -76,22 +105,25 @@ export default function ActionMenu({ items, ariaLabel = 'Actions', triggerLabel,
 
   return (
     <>
-      <button
+      {!controlled && <button
         ref={triggerRef}
         type="button"
-        className={`action-menu__trigger${compact ? ' action-menu__trigger--compact' : ''}${open ? ' is-open' : ''}`}
+        className={`action-menu__trigger${compact ? ' action-menu__trigger--compact' : ''}${open ? ' is-open' : ''}${triggerClassName ? ` ${triggerClassName}` : ''}`}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={triggerLabel || ariaLabel}
+        tabIndex={triggerTabIndex}
         onClick={(e) => { e.stopPropagation(); setOpen(v => !v) }}
         onKeyDown={handleTriggerKeyDown}
       >
-        <i className="fas fa-ellipsis-vertical" />
-      </button>
-      <Popover anchor={triggerRef} open={open} onClose={close} ariaLabel={ariaLabel}>
+        <Icon name={icon} />
+      </button>}
+      <Popover anchor={controlled ? pointRef : triggerRef} open={open} onClose={close} ariaLabel={ariaLabel}>
         <div
+          id={menuIdProp}
           role="menu"
           aria-label={ariaLabel}
+          aria-activedescendant={activeIdx >= 0 ? `${menuId}-item-${activeIdx}` : undefined}
           className="action-menu"
           onKeyDown={handleMenuKeyDown}
           // Capture focus when the menu opens so arrow keys work without the
@@ -108,7 +140,7 @@ export default function ActionMenu({ items, ariaLabel = 'Actions', triggerLabel,
             if (item.type === 'badge') {
               return (
                 <div key={item.key || `b-${i}`} className="action-menu__badge" role="presentation">
-                  {item.icon && <i className={`fas ${item.icon}`} aria-hidden="true" />}
+                  {item.icon && <Icon name={item.icon} />}
                   <span>{item.label}</span>
                 </div>
               )
@@ -118,8 +150,10 @@ export default function ActionMenu({ items, ariaLabel = 'Actions', triggerLabel,
             return (
               <button
                 key={item.key}
+                id={`${menuId}-item-${idx}`}
                 type="button"
                 role="menuitem"
+                tabIndex={-1}
                 disabled={item.disabled}
                 className={`action-menu__item${item.danger ? ' is-danger' : ''}${active ? ' is-active' : ''}`}
                 onMouseEnter={() => setActiveIdx(idx)}
@@ -127,10 +161,10 @@ export default function ActionMenu({ items, ariaLabel = 'Actions', triggerLabel,
                   e.stopPropagation()
                   if (item.disabled) return
                   close()
-                  item.onClick?.()
+                  item.onClick?.(triggerRef.current)
                 }}
               >
-                {item.icon && <i className={`fas ${item.icon} action-menu__icon`} aria-hidden="true" />}
+                {item.icon && <Icon name={item.icon} className="action-menu__icon" />}
                 <span className="action-menu__label">{item.label}</span>
                 {item.shortcut && <span className="action-menu__shortcut">{item.shortcut}</span>}
               </button>

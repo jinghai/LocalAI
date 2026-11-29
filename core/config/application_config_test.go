@@ -37,15 +37,11 @@ var _ = Describe("ApplicationConfig RuntimeSettings Conversion", func() {
 				CORS:                     true,
 				DisableCSRF:              true,
 				CORSAllowOrigins:         "https://example.com",
-				P2PToken:                 "test-token",
-				P2PNetworkID:             "test-network",
-				Federated:                true,
 				Galleries:                []Gallery{{Name: "test-gallery", URL: "https://example.com"}},
 				BackendGalleries:         []Gallery{{Name: "backend-gallery", URL: "https://example.com/backend"}},
 				AutoloadGalleries:        true,
 				AutoloadBackendGalleries: true,
 				ApiKeys:                  []string{"key1", "key2"},
-				AgentJobRetentionDays:    30,
 			}
 
 			rs := appConfig.ToRuntimeSettings()
@@ -98,15 +94,6 @@ var _ = Describe("ApplicationConfig RuntimeSettings Conversion", func() {
 			Expect(rs.CORSAllowOrigins).ToNot(BeNil())
 			Expect(*rs.CORSAllowOrigins).To(Equal("https://example.com"))
 
-			Expect(rs.P2PToken).ToNot(BeNil())
-			Expect(*rs.P2PToken).To(Equal("test-token"))
-
-			Expect(rs.P2PNetworkID).ToNot(BeNil())
-			Expect(*rs.P2PNetworkID).To(Equal("test-network"))
-
-			Expect(rs.Federated).ToNot(BeNil())
-			Expect(*rs.Federated).To(BeTrue())
-
 			Expect(rs.Galleries).ToNot(BeNil())
 			Expect(*rs.Galleries).To(HaveLen(1))
 			Expect((*rs.Galleries)[0].Name).To(Equal("test-gallery"))
@@ -124,9 +111,6 @@ var _ = Describe("ApplicationConfig RuntimeSettings Conversion", func() {
 			Expect(rs.ApiKeys).ToNot(BeNil())
 			Expect(*rs.ApiKeys).To(HaveLen(2))
 			Expect(*rs.ApiKeys).To(ContainElements("key1", "key2"))
-
-			Expect(rs.AgentJobRetentionDays).ToNot(BeNil())
-			Expect(*rs.AgentJobRetentionDays).To(Equal(30))
 		})
 
 		It("should include auto_upgrade_backends", func() {
@@ -134,6 +118,32 @@ var _ = Describe("ApplicationConfig RuntimeSettings Conversion", func() {
 			rs := appConfig.ToRuntimeSettings()
 			Expect(rs.AutoUpgradeBackends).ToNot(BeNil())
 			Expect(*rs.AutoUpgradeBackends).To(BeTrue())
+		})
+
+		It("should include official_libraries in both states", func() {
+			for _, on := range []bool{true, false} {
+				rs := (&ApplicationConfig{OfficialLibraries: on}).ToRuntimeSettings()
+				Expect(rs.OfficialLibraries).ToNot(BeNil())
+				Expect(*rs.OfficialLibraries).To(Equal(on))
+			}
+		})
+
+		It("should default official_libraries to on and take it from a persisted file", func() {
+			Expect(NewApplicationConfig().OfficialLibraries).To(BeTrue())
+			Expect(DefaultRuntimeBaseline().OfficialLibraries).To(BeTrue())
+			cfg := NewApplicationConfig()
+			off := false
+			cfg.ApplyRuntimeSettingsAtStartup(&RuntimeSettings{OfficialLibraries: &off})
+			Expect(cfg.OfficialLibraries).To(BeFalse())
+		})
+
+		It("should include auto_upgrade_addons, off by default", func() {
+			Expect((&ApplicationConfig{}).AutoUpgradeAddons).To(BeFalse())
+			rs := (&ApplicationConfig{}).ToRuntimeSettings()
+			Expect(rs.AutoUpgradeAddons).ToNot(BeNil())
+			Expect(*rs.AutoUpgradeAddons).To(BeFalse())
+			rs = (&ApplicationConfig{AutoUpgradeAddons: true}).ToRuntimeSettings()
+			Expect(*rs.AutoUpgradeAddons).To(BeTrue())
 		})
 
 		It("should use default timeouts when not set", func() {
@@ -457,26 +467,6 @@ var _ = Describe("ApplicationConfig RuntimeSettings Conversion", func() {
 			Expect(appConfig.CORSAllowOrigins).To(Equal("https://example.com,https://other.com"))
 		})
 
-		It("should apply P2P settings", func() {
-			appConfig := &ApplicationConfig{}
-
-			token := "p2p-test-token"
-			networkID := "p2p-test-network"
-			federated := true
-
-			rs := &RuntimeSettings{
-				P2PToken:     &token,
-				P2PNetworkID: &networkID,
-				Federated:    &federated,
-			}
-
-			appConfig.ApplyRuntimeSettings(rs)
-
-			Expect(appConfig.P2PToken).To(Equal("p2p-test-token"))
-			Expect(appConfig.P2PNetworkID).To(Equal("p2p-test-network"))
-			Expect(appConfig.Federated).To(BeTrue())
-		})
-
 		It("should apply gallery settings", func() {
 			appConfig := &ApplicationConfig{}
 
@@ -514,18 +504,28 @@ var _ = Describe("ApplicationConfig RuntimeSettings Conversion", func() {
 			Expect(appConfig.AutoUpgradeBackends).To(BeTrue())
 		})
 
-		It("should apply agent settings", func() {
+		It("should apply official_libraries setting", func() {
 			appConfig := &ApplicationConfig{}
-
-			retentionDays := 14
-
-			rs := &RuntimeSettings{
-				AgentJobRetentionDays: &retentionDays,
+			for _, v := range []bool{true, false} {
+				v := v
+				appConfig.ApplyRuntimeSettings(&RuntimeSettings{OfficialLibraries: &v})
+				Expect(appConfig.OfficialLibraries).To(Equal(v))
 			}
+		})
 
-			appConfig.ApplyRuntimeSettings(rs)
-
-			Expect(appConfig.AgentJobRetentionDays).To(Equal(14))
+		It("should apply auto_upgrade_addons setting", func() {
+			appConfig := &ApplicationConfig{}
+			v := true
+			appConfig.ApplyRuntimeSettings(&RuntimeSettings{AutoUpgradeAddons: &v})
+			Expect(appConfig.AutoUpgradeAddons).To(BeTrue())
+			v = false
+			appConfig.ApplyRuntimeSettings(&RuntimeSettings{AutoUpgradeAddons: &v})
+			Expect(appConfig.AutoUpgradeAddons).To(BeFalse())
+			// A settings object that does not mention it leaves it alone.
+			v = true
+			appConfig.ApplyRuntimeSettings(&RuntimeSettings{AutoUpgradeAddons: &v})
+			appConfig.ApplyRuntimeSettings(&RuntimeSettings{})
+			Expect(appConfig.AutoUpgradeAddons).To(BeTrue())
 		})
 	})
 
@@ -548,13 +548,9 @@ var _ = Describe("ApplicationConfig RuntimeSettings Conversion", func() {
 				CORS:                     true,
 				DisableCSRF:              false,
 				CORSAllowOrigins:         "https://test.com",
-				P2PToken:                 "round-trip-token",
-				P2PNetworkID:             "round-trip-network",
-				Federated:                true,
 				AutoloadGalleries:        true,
 				AutoloadBackendGalleries: false,
 				AutoUpgradeBackends:      true,
-				AgentJobRetentionDays:    60,
 			}
 
 			// Convert to RuntimeSettings
@@ -580,13 +576,9 @@ var _ = Describe("ApplicationConfig RuntimeSettings Conversion", func() {
 			Expect(target.CORS).To(Equal(original.CORS))
 			Expect(target.DisableCSRF).To(Equal(original.DisableCSRF))
 			Expect(target.CORSAllowOrigins).To(Equal(original.CORSAllowOrigins))
-			Expect(target.P2PToken).To(Equal(original.P2PToken))
-			Expect(target.P2PNetworkID).To(Equal(original.P2PNetworkID))
-			Expect(target.Federated).To(Equal(original.Federated))
 			Expect(target.AutoloadGalleries).To(Equal(original.AutoloadGalleries))
 			Expect(target.AutoloadBackendGalleries).To(Equal(original.AutoloadBackendGalleries))
 			Expect(target.AutoUpgradeBackends).To(Equal(original.AutoUpgradeBackends))
-			Expect(target.AgentJobRetentionDays).To(Equal(original.AgentJobRetentionDays))
 		})
 
 		It("should handle empty galleries correctly in round-trip", func() {

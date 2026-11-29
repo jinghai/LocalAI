@@ -1,6 +1,11 @@
+/* eslint-disable no-unused-vars -- components used only inside JSX look unused to this config, which has no eslint-plugin-react */
 import { useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { formatBytes } from '../utils/format'
+import { cssVars } from '../utils/modelLedger'
+import Icon from './Icon'
+import { Button } from './ui'
+import { isAddonInstallOp, needsApproval } from '../utils/addonQueue'
 
 const phaseKeys = {
   resolving: 'activity.phase.resolving',
@@ -16,6 +21,10 @@ const nodeStatusKeys = {
   queued: 'activity.node.queued',
   running_on_worker: 'activity.node.workerBusy',
   downloading: 'activity.node.downloading',
+  // A backend upgrade only: the new build did not start and the previous one
+  // is back, or the worker's reply never came.
+  rolled_back: 'activity.node.rolledBack',
+  unconfirmed: 'activity.node.unconfirmed',
 }
 
 // etaSeconds is derived by OperationsContext from the byte delta between
@@ -29,8 +38,12 @@ function formatEta(seconds) {
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m`
 }
 
-export default function OperationCard({ operation, onCancel, onPause, onDismiss, onRetry }) {
-  const { t } = useTranslation('admin')
+// `onReview` is the page's answer to an add-on install that stopped because the
+// verified package asked for more host access than the administrator reviewed:
+// the card then says "needs your review" and offers Review instead of Retry.
+export default function OperationCard({ operation, onCancel, onPause, onDismiss, onRetry, onReview, cancelling = false }) {
+  // updates: the queued text is the one the Updates page shows for a queued row.
+  const { t } = useTranslation(['operate', 'updates'])
   const nodes = Array.isArray(operation.nodes) ? operation.nodes : []
   // Holds only what the user chose. The default has to stay a live
   // expression: an operation appears in /api/operations as soon as it is
@@ -40,30 +53,38 @@ export default function OperationCard({ operation, onCancel, onPause, onDismiss,
   const listId = useId()
 
   const failed = Boolean(operation.error)
+  const review = failed && isAddonInstallOp(operation) && needsApproval(operation)
   const name = operation.name || operation.id
-  const kind = operation.isBackend ? t('activity.kind.backend') : t('activity.kind.model')
+  const kind = operation.isAddon ? t('activity.kind.addon') : operation.isBackend ? t('activity.kind.backend') : t('activity.kind.model')
 
   // Same chain as the one-line strip, so the two never describe one job
   // differently. Without it a removal and an install render identically: a
   // deletion has no phase, no bytes and no nodes to tell them apart.
   let icon
   let verb
-  if (failed) {
-    icon = <i className="fas fa-circle-exclamation operation-card__icon operation-card__icon--error" aria-hidden="true" />
+  if (review) {
+    icon = <Icon name="shield" className="operation-card__icon operation-card__icon--warn" />
+    verb = t('activity.verb.needsReview')
+  } else if (failed) {
+    icon = <Icon name="alert-circle" className="operation-card__icon operation-card__icon--error" />
     // The failure phrase has to name the work that actually failed. A removal
     // or a staging job reported as a failed install describes the opposite of
     // what happened, and would make the missing Retry button look like a bug.
     if (operation.isDeletion) verb = t('activity.verb.failedRemoval', { kind })
     else if (operation.taskType === 'staging') verb = t('activity.verb.failedStaging')
+    else if (operation.taskType === 'upgrade') verb = t('activity.verb.failedUpgrade', { kind })
     else verb = t('activity.verb.failed', { kind })
   } else if (operation.isQueued) {
-    icon = <i className="fas fa-clock operation-card__icon" aria-hidden="true" />
-    verb = t('activity.verb.queued')
+    icon = <Icon name="clock" className="operation-card__icon" />
+    verb = t('row.queued', { ns: 'updates' })
   } else if (operation.taskType === 'staging') {
-    icon = <i className="fas fa-cloud-arrow-up operation-card__icon operation-card__icon--staging" aria-hidden="true" />
+    icon = <Icon name="cloud-upload" className="operation-card__icon operation-card__icon--staging" />
     verb = t('activity.verb.staging')
+  } else if (operation.taskType === 'upgrade') {
+    icon = <span className="operation-card__spinner" aria-hidden="true" />
+    verb = t('activity.verb.upgrading', { kind })
   } else if (operation.isDeletion) {
-    icon = <i className="fas fa-trash operation-card__icon operation-card__icon--removing" aria-hidden="true" />
+    icon = <Icon name="trash" className="operation-card__icon operation-card__icon--removing" />
     verb = t('activity.verb.removing', { kind })
   } else {
     icon = <span className="operation-card__spinner" aria-hidden="true" />
@@ -73,7 +94,8 @@ export default function OperationCard({ operation, onCancel, onPause, onDismiss,
   const byteLabel = Number.isFinite(operation.currentBytes) && Number.isFinite(operation.totalBytes) && operation.totalBytes > 0
     ? `${formatBytes(operation.currentBytes)} / ${formatBytes(operation.totalBytes)}`
     : ''
-  const phaseKey = phaseKeys[operation.phase]
+  // A queued operation has not started: the verb says all there is.
+  const phaseKey = operation.isQueued ? '' : operation.isAddon ? `activity.addonStage.${operation.stage || operation.phase}` : phaseKeys[operation.phase]
   const etaLabel = formatEta(operation.etaSeconds)
   const rateLabel = Number.isFinite(operation.bytesPerSecond) && operation.bytesPerSecond > 0
     ? `${formatBytes(operation.bytesPerSecond)}/s`
@@ -82,11 +104,19 @@ export default function OperationCard({ operation, onCancel, onPause, onDismiss,
   // stopped where it broke and a queued one has not moved, so neither has a
   // bar worth drawing.
   const showProgress = !failed && !operation.isQueued && operation.progress > 0
-  const canCancel = operation.cancellable && !failed
+  // A queued one draws an empty bar, as the Updates page does: it is in line,
+  // and only a running operation shows progress.
+  const queued = !failed && Boolean(operation.isQueued)
+  // A cancel waiting in its undo window takes the buttons away: pressing Cancel
+  // twice would only end the window early.
+  const canCancel = operation.cancellable && !failed && !cancelling
+  // Pausing keeps a partial download; an add-on upgrade downloads nothing here.
+  const canPause = canCancel && !operation.isAddon
   // Retrying means reconstructing an install call out of the operation, which
   // is page knowledge. The card offers the button only when the page handed it
   // a handler, so the control can never be present with nothing behind it.
-  const canRetry = failed && typeof onRetry === 'function'
+  const canRetry = failed && !review && typeof onRetry === 'function'
+  const canReview = review && typeof onReview === 'function'
 
   // One node needs no disclosure: the single row is the whole story, and a
   // count-less string would render "Show 1 nodes".
@@ -95,27 +125,31 @@ export default function OperationCard({ operation, onCancel, onPause, onDismiss,
   const showNodesList = nodes.length > 0 && (nodesOpen || !showNodesToggle)
 
   return (
-    <div className={`operation-card${failed ? ' operation-card--error' : ''}`}>
+    <div
+      className={`operation-card${failed && !review ? ' operation-card--error' : ''}${review ? ' operation-card--review' : ''}${cancelling ? ' operation-card--cancelling' : ''}`}
+      data-testid="operation-card"
+      data-job={operation.jobID}
+      data-state={review ? 'review' : failed ? 'failed' : operation.isQueued ? 'queued' : 'running'}
+    >
       <div className="operation-card__main">
         {icon}
 
         <div className="operation-card__body">
           <div className="operation-card__title">
             <span className="operation-card__name">{name}</span>
-            <span className={`operation-card__tag operation-card__tag--${operation.isBackend ? 'backend' : 'model'}`}>
-              {kind}
-            </span>
+            <span className="operation-card__tag">{kind}</span>
             {nodes.length > 1 && (
-              <span className="operation-card__tag operation-card__tag--cluster">
-                {t('activity.nodeCount', { count: nodes.length })}
-              </span>
+              <span className="operation-card__tag">{t('activity.nodeCount', { count: nodes.length })}</span>
             )}
           </div>
 
           <div className="operation-card__sub">
             <span className="operation-card__verb">{verb}</span>
+            {operation.isAddon && operation.fromVersion && operation.toVersion && <span>{operation.fromVersion} to {operation.toVersion}</span>}
             {operation.nodeName && <span>{t('activity.toNode', { node: operation.nodeName })}</span>}
-            {failed && <span className="operation-card__error" title={operation.error}>{operation.error}</span>}
+            {cancelling && <span>{t('activity.cancelling')}</span>}
+            {review && <span className="operation-card__review" data-testid="operation-review-note">{t('activity.addonNeedsReview')}</span>}
+            {failed && !review && <span className="operation-card__error" title={operation.error}>{operation.isAddon && operation.failureCode ? t(`activity.addonFailure.${operation.failureCode}`, { defaultValue: operation.error }) : operation.error}</span>}
             {!failed && phaseKey && <span>{t(phaseKey)}</span>}
             {/* Phases and byte counters exist only on the managed-artifact
                 path, so a legacy files: gallery model and every backend
@@ -126,7 +160,6 @@ export default function OperationCard({ operation, onCancel, onPause, onDismiss,
             {!failed && !phaseKey && !operation.isQueued && operation.message && (
               <span className="operation-card__message" title={operation.message}>{operation.message}</span>
             )}
-            {!failed && operation.isQueued && <span>{t('activity.waitingForInstaller')}</span>}
             {!failed && byteLabel && (
               <span className="operation-card__bytes">
                 {byteLabel}{rateLabel && ` · ${rateLabel}`}
@@ -135,26 +168,27 @@ export default function OperationCard({ operation, onCancel, onPause, onDismiss,
             {!failed && etaLabel && <span className="operation-card__bytes">{t('activity.timeLeft', { value: etaLabel })}</span>}
           </div>
 
-          {showProgress && (
+          {(showProgress || queued) && (
             <div
               className="operation-card__track"
               role="progressbar"
-              aria-valuenow={Math.round(operation.progress)}
+              aria-valuenow={queued ? 0 : Math.round(operation.progress)}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-label={t('activity.progressLabel', { name })}
+              data-queued={queued ? '' : undefined}
             >
-              <span className="operation-card__fill" style={{ width: `${operation.progress}%` }} />
+              {showProgress && <span className="operation-card__fill" style={cssVars({ '--op-w': `${operation.progress}%` })} />}
             </div>
           )}
         </div>
 
         <div className="operation-card__actions">
           {showProgress && <span className="operation-card__pct" aria-hidden="true">{Math.round(operation.progress)}%</span>}
-          {canCancel && (
+          {canPause && (
             <button
               type="button"
-              className="btn btn-sm btn-secondary operation-card__pause"
+              className="dk-btn dk-btn--ghost dk-btn--sm operation-card__pause"
               onClick={() => onPause?.(operation.jobID)}
               aria-label={t('activity.pauseLabel', { name })}
             >
@@ -166,7 +200,7 @@ export default function OperationCard({ operation, onCancel, onPause, onDismiss,
             // identical "Cancel" buttons with nothing to tell them apart.
             <button
               type="button"
-              className="btn btn-sm btn-danger operation-card__cancel"
+              className="dk-btn dk-btn--ghost dk-btn--sm operation-card__cancel"
               onClick={() => onCancel?.(operation.jobID)}
               aria-label={t('activity.cancelLabel', { name })}
             >
@@ -176,22 +210,33 @@ export default function OperationCard({ operation, onCancel, onPause, onDismiss,
           {canRetry && (
             <button
               type="button"
-              className="btn btn-sm btn-secondary operation-card__retry"
+              className="dk-btn dk-btn--secondary dk-btn--sm operation-card__retry"
               onClick={() => onRetry(operation)}
               aria-label={t('activity.retryLabel', { name })}
             >
               {t('activity.retry')}
             </button>
           )}
+          {canReview && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => onReview(operation)}
+              aria-label={t('activity.reviewLabel', { name })}
+              data-testid="operation-review"
+            >
+              {t('activity.review')}
+            </Button>
+          )}
           {failed && (
             <button
               type="button"
-              className="operation-card__hide"
+              className="dk-btn dk-btn--ghost dk-btn--sm operation-card__hide"
               onClick={() => onDismiss?.(operation.jobID)}
               title={t('activity.moveToHistory')}
-              aria-label={t('activity.moveToHistory')}
+              aria-label={t('activity.dismissLabel', { name })}
             >
-              <i className="fas fa-xmark" aria-hidden="true" />
+              {t('activity.dismiss')}
             </button>
           )}
         </div>
@@ -207,7 +252,7 @@ export default function OperationCard({ operation, onCancel, onPause, onDismiss,
           aria-controls={listId}
           onClick={() => setNodesOpenOverride(!nodesOpen)}
         >
-          <i className={`fas fa-chevron-${nodesOpen ? 'up' : 'down'}`} aria-hidden="true" />
+          <Icon name={`chevron-${nodesOpen ? 'up' : 'down'}`} />
           {nodesOpen ? t('activity.hideNodes') : t('activity.showNodes', { count: nodes.length })}
         </button>
       )}
@@ -238,7 +283,7 @@ export default function OperationCard({ operation, onCancel, onPause, onDismiss,
               )}
               {node.percentage > 0 && node.percentage < 100 && (
                 <div className="operation-node-bar-container">
-                  <div className="operation-node-bar" style={{ width: `${node.percentage}%` }} />
+                  <div className="operation-node-bar" style={cssVars({ '--op-w': `${node.percentage}%` })} />
                 </div>
               )}
             </li>

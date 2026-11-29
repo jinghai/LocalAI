@@ -1,130 +1,63 @@
 {
   "lifecycle": {
+    "update": {"update": "有可用更新", "edited": "有可用更新，需要你做选择", "updating": "正在升级", "failed": "升级失败", "held": "已锁定在此版本"},
+    "supporting": "找到适合这台机器的模型并安装，管理已有的模型。",
     "title": "Models",
-    "navLabel": "模型生命周期",
-    "views": {
-      "explore": "Explore",
-      "installed": "Installed"
-    },
-    "filters": {
-      "all": "All",
-      "running": "Running",
-      "idle": "Idle",
-      "disabled": "Disabled",
-      "pinned": "Pinned",
-      "distributed": "Distributed"
-    },
+    "navLabel": "Model lifecycle",
+    "views": { "explore": "Explore", "installed": "Installed" },
+    "filters": { "all": "All", "running": "Running", "idle": "Idle", "disabled": "Disabled", "pinned": "Pinned", "distributed": "Distributed" },
     "installed": {
-      "searchPlaceholder": "搜索已安装模型",
-      "count": "{{shown}}/{{total}}",
-      "backToAll": "全部已安装模型",
-      "eyebrow": "安装在本机",
-      "summary": "{{count}} 个模型可供服务。",
-      "summaryHint": "选择一个模型查看运行状态与操作。"
+      "searchPlaceholder": "Search installed models",
+      "count": "{{shown}} of {{total}}",
+      "backToAll": "All installed models",
+      "eyebrow": "Installed on this host",
+      "summary": "{{count}} models ready to serve.",
+      "summaryHint": "Select a model to inspect its runtime state and controls."
     },
-    "states": {
-      "running": "Running",
-      "idle": "Idle",
-      "disabled": "Disabled",
-      "working": "Working…"
-    },
+    "states": { "running": "Running", "idle": "Idle", "disabled": "Disabled", "working": "Working…" },
     "actions": {
-      "load": "Load",
-      "loading": "Loading…",
-      "stop": "Stop",
-      "update": "Update",
-      "updating": "Updating…",
-      "enable": "启用模型",
-      "disable": "停用模型",
-      "pin": "固定(防止空闲卸载)",
-      "unpin": "取消固定(允许空闲卸载)",
-      "edit": "编辑配置",
-      "logs": "后端日志",
-      "delete": "删除模型",
-      "forModel": "{{model}} 的操作",
-      "open": "打开{{useCase}}",
-      "manageInstallation": "管理安装"
+      "load": "Load", "loading": "Loading…", "stop": "Stop", "reload": "重新加载", "reloading": "正在重新加载…",
+      "enable": "Enable model", "disable": "Disable model", "pin": "Pin (prevent idle unload)",
+      "unpin": "Unpin (allow idle unload)", "edit": "Edit configuration", "logs": "Backend logs",
+      "delete": "Delete model", "forModel": "Actions for {{model}}",
+      "open": "Open {{useCase}}", "manageInstallation": "Manage installation"
     },
-    "actionNames": {
-      "load": "load",
-      "stop": "stop",
-      "enable": "enable",
-      "disable": "disable",
-      "pin": "pin",
-      "unpin": "unpin",
-      "delete": "delete",
-      "update": "update"
-    },
+    "actionNames": { "load": "load", "stop": "stop", "enable": "enable", "disable": "disable", "pin": "pin", "unpin": "unpin", "delete": "delete", "reload": "重新加载" },
     "toasts": {
-      "loaded": "已加载 {{model}}",
-      "stopped": "已停止 {{model}}",
-      "enabled": "已启用 {{model}}",
-      "disabled": "已停用 {{model}}",
-      "pinned": "已固定 {{model}}",
-      "unpinned": "已取消固定 {{model}}",
-      "deleted": "已删除 {{model}}",
-      "updated": "模型已更新"
+      "loaded": "Loaded {{model}}", "stopped": "Stopped {{model}}", "enabled": "Enabled {{model}}",
+      "disabled": "Disabled {{model}}", "pinned": "Pinned {{model}}", "unpinned": "Unpinned {{model}}",
+      "deleted": "Deleted {{model}}", "reloaded": "已重新加载模型配置"
     },
     "confirm": {
-      "stopTitle": "停止模型",
-      "stopMessage": "确定停止模型 {{model}} 吗?",
-      "deleteTitle": "删除模型",
-      "deleteMessage": "确定删除模型 {{model}} 吗?此操作不可撤销。"
+      "stopTitle": "Stop Model", "stopMessage": "Stop model {{model}}?",
+      "deleteTitle": "Delete Model", "deleteMessage": "Delete model {{model}}? This cannot be undone."
     },
     "errors": {
-      "action": "无法对 {{model}} 执行{{action}}:{{message}}",
-      "loadList": "无法加载已安装模型:{{message}}"
+      "action": "Could not {{action}} {{model}}: {{message}}",
+      "loadList": "Could not load installed models: {{message}}"
     },
     "detail": {
-      "title": "Details",
-      "state": "State",
-      "backend": "Backend",
-      "auto": "Auto",
-      "pinned": "Pinned",
-      "yes": "yes",
-      "description": "Description",
-      "noDescription": "该模型暂无画廊描述。",
-      "license": "License",
-      "tags": "Tags",
-      "links": "Links",
-      "distributed": "Distributed",
-      "source": "Source",
-      "files": "Files",
-      "fileCount": "{{count}} 个文件",
-      "fileCount_other": "{{count}} 个文件",
-      "adopted": "Adopted",
-      "adoptedHint": "在工作节点上发现但未在本地配置。保存配置后即永久生效。",
-      "alias": "别名 → {{target}}",
-      "aliasTitle": "别名 → {{target}}"
+      "title": "Details", "state": "State", "backend": "Backend", "auto": "Auto", "pinned": "Pinned", "yes": "yes",
+      "description": "Description", "noDescription": "No gallery description is available for this model.",
+      "license": "License", "tags": "Tags", "links": "Links", "distributed": "Distributed", "source": "Source",
+      "files": "Files", "fileCount": "{{count}} file", "fileCount_other": "{{count}} files",
+      "adopted": "Adopted", "adoptedHint": "Discovered on a worker but not configured locally. Persist the config to make it permanent.",
+      "alias": "alias → {{target}}", "aliasTitle": "Alias → {{target}}",
+      "chain": "chain → {{target}}", "chainTitle": "Failover chain → {{target}}"
     },
     "open": {
-      "title": "Open",
-      "chat": "Chat",
-      "completion": "Completion",
-      "image": "Image",
-      "video": "Video",
-      "tts": "TTS",
-      "transcribe": "Transcribe",
-      "sound": "Sound",
-      "face": "Face",
-      "voice": "Voice",
-      "embeddings": "Embeddings",
-      "rerank": "Rerank",
-      "vad": "VAD",
-      "score": "Score"
+      "title": "Open", "chat": "Chat", "completion": "Completion", "image": "Image", "video": "Video", "tts": "TTS",
+      "transcribe": "Transcribe", "sound": "Sound", "face": "Face", "voice": "Voice", "embeddings": "Embeddings",
+      "rerank": "Rerank", "vad": "VAD", "score": "Score", "decisions": "Decisions"
     },
     "empty": {
-      "title": "尚未安装任何模型",
-      "text": "浏览画廊或导入模型开始使用。",
-      "explore": "浏览模型",
-      "import": "导入模型",
-      "noMatches": "没有符合筛选条件的已安装模型。",
-      "clear": "清除筛选"
+      "title": "No models installed yet", "text": "Explore the gallery or import a model to get started.",
+      "explore": "Explore models", "import": "Import model", "noMatches": "No installed models match these filters.",
+      "clear": "Clear filters"
     }
   },
   "title": "Models",
   "subtitle": "从模型库浏览和安装 AI 模型",
-  "models": "模型",
   "recommended": {
     "title": "适合你硬件的推荐",
     "cpuNote": "未检测到 GPU - 这些小模型在 CPU 上依然流畅。",
@@ -133,10 +66,12 @@
     "installing": "安装中",
     "installStarted": "正在安装 {{model}}…",
     "installFailed": "安装失败：{{message}}",
+    "window": "{{window}} 上下文",
+    "memory": "约占用 {{memory}} 内存",
     "dismiss": "关闭推荐",
     "summary": "已推荐 {{n}} 个模型",
-    "bestFit": "最佳匹配",
-    "alternative": "也可运行"
+    "bestFit": "Best fit",
+    "alternative": "Also fits"
   },
   "stats": {
     "available": "可用",
@@ -150,25 +85,20 @@
     "delete": "删除"
   },
   "filters": {
+    "sheetDone": "显示模型",
+    "sheetTitle": "筛选",
+    "sheetButtonCount": "筛选（{{count}}）",
+    "sheetButton": "筛选",
     "all": "全部",
     "llm": "LLM",
     "image": "图像",
-    "video": "视频",
-    "threed": "3D",
     "multimodal": "多模态",
     "vision": "视觉",
     "tts": "TTS",
     "stt": "STT",
     "diarization": "说话人分离",
-    "soundClassification": "声音标注",
-    "soundGen": "声音",
-    "audioTransform": "音频特效",
-    "realtimeAudio": "实时音频",
     "embedding": "嵌入",
     "rerank": "重排",
-    "detection": "目标检测",
-    "vad": "语音活动检测",
-    "ner": "命名实体识别",
     "fitsGpu": "适合 GPU",
     "collapseVariants": "每个模型一行",
     "allBackends": "所有后端",
@@ -194,7 +124,7 @@
     "vram": "VRAM：{{vram}}",
     "fits": "适合",
     "mayNotFit": "可能不适合",
-    "trustRemoteCode": "信任远程代码",
+    "trustRemoteCode": "Trust Remote Code",
     "installing": "正在安装",
     "installingPct": "正在安装 · {{percent}}%",
     "installed": "已安装",
@@ -241,23 +171,17 @@
     "installFailed": "安装失败：{{message}}",
     "deleteFailed": "删除失败：{{message}}"
   },
-  "selector": {
-    "loading": "正在加载模型…",
-    "selectModel": "选择模型…",
-    "searchPlaceholder": "搜索模型…",
-    "noModels": "暂无可用模型"
-  },
   "variants": {
     "title": "Variants",
-    "chooseVariant": "选择变体",
+    "chooseVariant": "Choose a variant",
     "auto": "Auto",
     "autoSelected": "Auto-selected",
-    "base": "基础版",
-    "doesNotFit": "显存不足",
-    "unknownSize": "大小未知",
-    "unknownBackend": "引擎未知",
-    "loading": "正在加载变体…",
-    "installVariant": "安装 {{variant}}",
+    "base": "Base build",
+    "fits": "Fits",
+    "doesNotFit": "Does not fit",
+    "unknownSize": "Unknown size",
+    "unknownBackend": "Unknown backend",
+    "loading": "Loading variants...",
     "quantizationTitle": "权重格式",
     "unknownQuantization": "未知格式",
     "showDetails": "显示 {{variant}} 的完整详情",
@@ -309,5 +233,183 @@
     "pickVision": "读取图像与文档",
     "pickAudio": "语音输入与输出",
     "pickVisual": "生成图像与视频"
+  },
+  "failover": {
+    "title": "故障转移链",
+    "servedBy": "当前服务",
+    "changed": "{{time}}变更",
+    "pinnedTo": "已固定到 {{target}}",
+    "warm": "预热",
+    "never": "从未",
+    "states": {
+      "primary": "主用",
+      "fallback": "备用",
+      "degraded": "降级",
+      "healthy": "健康",
+      "down": "不可用",
+      "recovering": "恢复中",
+      "missing": "缺失"
+    },
+    "kinds": {
+      "local": "本地",
+      "remote": "远程"
+    },
+    "columns": {
+      "target": "目标",
+      "kind": "类型",
+      "warm": "预热",
+      "health": "健康状态",
+      "lastProbe": "上次探测",
+      "lastError": "上次错误",
+      "actions": "操作"
+    },
+    "actions": {
+      "pin": "固定",
+      "pinning": "正在固定…",
+      "unpin": "取消固定",
+      "unpinning": "正在取消固定…"
+    },
+    "confirm": {
+      "pinTitle": "固定 {{target}}？",
+      "pinMessage": "在取消固定之前，只有 {{target}} 为 {{chain}} 提供服务。此链的自动故障转移将停止。",
+      "unpinTitle": "取消固定 {{chain}}？",
+      "unpinMessage": "{{chain}} 将恢复自动故障转移。"
+    },
+    "errors": {
+      "pin": "固定失败：{{error}}",
+      "unpin": "取消固定失败：{{error}}"
+    },
+    "overview": {
+      "title": "故障转移链",
+      "subtitle": "每条故障转移链的实时健康状态和当前目标。",
+      "columns": {
+        "chain": "链",
+        "state": "状态",
+        "active": "当前目标",
+        "targets": "目标",
+        "changed": "变更时间"
+      },
+      "empty": {
+        "title": "尚无故障转移链",
+        "text": "添加故障转移链以自动绕过不健康的目标。",
+        "cta": "创建故障转移链"
+      }
+    }
+  },
+  "placement": {
+    "moe": {
+      "title": "Experts (MoE)",
+      "keepOn": "Keep experts on",
+      "modes": {
+        "gpu": "GPU",
+        "some": "Some layers on CPU",
+        "all": "All on CPU"
+      },
+      "autoHint": "Auto-fit may move experts to system memory by itself. An explicit choice here overrides it.",
+      "layers": "Layers with experts on the CPU",
+      "sliderValue": "Experts of the first {{count}} of {{total}} layers on the CPU",
+      "sliderShort": "{{count}} of {{total}}",
+      "noSlider": "The layer count of this model is not reported, so there is no slider. Enter a number of layers.",
+      "cache": "Expert cache",
+      "cacheOff": "Off",
+      "cacheMib": "Expert cache in MiB",
+      "cachePlaceholder": "MiB",
+      "cacheHint": "A cache on the GPU for experts held in system memory. It takes GPU memory. A cache that is too small thrashes. Experimental.",
+      "elsewhere": "Expert placement is set by other entries in the options list ({{entries}}). Change them in the full editor. This section leaves them as they are.",
+      "estimateNote": "The estimate does not include expert placement."
+    }
+  },
+  "remote": {
+    "sources": {
+      "huggingface": "Hugging Face",
+      "pirateface": "Pirate Face"
+    },
+    "p2p": "p2p",
+    "originGallery": "图库",
+    "originOnline": "在线",
+    "sourcesButton": "来源",
+    "sourcesTitle": "搜索来源",
+    "sourcesClose": "关闭",
+    "sourcesHelp": "选择模型搜索要查询的来源。Hugging Face 为内置来源，其他来源由附加组件提供。",
+    "sourcesError": "无法保存所选内容，请重试。",
+    "sourceBuiltin": "内置",
+    "sourceAddon": "来自附加组件",
+    "sourceNotInstalled": "附加组件未安装",
+    "missingHint": "{{sources}} 已开启，但其附加组件未安装。",
+    "missingInstall": "安装附加组件",
+    "noSources": "没有开启任何来源，因此不会搜索任何内容。",
+    "dropped_one": "已跳过 {{count}} 条结果",
+    "dropped_other": "已跳过 {{count}} 条结果",
+    "heading": "来自 {{source}}",
+    "latestHeading": "{{source}} 上的最新模型",
+    "placeholder": "在 {{source}} 中搜索",
+    "resultCount_one": "{{count}} 个结果",
+    "resultCount_other": "{{count}} 个结果",
+    "downloads": "次下载",
+    "seeds_one": "{{count}} 个做种",
+    "seeds_other": "{{count}} 个做种",
+    "gated": "需授权",
+    "ggufOnly": "仅 GGUF",
+    "hint": {
+      "title": "在 {{source}} 中搜索",
+      "text": "在搜索框中输入模型名称。结果实时来自该来源，而不是你的模型库。"
+    },
+    "failed": {
+      "title": "{{source}} 没有响应",
+      "text": "搜索失败。请稍后重试。",
+      "stale": "以下是上一次的结果。{{message}}"
+    },
+    "none": {
+      "title": "在 {{source}} 中没有找到",
+      "text": "换个名称试试。",
+      "gguf": "没有找到 GGUF 格式的结果。关闭“仅 GGUF”可扩大搜索范围。",
+      "fits": "所有结果对这台机器来说都太大。关闭“能放下”筛选即可查看。"
+    },
+    "loadMore": "加载更多",
+    "noLatest": "{{source}} 不提供最新模型列表。请按名称搜索以查看其模型。",
+    "chooseBuild": "选择版本 {{variant}}",
+    "recommended": "推荐",
+    "fits": "能放下",
+    "spill": "部分转到 CPU",
+    "over": "太大",
+    "installed": "{{model}} 已安装。",
+    "ambiguous": "有多个后端可以运行此模型。请在“导入模型”中选择一个。",
+    "gatedTitle": "访问受限。",
+    "gatedBody": "此仓库需要在 Hugging Face 上获得批准，因此 LocalAI 无法从这里安装。",
+    "gatedP2p": "此模型在 Hugging Face 上需要授权。种子下载不需要令牌，但该模型的许可条款仍然适用。",
+    "gatedHfInstall": "在 Hugging Face 上受限：需要批准，无法从这里安装。",
+    "sizesUnknown": "没有找到文件大小。Hugging Face 没有收录此仓库，因此无法估算是否能放下。",
+    "importError": "没有与这些文件匹配的后端。",
+    "importErrorBody": "安装仍可能失败。请在“导入模型”中选择后端。",
+    "approximate": "这是粗略估算。无法读取模型头信息，因此内存按文件大小加上上下文的经验值计算。",
+    "noEstimate": "大小未知，因此没有该模型的估算。",
+    "files": {
+      "failed": {
+        "title": "无法读取文件列表",
+        "body": "该来源没有响应。请重试。"
+      },
+      "rateLimited": {
+        "title": "该来源要求放慢速度",
+        "body": "请求过多。请等待一分钟后重试。"
+      },
+      "notFound": {
+        "title": "未找到仓库",
+        "body": "它是私有的、已被删除，或未被此来源收录。"
+      }
+    }
+  },
+  "remotes": {
+    "tab": "远程",
+    "filter": "远程",
+    "unavailable": "上游不可用",
+    "rowMark": "远程模型",
+    "sizeRemote": "远程",
+    "connectButton": "连接远程",
+    "sheetTitle": "连接远程",
+    "sheetDescription": "添加在其他服务器或服务上运行的模型。",
+    "toastDone": "已连接 {{name}}，添加了 {{count}} 个模型。",
+    "toastDone_other": "已连接 {{name}}，添加了 {{count}} 个模型。",
+    "toastSkipped": "有 {{count}} 个模型未添加。",
+    "toastSkipped_other": "有 {{count}} 个模型未添加。"
   }
 }

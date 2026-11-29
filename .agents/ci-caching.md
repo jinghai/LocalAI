@@ -51,7 +51,7 @@ The C++ backend Dockerfiles (`Dockerfile.{llama-cpp,ik-llama-cpp,turboquant}`) c
 | `base-grpc-cuda-13-amd64` | the above + CUDA 13.0 toolkit (Ubuntu 22.04 base) |
 | `base-grpc-cuda-13-arm64` | the above + CUDA 13.0 sbsa toolkit (Ubuntu 24.04 base) |
 | `base-grpc-l4t-cuda-12-arm64` | JetPack r36.4.0 base (CUDA preinstalled, `SKIP_DRIVERS=true`) + gRPC |
-| `base-grpc-rocm-amd64` | rocm/dev-ubuntu-24.04:7.2.1 base + hipblas/hipblaslt/rocblas + gRPC |
+| `base-grpc-rocm-amd64` | rocm/dev-ubuntu-24.04:10.1.0-full base (ROCm 10.1, `amdrocm-blas-dev10.1`) + gRPC |
 | `base-grpc-vulkan-amd64` / `base-grpc-vulkan-arm64` | Ubuntu 24.04 + Vulkan SDK 1.4.335 + gRPC |
 | `base-grpc-intel-amd64` | intel/oneapi-basekit:2025.3.2 base + gRPC |
 
@@ -164,7 +164,7 @@ The volume is real: 13 gallery-only PRs merged that week with 10 open at once, a
 
 Version-pin bumps dominate PR volume: 48 `update/*` PRs in the week to 2026-07-30, from 16 pins, each a two-line diff. Most edit nothing but one `backend/*/<name>/Makefile`.
 
-Neither of those two workflows can observe such a change. `make build` is `go build ./cmd/local-ai`, GoReleaser builds the same plus `./cmd/launcher`, and the core image's final stage ships only `entrypoint.sh`, `healthcheck.sh` and that binary. The per-backend trees are copied into the builder but nothing in them reaches the output.
+Neither of those two workflows can observe such a change. `make build` is `go build ./cmd/local-ai`, GoReleaser builds the same, and the core image's final stage ships only `entrypoint.sh`, `healthcheck.sh` and that binary. The per-backend trees are copied into the builder but nothing in them reaches the output.
 
 What still triggers a full run, because none of it lives under those prefixes:
 
@@ -176,7 +176,7 @@ Deliberately **not** applied to:
 
 | Workflow | Why it must keep seeing `backend/**` |
 |---|---|
-| `test.yml` | `TEST_PATHS` explicitly includes `./backend/go/cloud-proxy/...`, `./backend/go/local-store/...` and `./backend/go/valkey-store/...` |
+| `test.yml` | `TEST_PATHS` explicitly includes `./backend/go/cloud-proxy/...`, `./backend/go/local-store/...`, `./backend/go/valkey-store/...` and `./backend/go/qdrant-store/...` |
 | `lint.yml` | `.golangci.yml` carries `backend/`-scoped rules, so golangci-lint covers that tree |
 | `tests-e2e.yml` | The e2e suite drives real backends over gRPC |
 | `backend_pr.yml` | This is the workflow whose entire job is to rebuild the changed backend |
@@ -267,6 +267,19 @@ Making this actually work needs the cache to live outside the builder. The optio
 
 Until one of those lands, treat C++ backend builds as always-cold and spend the effort on not running them instead (path filtering, see above).
 
+## Apt mirror and the upstream fallback
+
+Hosted runners pick an apt mirror (`.github/actions/configure-apt-mirror`) and pass it to Docker as the `APT_MIRROR` / `APT_PORTS_MIRROR` build args. `.docker/apt-mirror.sh` rewrites the image's apt sources to it. A mirror can be down or partly synced (its index lists versions whose `.deb` files give `404 Not Found`), and the upstream archive has its own bad days, so the mirror is the first try and upstream is the fallback.
+
+In a Dockerfile or build script, call apt through the script, one `apt-get` call at a time:
+
+```sh
+sh /usr/local/sbin/apt-mirror apt-get update
+sh /usr/local/sbin/apt-mirror apt-get install -y --no-install-recommends git
+```
+
+If the call fails and the sources were rewritten, it prints one line naming the mirror, restores the upstream sources, runs `apt-get update` and runs the call once more. When the call works, or no mirror is set, it behaves exactly like plain `apt-get`. It adds no layer (the retry runs in the same `RUN`). Do not use it for apt calls that need a third-party repository only; a retry there cannot help. See the header of `.docker/apt-mirror.sh` for the details and the state it keeps.
+
 ## Composite actions
 
 Two composite actions handle runner-side prep:
@@ -288,6 +301,40 @@ concurrency:
 
 - **PR events** group by PR number → newer pushes to the same PR cancel old runs (intended).
 - **Push events** group by `github.sha` → each master commit gets its own run; rapid-fire merges don't cancel each other (this was a real issue prior — two master pushes 11 seconds apart would cancel the first's CI).
+
+### Test, lint and E2E workflows cancel superseded master runs
+
+`test.yml`, `lint.yml`, `build-test.yaml`, `test-extra.yml`, `tests-e2e.yml`, `tests-e2e-distributed.yml`, `tests-e2e-p2p.yml`, `tests-ui-e2e.yml`, `tests-ui-unit.yml`, `tests-aio.yml`, `tests-pii-ner-e2e.yml`, `realtime-conformance.yml`, `ci-tools-tests.yaml`, `backend-library.yml`, `model-library.yml`, `decision-images.yml` and `sandbox-tests.yml` use this instead (some use a group prefix without `ci-` or without the repository suffix):
+
+```yaml
+concurrency:
+  group: ci-<workflow>-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.sha }}-${{ github.repository }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
+```
+
+- A newer push to master cancels the older in-flight run of the same workflow. Tests are cumulative, so the newest commit is the one worth testing. This stops a burst of merges from leaving hundreds of queued runs.
+- Tag pushes group by their own tag ref, and schedule and `workflow_dispatch` runs group by SHA, so a master push never cancels them.
+- The cost: the run of an older commit shows as cancelled, so a failure that the newer commit also contains is reported by the newer run, not the older one.
+
+### Add-on workflows
+
+`addons-tests.yml` uses the test-workflow group above, so a newer push to master cancels the older run.
+
+`addons-package.yml` builds and publishes every add-on from the whole tree on each run (no diff base), and the development alias moves only in its promote job. Only the newest master commit matters, but a running publish must not be cancelled half-way. It uses:
+
+```yaml
+concurrency:
+  group: ci-addons-package-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref == 'refs/heads/master' && 'master') || github.sha }}-${{ github.repository }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+```
+
+- Every push to master shares one group and never cancels a running one. GitHub keeps one pending run per group, so a newer queued run replaces an older queued one. The queue is at most one running and one pending run.
+- Tag pushes and `release` events group by SHA, and PRs by number, so they never join the master group.
+- The publish and promote jobs have their own job-level groups with `cancel-in-progress: false`, which stay as they are.
+
+### Image workflows are deliberately not cancelled
+
+`image.yml` and `backend.yml` keep the per-SHA group. Both decide what to build from the diff of one push (`event.before` to `sha`): the `changes` job in `image.yml`, `scripts/changed-backends.js` in `backend.yml`. If a queued run were replaced by a newer one, the newer run would only see its own diff. A code commit followed by a gallery-only commit would then build nothing. Do not add a pending-replacement group to them until the diff base is the last commit that was actually built.
 
 ## Self-warming, no separate populator
 
@@ -390,3 +437,59 @@ When changing `image_build.yml`, `backend_build.yml`, any of the `backend/Docker
 5. **Keep `provenance: false` on push-by-digest steps** — multi-registry digest divergence is the Bug We Already Fixed; reintroducing provenance attestation re-breaks the merge.
 6. **`install-base-deps.sh` is the single source of truth for base contents.** Both `Dockerfile.base-grpc-builder` (CI) and the variant Dockerfiles' `builder-fromsource` (local) bind-mount and execute it. If you add a package to one path, add it to the script — don't fork the logic into a Dockerfile RUN.
 7. **After adding a `base-images.yml` matrix variant, run the workflow on your branch before merging consumer changes** that depend on the new tag — otherwise the consumer's CI fails "image not found."
+
+## Native validation paths
+
+The core, build, backend E2E, distributed, UI E2E, add-on test and add-on
+package workflows use native workflow-level `paths` on PRs and master pushes.
+Their YAML lists the consuming areas and shared inputs (`go.mod`, `go.sum`,
+`Makefile`, scripts, local actions and each workflow). Integration workflows
+include broad `core/**` and `pkg/**` areas because their fixture binaries import
+them. Matching changes run the original complete suites and matrices; there is
+no classifier job, dependency graph or focused documentation runner. The
+existing backend image selector and matrices are unchanged.
+
+Ordinary docs and website edits skip these workflows. Executable documentation
+contracts remain explicit inputs:
+
+- `features/addons.md`: packaging, Sandbox tools, add-on endpoints, recovery
+  and Tables administration (core tests, add-on tests and packaging).
+- `features/tables.md`: Tables tools and administration (core and add-on tests).
+- `features/image-generation.md`: gallery entries (core tests).
+- `features/diagnostics.md`, `reference/cli-reference.md` and
+  `getting-started/troubleshooting.md`: diagnostics (core tests).
+
+These paths are under `docs/content/`. Gallery edits still run core gallery
+invariants. Host CSS does not trigger package publishing; the package workflow
+retains its original add-on inputs plus shared build and documentation inputs.
+Package pushes run on master, not every feature branch. Tags remain exempt
+from GitHub path filtering. A release event builds and publishes nothing: it
+waits for the tag push run of its commit, verifies the published indexes,
+promotes them and attaches the catalog. PR cancellation does not cancel master runs or
+replace the per-channel publishing locks.
+
+**Maintenance rule:** when adding or moving source, generated inputs, fixtures,
+build configuration or documentation readers, update both event path lists of
+each consuming workflow in the same change. These are closed allowlists:
+unknown future directories do not automatically trigger validation. Do not add
+a catchall to hide that maintenance requirement. The core workflow has a
+manual full-test entry; distributed tests retain their existing manual and
+nightly entries. No new scheduled runs are added.
+
+GitHub considers at most 300 changed files for path filtering; a relevant file
+outside that list can be missed. Diffs over 1,000 commits, or diff timeouts,
+run workflows regardless of paths. PR and push diff semantics also differ.
+The small static path tests cover representative patterns, not GitHub's diff
+service or expression engine.
+
+**Required checks:** a path-skipped workflow can leave its required check
+pending. Before merging, maintainers must review branch protection/rulesets
+for these workflow checks and the removed classifier/result checks. Preserve
+the original suite check names and do not require a path-filtered workflow on
+every PR. Repository settings are not verified by these tests.
+
+Add-on tests build production fixtures once for the original five groups.
+Same-run artifacts verify SHA, configuration, tool versions, paths, checksums
+and executable modes before rebasing generated timestamps to the consumer
+checkout. Subsequent source edits still fail freshness guards. This does not
+share or replace the instrumented UI coverage build or alter case inventories.

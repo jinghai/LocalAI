@@ -16,7 +16,7 @@ func TestVllmCpp(t *testing.T) {
 	RunSpecs(t, "vllm-cpp suite")
 }
 
-// The Go POD mirrors must match the C struct layout of vllm.h (ABI v23)
+// The Go POD mirrors must match the C struct layout of vllm.h (ABI v30)
 // byte-for-byte: these offsets are the C offsets on LP64 (linux/darwin
 // amd64+arm64). A failure here means govllmcpp.go drifted from vllm.h.
 var _ = Describe("C ABI struct mirrors", func() {
@@ -24,7 +24,7 @@ var _ = Describe("C ABI struct mirrors", func() {
 		// VLLM_ABI_VERSION in the vllm.h of VLLM_CPP_VERSION (Makefile).
 		// Moving the pin past this without growing the mirrors below ships a
 		// backend that refuses every load at startup (issue #11379).
-		Expect(abiVersion).To(Equal(23))
+		Expect(abiVersion).To(Equal(30))
 	})
 
 	It("cModelParams matches vllm_model_params", func() {
@@ -44,15 +44,17 @@ var _ = Describe("C ABI struct mirrors", func() {
 		Expect(unsafe.Offsetof(p.KVTransferConfig)).To(Equal(uintptr(72)))
 		Expect(unsafe.Offsetof(p.OffloadConfig)).To(Equal(uintptr(80)))
 		Expect(unsafe.Offsetof(p.EnableJumpForward)).To(Equal(uintptr(88)))
-		Expect(unsafe.Offsetof(p.Device)).To(Equal(uintptr(92)))
-		// 96: gpu_memory_utilization is a double, so it takes the next
+		Expect(unsafe.Offsetof(p.DisableSlidingWindow)).To(Equal(uintptr(92)))
+		Expect(unsafe.Offsetof(p.Device)).To(Equal(uintptr(96)))
+		// 104: gpu_memory_utilization is a double, so it takes the next
 		// 8-aligned slot after the int32 pair. Go pads identically.
-		Expect(unsafe.Offsetof(p.GPUMemoryUtil)).To(Equal(uintptr(96)))
-		Expect(unsafe.Offsetof(p.KVCacheMemoryBytes)).To(Equal(uintptr(104)))
-		Expect(unsafe.Offsetof(p.LanguageModelOnly)).To(Equal(uintptr(112)))
-		Expect(unsafe.Offsetof(p.LimitMMPerPrompt)).To(Equal(uintptr(120)))
-		Expect(unsafe.Offsetof(p.MMProjPath)).To(Equal(uintptr(128)))
-		Expect(unsafe.Sizeof(p)).To(Equal(uintptr(136)))
+		Expect(unsafe.Offsetof(p.GPUMemoryUtil)).To(Equal(uintptr(104)))
+		Expect(unsafe.Offsetof(p.KVCacheMemoryBytes)).To(Equal(uintptr(112)))
+		Expect(unsafe.Offsetof(p.LanguageModelOnly)).To(Equal(uintptr(120)))
+		Expect(unsafe.Offsetof(p.LimitMMPerPrompt)).To(Equal(uintptr(128)))
+		Expect(unsafe.Offsetof(p.MMProjPath)).To(Equal(uintptr(136)))
+		Expect(unsafe.Offsetof(p.KVCacheDType)).To(Equal(uintptr(144)))
+		Expect(unsafe.Sizeof(p)).To(Equal(uintptr(152)))
 	})
 
 	It("cSamplingParams matches vllm_sampling_params (ABI v8)", func() {
@@ -89,6 +91,25 @@ var _ = Describe("C ABI struct mirrors", func() {
 		Expect(unsafe.Offsetof(c.PromptTokens)).To(Equal(uintptr(16)))
 		Expect(unsafe.Offsetof(c.CompletionTokens)).To(Equal(uintptr(20)))
 		Expect(unsafe.Sizeof(c)).To(Equal(uintptr(24)))
+	})
+
+	It("cNerEntity matches vllm_ner_entity (ABI v27)", func() {
+		var e cNerEntity
+		Expect(unsafe.Offsetof(e.label)).To(Equal(uintptr(0)))
+		Expect(unsafe.Offsetof(e.text)).To(Equal(uintptr(8)))
+		Expect(unsafe.Offsetof(e.charStart)).To(Equal(uintptr(16)))
+		Expect(unsafe.Offsetof(e.charEnd)).To(Equal(uintptr(20)))
+		Expect(unsafe.Offsetof(e.tokenStart)).To(Equal(uintptr(24)))
+		Expect(unsafe.Offsetof(e.tokenEnd)).To(Equal(uintptr(28)))
+		Expect(unsafe.Offsetof(e.confidence)).To(Equal(uintptr(32)))
+		Expect(unsafe.Sizeof(e)).To(Equal(uintptr(40)))
+	})
+
+	It("cNerResult matches vllm_ner_result (ABI v27)", func() {
+		var r cNerResult
+		Expect(unsafe.Offsetof(r.entities)).To(Equal(uintptr(0)))
+		Expect(unsafe.Offsetof(r.nEntities)).To(Equal(uintptr(8)))
+		Expect(unsafe.Sizeof(r)).To(Equal(uintptr(16)))
 	})
 })
 
@@ -385,27 +406,45 @@ var _ = Describe("resolveDraftModelPath", func() {
 })
 
 var _ = Describe("validModelPath", func() {
-	It("accepts a .gguf file", func() {
-		dir := GinkgoT().TempDir()
-		p := filepath.Join(dir, "model.gguf")
-		Expect(os.WriteFile(p, []byte("GGUF"), 0o600)).To(Succeed())
-		Expect(validModelPath(p)).To(Succeed())
-	})
-	It("accepts a directory with config.json", func() {
-		dir := GinkgoT().TempDir()
-		Expect(os.WriteFile(filepath.Join(dir, "config.json"), []byte("{}"), 0o600)).To(Succeed())
-		Expect(validModelPath(dir)).To(Succeed())
-	})
-	It("refuses a directory without config.json (greedy-probe rule)", func() {
-		Expect(validModelPath(GinkgoT().TempDir())).NotTo(Succeed())
-	})
-	It("refuses a non-gguf file", func() {
-		dir := GinkgoT().TempDir()
-		p := filepath.Join(dir, "weights.bin")
-		Expect(os.WriteFile(p, []byte("x"), 0o600)).To(Succeed())
-		Expect(validModelPath(p)).NotTo(Succeed())
-	})
-	It("refuses a missing path", func() {
-		Expect(validModelPath("/nonexistent/model.gguf")).NotTo(Succeed())
+	type tc struct {
+		name  string
+		setup func(dir string) string
+		video bool
+		ok    bool
+	}
+	write := func(dir string, names ...string) {
+		for _, n := range names {
+			Expect(os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o600)).To(Succeed())
+		}
+	}
+	cases := []tc{
+		{"gguf file", func(d string) string { write(d, "model.gguf"); return filepath.Join(d, "model.gguf") }, false, true},
+		{"config.json dir", func(d string) string { write(d, "config.json"); return d }, false, true},
+		{"safetensors file, video", func(d string) string { write(d, "dit.safetensors"); return filepath.Join(d, "dit.safetensors") }, true, true},
+		{"shard dir with index, video", func(d string) string { write(d, "model.safetensors.index.json"); return d }, true, true},
+		{"gguf file, video", func(d string) string { write(d, "model.gguf"); return filepath.Join(d, "model.gguf") }, true, true},
+		{"safetensors file, text", func(d string) string { write(d, "dit.safetensors"); return filepath.Join(d, "dit.safetensors") }, false, false},
+		{"shard dir with index, text", func(d string) string { write(d, "model.safetensors.index.json"); return d }, false, false},
+		{"non-gguf file", func(d string) string { write(d, "weights.bin"); return filepath.Join(d, "weights.bin") }, false, false},
+		{"non-model file, video", func(d string) string { write(d, "weights.bin"); return filepath.Join(d, "weights.bin") }, true, false},
+		{"empty dir, text", func(d string) string { return d }, false, false},
+		{"empty dir, video", func(d string) string { return d }, true, false},
+		{"missing path", func(string) string { return "/nonexistent/model.gguf" }, false, false},
+		{"missing path, video", func(string) string { return "/nonexistent/dit.safetensors" }, true, false},
+	}
+	for _, c := range cases {
+		It(c.name, func() {
+			err := validModelPath(c.setup(GinkgoT().TempDir()), c.video)
+			if c.ok {
+				Expect(err).NotTo(HaveOccurred())
+			} else {
+				Expect(err).To(HaveOccurred())
+			}
+		})
+	}
+
+	It("treats a config with video_partition as a video model", func() {
+		lo := parseOptions(&pb.ModelOptions{Options: []string{"video_partition:gpu"}})
+		Expect(lo.video.engaged()).To(BeTrue())
 	})
 })

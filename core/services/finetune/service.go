@@ -39,6 +39,10 @@ type FineTuneService struct {
 	// and the subsequent Set atomic with respect to readers.
 	mu sync.Mutex
 
+	// launchExport runs the export body in the background. Tests replace it so
+	// a claimed export does not need a real backend; nil means a goroutine.
+	launchExport func(run func())
+
 	// jobs is the cross-replica job store: an in-memory map kept consistent across
 	// replicas via NATS, optionally read-through to PostgreSQL in distributed mode.
 	jobs *syncstate.SyncedMap[string, *schema.FineTuneJob]
@@ -52,7 +56,7 @@ func NewFineTuneService(
 	appConfig *config.ApplicationConfig,
 	modelLoader *model.ModelLoader,
 	configLoader *config.ModelConfigLoader,
-	nats messaging.MessagingClient,
+	nats messaging.Broadcaster,
 	store *distributed.FineTuneStore,
 ) *FineTuneService {
 	s := &FineTuneService{
@@ -115,7 +119,7 @@ func (s *FineTuneService) saveJobState(job *schema.FineTuneJob) {
 	}
 
 	statePath := filepath.Join(dir, "state.json")
-	if err := os.WriteFile(statePath, data, 0640); err != nil {
+	if err := os.WriteFile(statePath, data, 0600); err != nil {
 		xlog.Error("Failed to write job state", "job_id", job.ID, "error", err)
 	}
 }
@@ -137,7 +141,7 @@ func (s *FineTuneService) loadJobsFromDisk(_ context.Context) ([]*schema.FineTun
 			continue
 		}
 		statePath := filepath.Join(baseDir, entry.Name(), "state.json")
-		data, err := os.ReadFile(statePath)
+		data, err := os.ReadFile(filepath.Clean(statePath))
 		if err != nil {
 			continue
 		}
@@ -268,11 +272,47 @@ func (s *FineTuneService) StartJob(ctx context.Context, userID string, req schem
 	}
 	s.saveJobState(job)
 
+	// Consume the backend's progress stream for the lifetime of the job, not
+	// for the lifetime of a client's SSE connection: a job that a chat or an
+	// add-on started has nobody attached, and must still leave "queued". The
+	// request ctx ends with the handler, so the watcher rides the application
+	// context.
+	go s.watchProgress(s.appConfig.Context, userID, jobID)
+
 	return &schema.FineTuneJobResponse{
 		ID:      jobID,
 		Status:  "queued",
 		Message: result.Message,
 	}, nil
+}
+
+// watchProgress follows a job's progress stream until it ends, so the store
+// holds the status the backend reports whether or not a client watches. A
+// stream that ends before a terminal update means the backend is gone, and the
+// job is recorded as failed rather than left running forever.
+func (s *FineTuneService) watchProgress(ctx context.Context, userID, jobID string) {
+	if err := s.StreamProgress(ctx, userID, jobID, func(*schema.FineTuneProgressEvent) {}); err != nil {
+		xlog.Warn("Fine-tuning progress stream ended with an error", "job_id", jobID, "error", err)
+	}
+	// On shutdown leave the job alone: loadJobsFromDisk reports jobs that were
+	// running at exit as stopped.
+	if ctx.Err() != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	j, ok := s.jobs.Get(jobID)
+	if !ok || j.Status == "stopped" || j.Status == "completed" || j.Status == "failed" {
+		return
+	}
+	j.Status = "failed"
+	if j.Message == "" {
+		j.Message = "Backend progress stream ended before the job reported a result"
+	}
+	if err := s.jobs.Set(ctx, j); err != nil {
+		xlog.Warn("Failed to persist orphaned job state", "job_id", jobID, "error", err)
+	}
+	s.saveJobState(j)
 }
 
 // GetJob returns a fine-tuning job by ID.
@@ -528,6 +568,14 @@ func sanitizeModelName(s string) string {
 	return strings.ToLower(s)
 }
 
+func (s *FineTuneService) launchExportFn(run func()) {
+	if s.launchExport != nil {
+		s.launchExport(run)
+		return
+	}
+	go run()
+}
+
 // ExportModel starts an async model export from a checkpoint and returns the intended model name immediately.
 func (s *FineTuneService) ExportModel(ctx context.Context, userID, jobID string, req schema.ExportRequest) (string, error) {
 	s.mu.Lock()
@@ -544,7 +592,21 @@ func (s *FineTuneService) ExportModel(ctx context.Context, userID, jobID string,
 		s.mu.Unlock()
 		return "", fmt.Errorf("export already in progress for job %s", jobID)
 	}
+	// Claim the export in the same critical section as the check, so two
+	// concurrent calls cannot both pass it. Every error path below gives the
+	// claim back.
+	prevExportStatus := job.ExportStatus
+	job.ExportStatus = "exporting"
 	s.mu.Unlock()
+
+	claimed := true
+	defer func() {
+		if claimed {
+			s.mu.Lock()
+			job.ExportStatus = prevExportStatus
+			s.mu.Unlock()
+		}
+	}()
 
 	// Compute model name
 	modelName := req.Name
@@ -564,14 +626,15 @@ func (s *FineTuneService) ExportModel(ctx context.Context, userID, jobID string,
 	modelsPath := s.appConfig.SystemState.Model.ModelsPath
 	outputPath := filepath.Join(modelsPath, modelName)
 
-	// Check for name collision (synchronous — fast validation)
-	configPath := filepath.Join(modelsPath, modelName+".yaml")
+	// Check for name collision (synchronous — fast validation). A folder or a
+	// file of any extension with the name is a collision, not only the config.
 	if err := utils.VerifyPath(modelName+".yaml", modelsPath); err != nil {
 		return "", fmt.Errorf("invalid model name: %w", err)
 	}
-	if _, err := os.Stat(configPath); err == nil {
+	if utils.ModelNameTaken(modelsPath, modelName) {
 		return "", fmt.Errorf("model %q already exists, choose a different name", modelName)
 	}
+	configPath := filepath.Join(modelsPath, modelName+".yaml")
 
 	// Create output directory
 	if err := os.MkdirAll(outputPath, 0750); err != nil {
@@ -588,9 +651,10 @@ func (s *FineTuneService) ExportModel(ctx context.Context, userID, jobID string,
 	}
 	s.saveJobState(job)
 	s.mu.Unlock()
+	claimed = false
 
 	// Launch the export in a background goroutine
-	go func() {
+	s.launchExportFn(func() {
 		s.setExportMessage(job, "Loading export backend...")
 
 		exportModelID := job.ModelID
@@ -659,7 +723,7 @@ func (s *FineTuneService) ExportModel(ctx context.Context, userID, jobID string,
 			s.setExportFailed(job, fmt.Sprintf("failed to marshal config: %v", err))
 			return
 		}
-		if err := os.WriteFile(configPath, yamlData, 0644); err != nil {
+		if err := os.WriteFile(configPath, yamlData, 0600); err != nil {
 			s.setExportFailed(job, fmt.Sprintf("failed to write config file: %v", err))
 			return
 		}
@@ -687,7 +751,7 @@ func (s *FineTuneService) ExportModel(ctx context.Context, userID, jobID string,
 		}
 		s.saveJobState(job)
 		s.mu.Unlock()
-	}()
+	})
 
 	return modelName, nil
 }
@@ -764,7 +828,7 @@ func (s *FineTuneService) UploadDataset(filename string, data []byte) (string, e
 		return "", fmt.Errorf("invalid filename")
 	}
 	filePath := filepath.Join(uploadDir, uuid.New().String()[:8]+"-"+base)
-	if err := os.WriteFile(filePath, data, 0640); err != nil {
+	if err := os.WriteFile(filePath, data, 0600); err != nil {
 		return "", fmt.Errorf("failed to write dataset: %w", err)
 	}
 

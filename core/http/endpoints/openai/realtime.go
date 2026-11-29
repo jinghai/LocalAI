@@ -12,6 +12,8 @@ import (
 	"maps"
 	"math"
 	"os"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,8 +34,10 @@ import (
 	"github.com/mudler/LocalAI/core/http/endpoints/openai/turncoord"
 	"github.com/mudler/LocalAI/core/http/endpoints/openai/types"
 	"github.com/mudler/LocalAI/core/schema"
+	"github.com/mudler/LocalAI/core/services/failover"
 	"github.com/mudler/LocalAI/core/services/routing/router"
 	"github.com/mudler/LocalAI/core/services/voiceprofile"
+	"github.com/mudler/LocalAI/core/services/voicerecognition"
 	"github.com/mudler/LocalAI/core/templates"
 	laudio "github.com/mudler/LocalAI/pkg/audio"
 	"github.com/mudler/LocalAI/pkg/functions"
@@ -105,7 +109,11 @@ func modalitiesContainAudio(m []types.Modality) bool {
 
 // Session represents a single WebSocket connection and its state
 type Session struct {
-	ID                string
+	ID string
+	// voiceViewer is who may use which saved voice profile in this session.
+	voiceViewer voiceprofile.Viewer
+	// client is the paired client of the session, nil for any other caller.
+	client            *RealtimeClient
 	TranscriptionOnly bool
 	// The pipeline or any-to-any model name (full realtime mode)
 	Model string
@@ -150,8 +158,7 @@ type Session struct {
 	// TTS so the client receives only response.output_text.* events.
 	OutputModalities []types.Modality
 	// MaxHistoryItems caps the number of MessageItems passed to the LLM each
-	// turn (0 = unlimited). Small models — especially the LFM2.5-Audio 1.5B
-	// served via the liquid-audio backend — degrade quickly past a handful
+	// turn (0 = unlimited). Small speech models degrade quickly past a handful
 	// of turns. Counted from the tail; FunctionCall + FunctionCallOutput
 	// pairs are kept together so we never feed an orphaned tool result.
 	MaxHistoryItems int
@@ -201,6 +208,195 @@ type Session struct {
 	// decision is serialized through respcoord.Coordinator, guaranteeing at most
 	// one live response. See realtime_respcoord.go.
 	respSink *responseSink
+
+	// sessionCtx is the session-lifetime context: cancelled at teardown
+	// (conncoord Teardown, BEFORE respSink.shutdown joins the response
+	// goroutines) but NOT by barge-in / response supersede (those cancel
+	// respSink's per-response contexts only). Committed-turn work that must
+	// outlive a barge-in but must never outlive the session — the
+	// transcription of a VAD commit (issue #12445) — runs under it.
+	sessionCtx    context.Context
+	sessionCancel context.CancelFunc
+
+	// commitOrderMu guards commitTail AND is the shared ordering boundary
+	// between the two commit producers (see issueCommit).
+	commitOrderMu sync.Mutex
+	// s2s is the backend stream of an any-to-any session (pipeline.any_to_any);
+	// nil for chained pipelines. Set before the read loop starts.
+	s2s *s2sSession
+	// commitTail is the newest commit slot. Slots form a chain that orders
+	// user-item appends in speech order, not transcription-completion order
+	// (see commitSlot).
+	commitTail *commitSlot
+}
+
+// commitSlot orders committed user turns in the conversation. The
+// transcriptions of consecutive turns run in parallel (each under the session
+// context, so a barge-in on a later turn does not cancel an earlier
+// transcription), but a turn may append its user item only after the previous
+// turn has appended its own — and the slot releases (done closes) only after
+// the previous commit has FINISHED, on every exit path (success, error, empty
+// transcript, teardown). Without the append gate a fast second transcription
+// would commit ahead of a slow first one; without the release gate a failed
+// middle commit would release the third turn before the first appended. In
+// both cases the assistant response — and the conversation history — would
+// see the user input out of order or missing (issue #12445 + review follow-up).
+type commitSlot struct {
+	// prevDone is the previous slot's done channel (nil for the first commit);
+	// this commit's item append waits on it, and its slot release waits on it
+	// too (on every exit path).
+	prevDone chan struct{}
+	// done is closed when the commit function has returned — it appended its
+	// user item or aborted (error, empty transcript, teardown), and generated
+	// its own response unless that was cancelled — AND the predecessor has
+	// finished, so the next commit is released in order.
+	done chan struct{}
+	// appended records that this commit appended its user item to the
+	// conversation. It is written by the commit goroutine before done closes
+	// and must only be read after done is closed.
+	appended bool
+	// source is who issued the commit. An any-to-any session answers a VAD
+	// commit itself and waits for response.create after a client commit.
+	source respcoord.Source
+}
+
+// nextCommitSlot claims the next position in the commit order. It is called
+// at commit ISSUE time (VAD CommitTurn / client input_audio_buffer.commit) —
+// synchronously on the issuing goroutine, in the order the turns were
+// detected — before the (parallel) transcriptions start, so slot order ==
+// speech order even if the commit goroutines schedule out of order. The
+// production commit paths go through issueCommit (slot claim + issue under
+// one lock); this primitive is also used by tests that drive a commit body
+// directly.
+func (session *Session) nextCommitSlot() *commitSlot {
+	session.commitOrderMu.Lock()
+	defer session.commitOrderMu.Unlock()
+	return session.nextCommitSlotLocked()
+}
+
+// nextCommitSlotLocked claims the next slot; commitOrderMu must be held.
+func (session *Session) nextCommitSlotLocked() *commitSlot {
+	var prevDone chan struct{}
+	if session.commitTail != nil {
+		prevDone = session.commitTail.done
+	}
+	slot := &commitSlot{prevDone: prevDone, done: make(chan struct{})}
+	session.commitTail = slot
+	return slot
+}
+
+// issueCommit is the single ordering boundary both commit producers — the VAD
+// CommitTurn (realtime_turncoord.go) and the client input_audio_buffer.commit
+// (read loop) — must go through. Claiming the next commit slot and issuing
+// the commit body happen under ONE lock, so slot order == issue order: the
+// coordinator's supersession (a newer issue cancels the in-flight response)
+// can only cancel a response issued LATER in speech order, never an earlier
+// turn whose slot a later issue would overtake (issue #12445, review
+// follow-up: "slot reservation and response issuance need a shared ordering
+// boundary across both producers"). respSink.issue is non-blocking — it
+// registers the body and applies the coordinator start; the commit work runs
+// in the spawned goroutine — so holding the lock across it does not stall
+// VAD/barge-in handling.
+func (session *Session) issueCommit(parent context.Context, source respcoord.Source, run func(ctx context.Context, slot *commitSlot)) {
+	session.commitOrderMu.Lock()
+	defer session.commitOrderMu.Unlock()
+	slot := session.nextCommitSlotLocked()
+	slot.source = source
+	// A non-interrupting VAD commit must not supersede a response at speech end.
+	ifIdle := source == respcoord.SourceVAD && !session.interruptResponseEnabled()
+	session.respSink.issueWithPolicy(parent, source, ifIdle, func(ctx context.Context) {
+		run(ctx, slot)
+	})
+}
+
+// issueClientCommit issues a client commit (input_audio_buffer.commit) through
+// the shared commit-ordering boundary, so slot order == issue order across the
+// client and VAD producers.
+func (session *Session) issueClientCommit(allAudio []byte, conv *Conversation, t Transport) {
+	session.issueCommit(context.Background(), respcoord.SourceClient, func(ctx context.Context, slot *commitSlot) {
+		commitUtterance(ctx, allAudio, session, conv, t, slot)
+	})
+}
+
+// issueClientResponse issues a client response (response.create). With
+// client-driven turns the commit and response.create are sent back-to-back, so
+// the response waits for the newest commit (client or VAD) to finish before the
+// LLM starts: the LLM must answer the real transcript, not an empty one
+// (client-commit LLM/STT race). Reading the commit tail and issuing the
+// response happen under the same lock as issueCommit, so the response is
+// ordered after every commit issued before it and before any issued later.
+func (session *Session) issueClientResponse(resp types.ResponseCreateParams, conv *Conversation, t Transport) {
+	session.commitOrderMu.Lock()
+	defer session.commitOrderMu.Unlock()
+	tail := session.commitTail
+	pending := false
+	if tail != nil {
+		select {
+		case <-tail.done:
+		default:
+			pending = true
+		}
+	}
+	session.respSink.issue(context.Background(), respcoord.SourceClient, func(ctx context.Context) {
+		if pending {
+			select {
+			case <-tail.done:
+			case <-ctx.Done():
+			}
+			if ctx.Err() != nil {
+				// Cancelled, superseded or torn down while waiting: close the
+				// response the way a cancelled one is closed, so the client is
+				// never left without a terminal event.
+				sendUnstartedResponse(t, &resp, types.ResponseStatusCancelled, nil)
+				return
+			}
+			if !tail.appended {
+				// The commit this response waited for produced no user item
+				// (transcription error, empty transcript, voice gate
+				// rejection; the commit already reported the cause). Do not
+				// run the LLM on a history that lacks the turn.
+				sendUnstartedResponse(t, &resp, types.ResponseStatusFailed, &types.StatusDetail{
+					Type: "failed",
+					Error: &types.Error{
+						Type:    "invalid_request_error",
+						Code:    "input_not_committed",
+						Message: "the committed input audio produced no transcript, so no response was generated",
+					},
+				})
+				return
+			}
+		}
+		triggerResponse(ctx, session, conv, t, &resp)
+	})
+}
+
+// sendUnstartedResponse emits the response.created / response.done pair for a
+// response that ended before the LLM started, so the client sees a complete
+// lifecycle with the given terminal status.
+func sendUnstartedResponse(t Transport, overrides *types.ResponseCreateParams, status types.ResponseStatus, details *types.StatusDetail) {
+	r := &liveResponse{id: generateUniqueID()}
+	if overrides != nil {
+		r.metadata = overrides.Metadata
+	}
+	sendEvent(t, types.ResponseCreatedEvent{
+		ServerEventBase: types.ServerEventBase{},
+		Response: types.Response{
+			ID:       r.id,
+			Object:   "realtime.response",
+			Status:   types.ResponseStatusInProgress,
+			Metadata: r.metadata,
+		},
+	})
+	sendEvent(t, types.ResponseDoneEvent{
+		ServerEventBase: types.ServerEventBase{},
+		Response: types.Response{
+			ID:            r.id,
+			Object:        "realtime.response",
+			Status:        status,
+			StatusDetails: details,
+			Metadata:      r.metadata,
+		},
+	})
 }
 
 func (s *Session) installVoiceBinding(voice string, params map[string]string, release func()) {
@@ -365,10 +561,106 @@ type RealtimeSessionOptions struct {
 	// cookie/Bearer) and drop the result here so runRealtimeSession can
 	// decide without holding onto the request.
 	IsAdmin bool
+	// VoiceViewer is the user of the handshake, for the ownership rules of the
+	// saved voice profiles a session may speak with. The zero value sees only
+	// the instance-wide profiles.
+	VoiceViewer voiceprofile.Viewer
+	// User is the authenticated user of the handshake, nil when the server has
+	// no accounts. The admin tools act as this user, as they do in a chat.
+	User *auth.User
+	// Client is set when the handshake used the key of a paired client. Such a
+	// session is fixed to the model of the handshake (the key's model list was
+	// checked for that name only), and it acts for no saved voice profile.
+	Client *RealtimeClient
+}
+
+// RealtimeClient is the paired client behind a realtime session.
+type RealtimeClient struct {
+	KeyID   string
+	OwnerID string
+}
+
+// realtimeClient returns the paired client that made the handshake, or nil.
+func realtimeClient(c echo.Context) *RealtimeClient {
+	k := auth.ClientKey(c)
+	if k == nil {
+		return nil
+	}
+	return &RealtimeClient{KeyID: k.ID, OwnerID: k.UserID}
+}
+
+// errClientModelFixed refuses a session.update that names another model.
+var errClientModelFixed = errors.New("the model of this session is fixed: this key may use only the model it connected with")
+
+// clientUpdateRefusal checks a session.update of a client session. It may name
+// the model of the session, and no other: the list of the key was checked for
+// the name of the handshake, so a switch to another pipeline, or to another
+// transcription model, would reach a model that nobody checked.
+func clientUpdateRefusal(session *Session, update *types.SessionUnion) error {
+	if session.client == nil {
+		return nil
+	}
+	same := func(name string, current ...string) bool {
+		return name == "" || name == session.Model || slices.Contains(current, name)
+	}
+	if rt := update.Realtime; rt != nil {
+		if !same(rt.Model) {
+			return errClientModelFixed
+		}
+		if rt.Audio != nil && rt.Audio.Input != nil && rt.Audio.Input.Transcription != nil {
+			current := []string{}
+			if session.InputAudioTranscription != nil {
+				current = append(current, session.InputAudioTranscription.Model)
+			}
+			if session.ModelConfig != nil {
+				current = append(current, session.ModelConfig.Pipeline.Transcription)
+			}
+			if !same(rt.Audio.Input.Transcription.Model, current...) {
+				return errClientModelFixed
+			}
+		}
+	}
+	if tr := update.Transcription; tr != nil && tr.Audio != nil && tr.Audio.Input != nil && tr.Audio.Input.Transcription != nil {
+		current := []string{}
+		if session.InputAudioTranscription != nil {
+			current = append(current, session.InputAudioTranscription.Model)
+		}
+		if !same(tr.Audio.Input.Transcription.Model, current...) {
+			return errClientModelFixed
+		}
+	}
+	return nil
+}
+
+// realtimeVoiceViewer is the voice profile viewer of a handshake: the
+// authenticated user, or the administrator when the server has no accounts.
+func realtimeVoiceViewer(c echo.Context) voiceprofile.Viewer {
+	// A paired client acts under the account of its owner, but it must not see
+	// or use the recordings of the owner.
+	if auth.ClientKey(c) != nil {
+		return voiceprofile.NoProfiles()
+	}
+	u := auth.GetUser(c)
+	if u == nil {
+		return voiceprofile.AdminViewer()
+	}
+	return voiceprofile.Viewer{UserID: u.ID, Admin: u.Role == auth.RoleAdmin}
 }
 
 func Realtime(application *application.Application) echo.HandlerFunc {
 	return func(c echo.Context) error {
+		// The handshake is where a paired client names its model, so the list
+		// of its key is enforced here, before the upgrade, and not only by the
+		// middleware that read the request first.
+		if auth.ClientKey(c) != nil {
+			var names []string
+			if m := c.QueryParam("model"); m != "" {
+				names = append(names, m)
+			}
+			if d := auth.CheckClientModel(c, names...); d != nil {
+				return auth.ClientModelDenialResponse(c, d)
+			}
+		}
 		ws, err := upgrader.Upgrade(c.Response(), c.Request(), nil)
 		if err != nil {
 			return err
@@ -384,6 +676,9 @@ func Realtime(application *application.Application) echo.HandlerFunc {
 		opts := RealtimeSessionOptions{
 			LocalAIAssistant: assistantFlag,
 			IsAdmin:          isCurrentUserAdmin(c, application),
+			VoiceViewer:      realtimeVoiceViewer(c),
+			User:             auth.GetUser(c),
+			Client:           realtimeClient(c),
 		}
 
 		registerRealtime(application, model, opts)(ws)
@@ -460,12 +755,20 @@ func prepareRealtimeConfig(cfg *config.ModelConfig) (errCode, errMsg string, ok 
 		return "invalid_model", "Model is not a pipeline model", false
 	}
 
-	// Self-contained any-to-any models (e.g. liquid-audio) own the whole
+	// Self-contained any-to-any models own the whole
 	// loop in one engine — surface them by populating empty pipeline slots
 	// with the model's own name so newModel can resolve a config for each
 	// role. The user can still pin individual slots (e.g. Pipeline.VAD =
 	// silero-vad) and those wins.
+	if cfg.Pipeline.IsAnyToAny() {
+		return prepareAnyToAnyConfig(cfg)
+	}
 	if cfg.HasUsecases(config.FLAG_REALTIME_AUDIO) {
+		// llama.cpp has no VAD, transcription or TTS RPCs, so a model that
+		// names no pipeline would fail later with UNIMPLEMENTED on every slot.
+		if config.IsLlamaCppBackend(cfg.Backend) {
+			return "invalid_pipeline", "a llama-cpp realtime_audio model must set pipeline.any_to_any: true", false
+		}
 		if cfg.Pipeline.VAD == "" {
 			cfg.Pipeline.VAD = cfg.Name
 		}
@@ -487,9 +790,88 @@ func prepareRealtimeConfig(cfg *config.ModelConfig) (errCode, errMsg string, ok 
 	return "", "", true
 }
 
+// stillAllowedExecutor refuses a tool call when check fails. The checks at the
+// start of a realtime session do not hold for its whole life: an administrator
+// can switch the admin tools off, or take the role away, while it runs.
+type stillAllowedExecutor struct {
+	mcpTools.ToolExecutor
+	check func() error
+}
+
+func (e *stillAllowedExecutor) ExecuteTool(ctx context.Context, name, args string) (string, error) {
+	if err := e.check(); err != nil {
+		return "", err
+	}
+	return e.ToolExecutor.ExecuteTool(ctx, name, args)
+}
+
+// assistantStillAllowed returns the per-call check of a realtime session with
+// the admin tools. Without accounts only the instance switch applies.
+func assistantStillAllowed(application *application.Application, u *auth.User) func() error {
+	var lookup func() (*auth.User, error)
+	if u != nil {
+		lookup = func() (*auth.User, error) {
+			db := application.AuthDB()
+			if db == nil {
+				return nil, errors.New("accounts are not available")
+			}
+			var cur auth.User
+			if err := db.First(&cur, "id = ?", u.ID).Error; err != nil {
+				return nil, err
+			}
+			return &cur, nil
+		}
+	}
+	return assistantAllowedNow(func() bool { return application.ApplicationConfig().DisableChatsLocalAIAdmin }, lookup)
+}
+
+// assistantAllowedNow builds the check from the instance switch and a lookup
+// of the user as stored now (nil: no accounts).
+func assistantAllowedNow(switchedOff func() bool, lookup func() (*auth.User, error)) func() error {
+	return func() error {
+		if switchedOff() {
+			return errors.New(assistantSwitchedOffMessage)
+		}
+		if lookup == nil {
+			return nil
+		}
+		cur, err := lookup()
+		if err != nil || cur == nil || cur.Role != auth.RoleAdmin || (cur.Status != "" && cur.Status != auth.StatusActive) {
+			return errors.New("the admin tools need an active administrator account")
+		}
+		return nil
+	}
+}
+
+// realtimeAssistantRefusal says why a realtime session may not have the admin
+// tools, as an error code and message, or "" when it may. The admin role comes
+// first (so a non-admin learns nothing about the switch), then the instance
+// switch of the admin tool group (chats_localai_admin).
+func realtimeAssistantRefusal(opts RealtimeSessionOptions, switchedOff bool) (code, msg string) {
+	switch {
+	case !opts.IsAdmin:
+		return "forbidden", "localai_assistant requires admin"
+	case switchedOff:
+		return "unavailable", assistantSwitchedOffMessage
+	}
+	return "", ""
+}
+
 // runRealtimeSession runs the main event loop for a realtime session.
 // It is transport-agnostic and works with both WebSocket and WebRTC.
 func runRealtimeSession(application *application.Application, t Transport, model string, evaluator *templates.Evaluator, opts RealtimeSessionOptions) {
+	// A paired client can be revoked while it talks: close the session when its
+	// key stops standing. It starts first, so it covers the model load too.
+	if opts.Client != nil {
+		db := application.AuthDB()
+		// The model list and the tools check are asked again too: a list that
+		// drops the model, or a configuration that gains tools, ends the session.
+		check := auth.ClientModelCheck(application.ModelConfigLoader().ClientModelProblem)
+		stop := watchClientKey(t, func(ctx context.Context) (bool, error) {
+			return auth.ClientKeyStatusFor(ctx, db, opts.Client.KeyID, opts.Client.OwnerID, model, check)
+		}, clientKeyRecheckInterval)
+		defer stop()
+	}
 	cl := application.ModelConfigLoader()
 	cfg, err := cl.LoadModelConfigFileByNameDefaultOptions(model, application.ApplicationConfig())
 	if err != nil {
@@ -512,13 +894,8 @@ func runRealtimeSession(application *application.Application, t Transport, model
 	var assistantSystemPrompt string
 	var assistantExecutor mcpTools.ToolExecutor
 	if opts.LocalAIAssistant {
-		if !opts.IsAdmin {
-			sendError(t, "forbidden", "localai_assistant requires admin", "", "")
-			return
-		}
-		appCfg := application.ApplicationConfig()
-		if appCfg != nil && appCfg.DisableLocalAIAssistant {
-			sendError(t, "unavailable", "LocalAI Assistant is disabled on this server", "", "")
+		if code, msg := realtimeAssistantRefusal(opts, application.ApplicationConfig().DisableChatsLocalAIAdmin); code != "" {
+			sendError(t, code, msg, "", "")
 			return
 		}
 		holder := application.LocalAIAssistant()
@@ -526,7 +903,14 @@ func runRealtimeSession(application *application.Application, t Transport, model
 			sendError(t, "unavailable", "LocalAI Assistant is not available on this server", "", "")
 			return
 		}
-		exec := holder.Executor()
+		// The tools act as the person on the session, so user-scoped tools
+		// work with authentication on. A session lasts long: every call checks
+		// again that the switch is still on and the user is still an active
+		// administrator.
+		exec := &stillAllowedExecutor{
+			ToolExecutor: mcpTools.AsUser(holder.Executor(), opts.User),
+			check:        assistantStillAllowed(application, opts.User),
+		}
 		fns, discErr := exec.DiscoverTools(context.Background())
 		if discErr != nil {
 			xlog.Error("realtime: failed to discover LocalAI Assistant tools", "error", discErr)
@@ -560,8 +944,13 @@ func runRealtimeSession(application *application.Application, t Transport, model
 	// defaultTurnDetection seeds server_vad by default, or semantic_vad when the
 	// pipeline opts in (turn_detection.type: semantic_vad); clients can still
 	// override per session via session.update.
-	turnDetection := defaultTurnDetection(cfg)
+	// Without a VAD model nothing detects turns, so the client commits them.
+	turnDetection := defaultSessionTurnDetection(cfg)
 	inputAudioTranscription := &types.AudioTranscription{Model: sttModel}
+	anyToAny := cfg.Pipeline.IsAnyToAny()
+	if anyToAny && s2sInputTranscriptionModel(cfg) == "" {
+		inputAudioTranscription = nil // the stream answers from the audio; see s2sInputTranscriptionModel
+	}
 	if soundOnly {
 		turnDetection = nil           // turn_detection none: no VAD
 		inputAudioTranscription = nil // no transcription stage
@@ -572,13 +961,18 @@ func runRealtimeSession(application *application.Application, t Transport, model
 	// session's default voice instructions. Order matches chat.go's
 	// hasSystemMessage check — assistant prompt comes first.
 	instructions := defaultInstructions
+	if anyToAny {
+		instructions = s2sDefaultInstructions
+	}
 	if assistantSystemPrompt != "" {
-		instructions = assistantSystemPrompt + "\n\n" + defaultInstructions
+		instructions = assistantSystemPrompt + "\n\n" + instructions
 	}
 
 	sessionID := generateSessionID()
 	session := &Session{
 		ID:                      sessionID,
+		voiceViewer:             opts.VoiceViewer,
+		client:                  opts.Client,
 		TranscriptionOnly:       false,
 		Model:                   model,
 		Voice:                   cfg.TTSConfig.Voice,
@@ -600,6 +994,10 @@ func runRealtimeSession(application *application.Application, t Transport, model
 		SoundDetectionHopMs:     cfg.Pipeline.SoundDetectionHopMs,
 	}
 	session.CompactionEnabled, session.CompactionTrigger, session.MaxSummaryTokens, session.SummaryModel = resolveCompaction(cfg, session.MaxHistoryItems)
+	if anyToAny {
+		// The context lives in the backend; there is nothing to summarize here.
+		session.CompactionEnabled = false
+	}
 	classifier, err := classifierConfigFromPipeline(cfg.Pipeline.Classifier)
 	if err != nil {
 		sendError(t, "invalid_pipeline", "pipeline classifier: "+err.Error(), "", "")
@@ -611,6 +1009,11 @@ func runRealtimeSession(application *application.Application, t Transport, model
 	// cancels go through this, so the read-loop and VAD goroutine can never race
 	// into two overlapping responses (see realtime_respcoord.go).
 	session.respSink = newResponseSink()
+
+	// Session-lifetime context for committed-turn work that must outlive a
+	// barge-in but not the session (transcription, commit ordering). Cancelled
+	// at teardown BEFORE respSink.shutdown joins the response goroutines.
+	session.sessionCtx, session.sessionCancel = context.WithCancel(context.Background())
 
 	// Create a default conversation
 	conversationID := generateConversationID()
@@ -638,6 +1041,7 @@ func runRealtimeSession(application *application.Application, t Transport, model
 			application.ModelConfigLoader(),
 			application.ModelLoader(),
 			application.ApplicationConfig(),
+			application.FailoverManager(),
 		)
 	} else {
 		m, err = newModel(
@@ -655,7 +1059,7 @@ func runRealtimeSession(application *application.Application, t Transport, model
 		return
 	}
 	if wrapped, ok := m.(*wrappedModel); ok {
-		resolvedVoice, params, release, resolveErr := resolveRealtimeVoice(context.Background(), wrapped.TTSConfig.TTSConfig.Voice, wrapped.TTSConfig, application.VoiceProfileStore())
+		resolvedVoice, params, release, resolveErr := resolveRealtimeVoice(context.Background(), wrapped.TTSConfig.TTSConfig.Voice, wrapped.TTSConfig, application.VoiceProfileStore(), opts.VoiceViewer)
 		if resolveErr != nil {
 			xlog.Error("failed to resolve realtime voice", "error", resolveErr)
 			sendError(t, "voice_profile_error", resolveErr.Error(), "", "")
@@ -709,7 +1113,7 @@ func runRealtimeSession(application *application.Application, t Transport, model
 		var gateErr error
 		if session.voiceGate != nil {
 			_, gateErr = backend.PreloadStages(context.Background(), application.ModelLoader(), application.ApplicationConfig(), []backend.PreloadStage{
-				{Role: "voice_recognition", Cfg: session.voiceGate.recCfg},
+				{Role: config.PipelineStageVoiceRecognition, Cfg: session.voiceGate.recCfg},
 			})
 		}
 		if err := errors.Join(<-warmErr, gateErr); err != nil {
@@ -717,6 +1121,15 @@ func runRealtimeSession(application *application.Application, t Transport, model
 			sendError(t, "model_load_error", "Failed to load pipeline models: "+err.Error(), "", "")
 			return
 		}
+	}
+
+	if opener, ok := m.(s2sOpener); ok {
+		if err := openS2SForSession(session, opener, t); err != nil {
+			xlog.Error("failed to open the speech-to-speech stream", "error", err)
+			sendError(t, "model_load_error", "Failed to open the speech-to-speech stream: "+err.Error(), "", "")
+			return
+		}
+		defer session.closeS2S()
 	}
 
 	if session.SummaryModel != "" {
@@ -753,6 +1166,13 @@ func runRealtimeSession(application *application.Application, t Transport, model
 		},
 		Session: session.ToServer(),
 	})
+
+	// Sent after session.created, which clients expect as the first event.
+	// This function runs until the connection closes, so the defer stops the
+	// events at session end. A transcription session.update that swaps the
+	// model restarts them for the new model's chains.
+	stopFailoverEvents := startModelFailoverEvents(t, m)
+	defer func() { stopFailoverEvents() }()
 
 	var (
 		msg []byte
@@ -822,14 +1242,22 @@ func runRealtimeSession(application *application.Application, t Transport, model
 		case types.SessionUpdateEvent:
 			xlog.Debug("recv", "message", string(msg))
 
+			if err := clientUpdateRefusal(session, &e.Session); err != nil {
+				sendError(t, "session_update_error", fmt.Sprintf("Failed to update session: %v", err), "", "")
+				continue
+			}
+
 			// Handle transcription session update
 			if e.Session.Transcription != nil {
+				prevModel := session.ModelInterface
 				if err := updateTransSession(
 					session,
 					&e.Session,
 					application.ModelConfigLoader(),
 					application.ModelLoader(),
 					application.ApplicationConfig(),
+					application.FailoverManager(),
+					application.VoiceRegistry(),
 				); err != nil {
 					xlog.Error("failed to update session", "error", err)
 					// The cause is validation feedback on the client's own
@@ -846,6 +1274,10 @@ func runRealtimeSession(application *application.Application, t Transport, model
 					},
 					Session: session.ToServer(),
 				})
+				if session.ModelInterface != prevModel {
+					stopFailoverEvents()
+					stopFailoverEvents = startModelFailoverEvents(t, session.ModelInterface)
+				}
 			}
 
 			// Handle realtime session update
@@ -866,6 +1298,7 @@ func runRealtimeSession(application *application.Application, t Transport, model
 				}
 
 				toggleVAD()
+				session.s2sSyncConfig()
 
 				sendEvent(t, types.SessionUpdatedEvent{
 					ServerEventBase: types.ServerEventBase{
@@ -903,6 +1336,7 @@ func runRealtimeSession(application *application.Application, t Transport, model
 
 			// Append to InputAudioBuffer
 			session.InputAudioBuffer = append(session.InputAudioBuffer, decodedAudio...)
+			session.s2sOnAppendLocked(decodedAudio)
 			session.AudioBufferLock.Unlock()
 
 		case types.InputAudioBufferCommitEvent:
@@ -918,20 +1352,7 @@ func runRealtimeSession(application *application.Application, t Transport, model
 				continue
 			}
 
-			session.AudioBufferLock.Lock()
-			allAudio := make([]byte, len(session.InputAudioBuffer))
-			copy(allAudio, session.InputAudioBuffer)
-			session.InputAudioBuffer = nil
-			session.AudioBufferLock.Unlock()
-
-			sendEvent(t, types.InputAudioBufferCommittedEvent{
-				ServerEventBase: types.ServerEventBase{},
-				ItemID:          generateItemID(),
-			})
-
-			session.respSink.issue(context.Background(), respcoord.SourceClient, func(ctx context.Context) {
-				commitUtterance(ctx, allAudio, session, conversation, t)
-			})
+			commitClientAudio(session, conversation, t)
 
 		case types.InputAudioBufferClearEvent:
 			xlog.Debug("recv", "message", string(msg))
@@ -946,6 +1367,14 @@ func runRealtimeSession(application *application.Application, t Transport, model
 			xlog.Debug("recv", "message", string(msg))
 			// Add the item to the conversation
 			item := e.Item
+			if session.s2s != nil && !s2sItemSupported(item) {
+				sendError(t, "invalid_request_error", "this conversation item is "+s2sUnsupportedMessage, "", e.EventID)
+				continue
+			}
+			if item.FunctionCallOutput != nil && session.s2sUserTurnOpen() {
+				sendError(t, "invalid_request_error", "a tool result cannot be added while the user is speaking; send it after the turn ends", "", e.EventID)
+				continue
+			}
 			// Ensure IDs are present
 			if item.User != nil && item.User.ID == "" {
 				item.User.ID = generateItemID()
@@ -977,6 +1406,10 @@ func runRealtimeSession(application *application.Application, t Transport, model
 
 		case types.ConversationItemDeleteEvent:
 			xlog.Debug("recv", "message", string(msg))
+			if session.s2s != nil {
+				sendError(t, "invalid_request_error", "conversation.item.delete is "+s2sUnsupportedMessage, "", e.EventID)
+				continue
+			}
 			if e.ItemID == "" {
 				sendError(t, "invalid_item_id", "Need item_id, but none specified", "", "event_TODO")
 				continue
@@ -996,6 +1429,10 @@ func runRealtimeSession(application *application.Application, t Transport, model
 
 		case types.ConversationItemTruncateEvent:
 			xlog.Debug("recv", "message", string(msg))
+			if session.s2s != nil {
+				sendError(t, "invalid_request_error", "conversation.item.truncate is "+s2sUnsupportedMessage, "", e.EventID)
+				continue
+			}
 			conversation.Lock.Lock()
 			ok := truncateAssistantText(conversation.Items, e.ItemID, e.ContentIndex)
 			conversation.Lock.Unlock()
@@ -1068,10 +1505,18 @@ func runRealtimeSession(application *application.Application, t Transport, model
 				conversation.Lock.Unlock()
 			}
 
-			resp := e.Response
-			session.respSink.issue(context.Background(), respcoord.SourceClient, func(ctx context.Context) {
-				triggerResponse(ctx, session, conversation, t, &resp)
-			})
+			// A speech-to-speech session with client-driven turns holds the audio
+			// back until a commit; a response.create over uncommitted audio
+			// commits it first, so the model hears what the client sent.
+			if session.s2s != nil && session.s2sManualTurns() && session.hasBufferedInput() {
+				commitClientAudio(session, conversation, t)
+			}
+
+			// With client-driven turns the commit and this response.create are
+			// sent back-to-back; the response waits for the in-flight commit's
+			// STT (and user-item append) to finish so the LLM answers the real
+			// transcript, not an empty one (client-commit LLM/STT race).
+			session.issueClientResponse(e.Response, conversation, t)
 
 		case types.ResponseCancelEvent:
 			xlog.Debug("recv", "message", string(msg))
@@ -1143,7 +1588,7 @@ func sendTestTone(t Transport) {
 	}
 }
 
-func updateTransSession(session *Session, update *types.SessionUnion, cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig *config.ApplicationConfig) error {
+func updateTransSession(session *Session, update *types.SessionUnion, cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig *config.ApplicationConfig, fm *failover.Manager, voices voicerecognition.Registry) error {
 	sessionLock.Lock()
 	defer sessionLock.Unlock()
 
@@ -1166,11 +1611,14 @@ func updateTransSession(session *Session, update *types.SessionUnion, cl *config
 			return fmt.Errorf("model is not a valid pipeline model: %s", trUpd.Model)
 		}
 
-		m, cfg, err := newTranscriptionOnlyModel(&cfg.Pipeline, cl, ml, appConfig)
+		m, cfg, err := newTranscriptionOnlyModel(&cfg.Pipeline, cl, ml, appConfig, fm)
 		if err != nil {
 			return err
 		}
 
+		if tm, ok := m.(*transcriptOnlyModel); ok {
+			tm.voiceRegistry = voices
+		}
 		session.ModelInterface = m
 		session.ModelConfig = cfg
 		session.SoundDetectionEnabled = cfg.Pipeline.SoundDetection != ""
@@ -1206,19 +1654,33 @@ func updateSession(session *Session, update *types.SessionUnion, cl *config.Mode
 	}
 
 	rt := update.Realtime
+	if session.s2s != nil {
+		if err := checkS2SUpdate(session, rt); err != nil {
+			return err
+		}
+	}
 	explicitVoice := rt.Audio != nil && rt.Audio.Output != nil && rt.Audio.Output.Voice != ""
 	rebuild := rt.Model != "" || explicitVoice || (rt.Audio != nil && rt.Audio.Input != nil && rt.Audio.Input.Transcription != nil)
+
+	if session.s2s != nil {
+		// The model is fixed for the session: a voice or transcription
+		// language change needs no rebuild.
+		rebuild = false
+		if explicitVoice {
+			session.Voice = string(rt.Audio.Output.Voice)
+		}
+	}
 
 	candidateModelName := session.Model
 	candidateConfig := session.ModelConfig
 	candidateTranscription := session.InputAudioTranscription
 
-	if rt.Model != "" {
+	if rt.Model != "" && session.s2s == nil {
 		cfg, err := cl.LoadModelConfigFileByNameDefaultOptions(rt.Model, appConfig)
 		if err != nil {
 			return err
 		}
-		if cfg == nil || (cfg.Pipeline.VAD == "" || cfg.Pipeline.Transcription == "" || cfg.Pipeline.TTS == "" || cfg.Pipeline.LLM == "") {
+		if cfg == nil || (cfg.Pipeline.Transcription == "" || cfg.Pipeline.TTS == "" || cfg.Pipeline.LLM == "") {
 			return fmt.Errorf("model is not a valid pipeline model: %s", rt.Model)
 		}
 
@@ -1244,11 +1706,18 @@ func updateSession(session *Session, update *types.SessionUnion, cl *config.Mode
 		}
 	}
 
+	// A pipeline without a VAD model cannot detect turns: refuse to turn
+	// detection on, and drop it when the update moves to such a pipeline.
+	noVAD := session.s2s == nil && candidateConfig.Pipeline.VAD == ""
+	if noVAD && rt.Audio != nil && rt.Audio.Input != nil && rt.Audio.Input.TurnDetectionSet && turnDetectionActive(rt.Audio.Input.TurnDetection) {
+		return errors.New("turn detection needs a VAD model; set pipeline.vad on the model, or commit turns manually")
+	}
+
 	candidateModel := session.ModelInterface
 	candidateVoice := session.Voice
 	candidateParams := maps.Clone(session.ttsParams)
 	var candidateRelease func()
-	selectVoice := rt.Model != "" || explicitVoice
+	selectVoice := (rt.Model != "" || explicitVoice) && session.s2s == nil
 	if rebuild {
 		m, err := newModel(&candidateConfig.Pipeline, cl, ml, appConfig, evaluator, routing)
 		if err != nil {
@@ -1261,8 +1730,13 @@ func updateSession(session *Session, update *types.SessionUnion, cl *config.Mode
 			if explicitVoice {
 				configuredVoice = string(rt.Audio.Output.Voice)
 			}
-			candidateVoice, candidateParams, candidateRelease, err = resolveRealtimeVoice(
-				context.Background(), configuredVoice, wrapped.TTSConfig, profiles,
+			resolve := resolveRealtimeVoice
+			if explicitVoice {
+				// The client chose this voice: it must not be a path.
+				resolve = resolveClientRealtimeVoice
+			}
+			candidateVoice, candidateParams, candidateRelease, err = resolve(
+				context.Background(), configuredVoice, wrapped.TTSConfig, profiles, session.voiceViewer,
 			)
 			if err != nil {
 				return err
@@ -1311,6 +1785,9 @@ func updateSession(session *Session, update *types.SessionUnion, cl *config.Mode
 		}
 	}
 
+	if noVAD {
+		session.TurnDetection = nil
+	}
 	if rt.Audio != nil && rt.Audio.Input != nil && rt.Audio.Input.TurnDetectionSet {
 		session.TurnDetection = rt.Audio.Input.TurnDetection
 	}
@@ -1425,12 +1902,35 @@ func decodeOpusLoop(session *Session, opusBackend grpc.Backend, done chan struct
 			newSize := len(session.InputAudioBuffer) + len(pcmBytes)
 			if newSize <= maxAudioBufferSize {
 				session.InputAudioBuffer = append(session.InputAudioBuffer, pcmBytes...)
+				session.s2sOnAppendLocked(pcmBytes)
 			}
 			session.AudioBufferLock.Unlock()
 		case <-done:
 			return
 		}
 	}
+}
+
+// commitClientAudio commits the buffered input audio on a client's request. On
+// a speech-to-speech session the audio goes to the backend only now, ahead of
+// the commit, so a cleared buffer never reaches it.
+func commitClientAudio(session *Session, conversation *Conversation, t Transport) {
+	session.AudioBufferLock.Lock()
+	allAudio := make([]byte, len(session.InputAudioBuffer))
+	copy(allAudio, session.InputAudioBuffer)
+	session.InputAudioBuffer = nil
+	session.AudioBufferLock.Unlock()
+	session.s2sCommitAudio(allAudio, conversation)
+
+	sendEvent(t, types.InputAudioBufferCommittedEvent{
+		ServerEventBase: types.ServerEventBase{},
+		ItemID:          generateItemID(),
+	})
+
+	// Issue through the shared commit-ordering boundary and record the
+	// in-flight commit so the back-to-back response.create waits for the
+	// STT before the LLM starts (client-commit LLM/STT race).
+	session.issueClientCommit(allAudio, conversation, t)
 }
 
 // noSpeechHoldbackSec is how much of the tail of an inspected, segment-free
@@ -1664,6 +2164,7 @@ func vadTick(sink *turnSink, silenceThreshold float64) {
 			if err := sink.coord.Apply(turncoord.Abort{Reason: turncoord.AbortNoSpeech}); err != nil {
 				xlog.Error("turncoord: abort(no_speech) failed", "error", err)
 			}
+			session.s2sAbortTurn()
 		}
 		return
 	}
@@ -1676,6 +2177,11 @@ func vadTick(sink *turnSink, silenceThreshold float64) {
 	// open" and "speech started" can never disagree. The turn id is minted
 	// here and carried by the coordinator through to the committed event.
 	sink.onsetAudio = aints
+	if session.s2s != nil {
+		if _, speaking := sink.coord.State().(turncoord.Speaking); !speaking {
+			session.s2sBeginTurn(float64(segments[0].Start))
+		}
+	}
 	if err := sink.coord.Apply(turncoord.Onset{Turn: turncoord.TurnID(generateItemID())}); err != nil {
 		xlog.Error("turncoord: onset failed", "error", err)
 	}
@@ -1768,6 +2274,7 @@ func vadCommit(sink *turnSink, retranscribe bool, aints []int16, inspectedBytes 
 	// of an utterance started right after a commit).
 	session.InputAudioBuffer = dropInspectedPrefix(session.InputAudioBuffer, inspectedBytes, 0)
 	session.AudioBufferLock.Unlock()
+	session.s2sEndTurn()
 
 	// Commit the turn through the coordinator: it emits speech_stopped
 	// (EmitSpeechStopped) then the committed event, finalizes the live
@@ -1804,8 +2311,33 @@ func vadScanWindowSec(sv *types.RealtimeSessionSemanticVad, silenceThreshold flo
 	return window
 }
 
-func commitUtterance(ctx context.Context, utt []byte, session *Session, conv *Conversation, t Transport) {
-	commitUtteranceWithTranscript(ctx, utt, nil, nil, "", session, conv, t)
+// commitUtterance commits a client-issued turn (input_audio_buffer.commit).
+// The client buffer holds audio at the session input sample rate (e.g.
+// 24 kHz for OpenAI Realtime clients), while every commit path writes the
+// transcription WAV at localSampleRate: the VAD path stores audio that is
+// already resampled (vadCommit). Resample here so a 24 kHz buffer is not
+// decoded at 16 kHz (1.5x speed/pitch, garbage or empty transcript, then
+// input_not_committed on the follow-up response).
+func commitUtterance(ctx context.Context, utt []byte, session *Session, conv *Conversation, t Transport, slot *commitSlot) {
+	// Speech-to-speech sessions keep the audio at the session rate and label
+	// the transcription WAV with that rate (see s2sCommitTurn).
+	if rate := session.InputSampleRate; session.s2s == nil && rate > 0 && rate != localSampleRate && len(utt) > 0 {
+		utt = sound.Int16toBytesLE(sound.ResampleInt16(sound.BytesToInt16sLE(utt), rate, localSampleRate))
+	}
+	commitUtteranceWithTranscript(ctx, utt, nil, nil, "", session, conv, t, slot)
+}
+
+// eouLangTagRe matches the end-of-utterance language tags that Nemotron-3.5
+// ASR appends to transcripts (BCP-47 style: "<de-DE>", "<en-US>", ...).
+var eouLangTagRe = regexp.MustCompile(`\s*<[a-z]{2,3}(?:-[A-Za-z]{2,3})?>\s*`)
+
+// stripEOULanguageTags removes the STT EOU language tags from a transcript
+// (see the call site in commitUtteranceWithTranscript).
+func stripEOULanguageTags(s string) string {
+	if !strings.Contains(s, "<") {
+		return s
+	}
+	return strings.Join(strings.Fields(eouLangTagRe.ReplaceAllString(s, " ")), " ")
 }
 
 // commitUtteranceWithTranscript commits one user turn. live carries the
@@ -1817,8 +2349,42 @@ func commitUtterance(ctx context.Context, utt []byte, session *Session, conv *Co
 // is written to a temp WAV and transcribed via the file path as before.
 // itemID is the turn's conversation item id ("" mints a fresh one); it must
 // match the id any live deltas were sent under.
-func commitUtteranceWithTranscript(ctx context.Context, utt []byte, live *liveUtterance, gated *schema.TranscriptionResult, itemID string, session *Session, conv *Conversation, t Transport) {
+func commitUtteranceWithTranscript(ctx context.Context, utt []byte, live *liveUtterance, gated *schema.TranscriptionResult, itemID string, session *Session, conv *Conversation, t Transport, slot *commitSlot) {
+	// sctx is the session-lifetime context (see Session.sessionCtx): it
+	// survives a barge-in (which cancels only the per-response ctx) but is
+	// cancelled at teardown. Unit tests that build a bare Session leave it
+	// nil; fall back like responseSink.Perform does for a nil parent.
+	sctx := session.sessionCtx
+	if sctx == nil {
+		sctx = context.Background()
+	}
+
+	// Release the slot on EVERY exit — including the empty-utt early return,
+	// transcription errors, gate rejections, empty transcripts and teardown —
+	// but ONLY after the predecessor has finished: a failed or skipped middle
+	// commit must not release the next commit before the earlier one appended
+	// its item, or the next response would be built on a history missing the
+	// earlier turn (issue #12445, review follow-up schedule 1). The session
+	// context can still stop the wait, so teardown never blocks on a
+	// never-finishing predecessor.
+	defer func() {
+		if slot.prevDone != nil {
+			select {
+			case <-slot.prevDone:
+			case <-sctx.Done():
+			}
+		}
+		close(slot.done)
+	}()
 	if len(utt) == 0 {
+		return
+	}
+
+	// An any-to-any session needs no transcript to answer: the audio is
+	// already with the backend. The speaker gate is refused for these models
+	// at session setup (prepareAnyToAnyConfig).
+	if session.s2s != nil {
+		s2sCommitTurn(ctx, utt, itemID, session, conv, t, slot)
 		return
 	}
 
@@ -1875,7 +2441,10 @@ func commitUtteranceWithTranscript(ctx context.Context, utt []byte, live *liveUt
 			resolveCh = make(chan resolveOutcome, 1)
 			wavPath := f.Name()
 			go func() {
-				r, rerr := session.voiceGate.Resolve(ctx, wavPath)
+				// Turn work like the transcription: must outlive a barge-in (the
+				// decision belongs to THIS utterance), so run under the session
+				// context (issue #12445).
+				r, rerr := session.voiceGate.Resolve(sctx, wavPath)
 				resolveCh <- resolveOutcome{res: r, err: rerr}
 			}()
 		}
@@ -1891,12 +2460,53 @@ func commitUtteranceWithTranscript(ctx context.Context, utt []byte, live *liveUt
 		itemID = generateItemID()
 	}
 
+	// joinResolve waits for the speaker resolution once and caches the outcome,
+	// so it can be joined early (before the transcript is final) and again at
+	// the gate below.
+	var resolved *resolveOutcome
+	joinResolve := func() resolveOutcome {
+		if resolved == nil {
+			out := <-resolveCh
+			resolved = &out
+		}
+		return *resolved
+	}
+
+	// A transcription-only session never reaches generateResponse, which is
+	// where a response session announces the speaker. Announce it here
+	// instead, before the turn's completed event, so the client knows who
+	// spoke when the final transcript arrives. As on the response path, a
+	// speaker that an enforcing gate rejects is not announced.
+	var beforeCompleted func()
+	if runResolve && session.TranscriptionOnly && session.voiceGate.cfg.AnnounceEnabled() {
+		beforeCompleted = func() {
+			out := joinResolve()
+			if out.err != nil {
+				return
+			}
+			if session.voiceGate.cfg.EnforceGate() {
+				alreadyVerified := false
+				if session.voiceGate.cfg.When == config.VoiceGateWhenFirst {
+					session.gateMu.Lock()
+					alreadyVerified = session.voiceVerified
+					session.gateMu.Unlock()
+				}
+				allowed, _ := session.voiceGate.authorize(out.res)
+				if proceed, _ := session.voiceGate.decide(alreadyVerified, allowed); !proceed {
+					return
+				}
+			}
+			s := out.res.speaker
+			announceSpeaker(t, session, itemID, &s)
+		}
+	}
+
 	var transcript string
 	switch {
 	case gated != nil:
 		// semantic_vad retranscribe gate: the batch decode is authoritative.
 		transcript = gated.Text
-		if err := emitPrecomputedTranscription(t, itemID, nil, transcript); err != nil {
+		if err := emitPrecomputedTranscription(t, itemID, nil, transcript, beforeCompleted); err != nil {
 			sendError(t, "transcription_failed", err.Error(), "", "event_TODO")
 			return
 		}
@@ -1904,7 +2514,7 @@ func commitUtteranceWithTranscript(ctx context.Context, utt []byte, live *liveUt
 		// The caption deltas already streamed during the turn under this
 		// itemID; the completed event replaces the partial text client-side.
 		transcript = live.Text
-		if err := emitPrecomputedTranscription(t, itemID, nil, transcript); err != nil {
+		if err := emitPrecomputedTranscription(t, itemID, nil, transcript, beforeCompleted); err != nil {
 			sendError(t, "transcription_failed", err.Error(), "", "event_TODO")
 			return
 		}
@@ -1912,13 +2522,34 @@ func commitUtteranceWithTranscript(ctx context.Context, utt []byte, live *liveUt
 		// emitTranscription streams transcript deltas when
 		// pipeline.streaming.transcription is set, otherwise emits a single
 		// completed event; either way it returns the final transcript text.
-		transcript, err = emitTranscription(ctx, t, session, itemID, f.Name())
+		//
+		// The transcription runs under the SESSION context, not the turn's
+		// response context: a barge-in (new speech onset) or a newer commit
+		// cancels that context while Whisper is still in flight, and
+		// cancelling the transcription would lose the user's input for this
+		// turn ("transcription_failed: context canceled", issue #12445). The
+		// session context is cancelled at teardown instead (conncoord
+		// Teardown, before respSink.shutdown joins this goroutine), so the
+		// transcription can never outlive the session. The response to this
+		// turn is still cancelled — see the ctx check below — only the
+		// transcript survives, so the next response is built on the full
+		// utterance.
+		transcript, err = emitTranscription(sctx, t, session, itemID, f.Name(), beforeCompleted)
 		if err != nil {
 			// Drain the gate goroutine before returning so its in-flight read of
 			// the temp WAV finishes before the deferred os.Remove fires.
 			if runResolve {
-				<-resolveCh
+				joinResolve()
 			}
+			xlog.Warn("realtime: transcription of a committed turn failed",
+				"item_id", itemID,
+				"audio_s", float64(len(utt))/(localSampleRate*2),
+				"error", err)
+			// The item-level failed event lets a client close this turn's
+			// entry, which it would otherwise wait on for a completed event
+			// that never comes. The generic error event is kept for clients
+			// that only watch those.
+			sendTranscriptionFailed(t, itemID, err)
 			sendError(t, "transcription_failed", err.Error(), "", "event_TODO")
 			return
 		}
@@ -1934,11 +2565,45 @@ func commitUtteranceWithTranscript(ctx context.Context, utt []byte, live *liveUt
 		return
 	}
 
+	// The VAD heard speech in this turn, so an empty transcript means the
+	// words were lost somewhere between the audio buffer and the model, or
+	// the model recognized nothing. Either way the client gets a completed
+	// event with no text and no other sign of trouble, so leave a trace of
+	// it here.
+	if transcript == "" && session.InputAudioTranscription != nil {
+		source := "file"
+		switch {
+		case gated != nil:
+			source = "retranscribe_gate"
+		case live != nil:
+			source = "live_stream"
+		}
+		model := ""
+		if session.ModelConfig != nil {
+			model = session.ModelConfig.Pipeline.Transcription
+		}
+		xlog.Warn("realtime: committed turn produced an empty transcript",
+			"item_id", itemID,
+			"audio_s", float64(len(utt))/(localSampleRate*2),
+			"source", source,
+			"model", model)
+	}
+
+	// EOU language tags (e.g. "<de-DE>") are STT metadata: they stay in the
+	// transcription event emitted above (debugging, client display), but are
+	// stripped from the LLM context — the per-utterance tag is unreliable for
+	// short/ambiguous utterances (a German "Hallo." tagged <en-US>), and the
+	// LLM treats it as a language signal and may switch the reply language.
+	transcript = stripEOULanguageTags(transcript)
+
 	// Sound-event detection is additive to transcription: classify the same
 	// committed window and emit its scored AudioSet tags as a separate event.
 	// A failure here is logged but must never abort the turn.
 	if session.SoundDetectionEnabled {
-		if sderr := emitSoundDetection(ctx, t, session, generateItemID(), f.Name()); sderr != nil {
+		// Session context, like the transcription: a turn whose response
+		// context is already cancelled (a skipped overlapping turn, a barge-in)
+		// still gets its sound events.
+		if sderr := emitSoundDetection(sctx, t, session, generateItemID(), f.Name()); sderr != nil {
 			xlog.Error("sound detection failed", "error", sderr)
 		}
 	}
@@ -1946,7 +2611,7 @@ func commitUtteranceWithTranscript(ctx context.Context, utt []byte, live *liveUt
 	// Join on the resolution before any side-effecting step.
 	var speaker *types.Speaker
 	if runResolve {
-		out := <-resolveCh
+		out := joinResolve()
 		enforce := session.voiceGate.cfg.EnforceGate()
 
 		if out.err != nil {
@@ -1997,6 +2662,33 @@ func commitUtteranceWithTranscript(ctx context.Context, utt []byte, live *liveUt
 	// sound-detection-only session (no transcription) has no LLM stage, so it
 	// stops here after emitting the sound-detection event.
 	if session.InputAudioTranscription != nil && !session.TranscriptionOnly && strings.TrimSpace(transcript) != "" {
+		// Commit ordering (append gate): wait until the previous committed
+		// turn has appended its user item, so the conversation history — and
+		// the response built on it — sees the turns in speech order, not
+		// transcription-completion order (issue #12445, review schedule 2).
+		// The deferred slot release (release gate) enforces the same order on
+		// every other exit path. Aborts on teardown.
+		if slot.prevDone != nil {
+			select {
+			case <-slot.prevDone:
+			case <-sctx.Done():
+				return
+			}
+		}
+		// If the turn's response context was cancelled while the (detached)
+		// transcription ran — barge-in, superseded by a newer commit — the
+		// user item still commits, so the LLM context keeps the full user
+		// input, but no response is generated for this (superseded) turn:
+		// the newer speech triggers its own response on the complete history.
+		// (Teardown is not a barge-in: the slot wait above already returned
+		// when the session context was cancelled.)
+		if ctx.Err() != nil {
+			xlog.Debug("skipping response: turn context cancelled during transcription (barge-in); committing user item only")
+			slot.appended = true
+			appendUserItem(conv, t, utt, transcript, speaker)
+			return
+		}
+		slot.appended = true
 		generateResponse(ctx, session, utt, transcript, speaker, conv, t)
 	}
 }
@@ -2079,6 +2771,22 @@ func writeWindowWAV(pcm []byte, sampleRate int) (string, error) {
 	}
 	_ = f.Sync()
 	return f.Name(), nil
+}
+
+// sendTranscriptionFailed tells the client that the transcription of the
+// committed item failed (conversation.item.input_audio_transcription.failed,
+// as in the OpenAI Realtime API).
+func sendTranscriptionFailed(t Transport, itemID string, err error) {
+	sendEvent(t, types.ConversationItemInputAudioTranscriptionFailedEvent{
+		ServerEventBase: types.ServerEventBase{EventID: "event_TODO"},
+		ItemID:          itemID,
+		ContentIndex:    0,
+		Error: types.Error{
+			Type:    "server_error",
+			Code:    "transcription_failed",
+			Message: err.Error(),
+		},
+	})
 }
 
 // writeUtteranceWAV persists raw 16 kHz mono PCM to a temp WAV for the
@@ -2169,10 +2877,12 @@ func speakerNote(s *types.Speaker, noteUnknown bool) string {
 }
 
 // Function to generate a response based on the conversation
-func generateResponse(ctx context.Context, session *Session, utt []byte, transcript string, speaker *types.Speaker, conv *Conversation, t Transport) {
-	xlog.Debug("Generating realtime response...")
-
-	// Create user message item
+// appendUserItem adds the committed user turn to the conversation and
+// notifies the client, returning the item. Split out of generateResponse so a
+// turn whose response was superseded (barge-in during transcription) can still
+// commit its item — the LLM context must keep the full user input — without
+// generating a response for it (issue #12445).
+func appendUserItem(conv *Conversation, t Transport, utt []byte, transcript string, speaker *types.Speaker) types.MessageItemUnion {
 	item := types.MessageItemUnion{
 		User: &types.MessageItemUser{
 			ID:      generateItemID(),
@@ -2194,19 +2904,36 @@ func generateResponse(ctx context.Context, session *Session, utt []byte, transcr
 	sendEvent(t, types.ConversationItemAddedEvent{
 		Item: item,
 	})
+	return item
+}
 
-	// Surface the recognized speaker to the client. Skip the event for an
-	// unidentified speaker unless announce_unknown is set.
-	if speaker != nil && session.voiceGate != nil && session.voiceGate.cfg.AnnounceEnabled() {
-		if speaker.Matched || session.voiceGate.cfg.Identity.AnnounceUnknown {
-			sendEvent(t, types.ConversationItemSpeakerEvent{
-				ItemID:  item.User.ID,
-				Speaker: *speaker,
-			})
-		}
-	}
+// generateResponse creates the user message item for a committed turn and
+// triggers the assistant response (LLM + TTS) for it.
+func generateResponse(ctx context.Context, session *Session, utt []byte, transcript string, speaker *types.Speaker, conv *Conversation, t Transport) {
+	xlog.Debug("Generating realtime response...")
+
+	// Create user message item
+	item := appendUserItem(conv, t, utt, transcript, speaker)
+
+	announceSpeaker(t, session, item.User.ID, speaker)
 
 	triggerResponse(ctx, session, conv, t, nil)
+}
+
+// announceSpeaker surfaces the recognized speaker of itemID to the client as a
+// conversation.item.speaker event when the pipeline enables identity.announce.
+// It skips the event for an unidentified speaker unless announce_unknown is
+// set, and for a nil speaker (the resolution failed or did not run).
+func announceSpeaker(t Transport, session *Session, itemID string, speaker *types.Speaker) {
+	if speaker == nil || session.voiceGate == nil || !session.voiceGate.cfg.AnnounceEnabled() {
+		return
+	}
+	if speaker.Matched || session.voiceGate.cfg.Identity.AnnounceUnknown {
+		sendEvent(t, types.ConversationItemSpeakerEvent{
+			ItemID:  itemID,
+			Speaker: *speaker,
+		})
+	}
 }
 
 // maxAssistantToolTurns caps the server-side agentic loop. Mirrors the
@@ -2320,6 +3047,10 @@ func triggerResponse(ctx context.Context, session *Session, conv *Conversation, 
 }
 
 func triggerResponseAtTurn(ctx context.Context, session *Session, conv *Conversation, t Transport, overrides *types.ResponseCreateParams, toolTurn int, r *liveResponse) {
+	if session.s2s != nil {
+		s2sResponseTurn(ctx, session, conv, t, overrides, toolTurn, r)
+		return
+	}
 	config := session.ModelInterface.PredictConfig()
 
 	// Default values
@@ -2517,6 +3248,12 @@ func triggerResponseAtTurn(ctx context.Context, session *Session, conv *Conversa
 
 	predFunc, err := session.ModelInterface.Predict(ctx, conversationHistory, images, nil, nil, nil, tools, toolChoice, nil, nil, nil)
 	if err != nil {
+		if ctx.Err() != nil {
+			// A barge-in cancelled the response: a cancel has its own terminal.
+			xlog.Debug("Response cancelled before LLM inference (barge-in)")
+			r.outcome = outcomeCancelled
+			return
+		}
 		sendError(t, "inference_failed", fmt.Sprintf("backend error: %v", err), "", "") // item.Assistant.ID is unknown here
 		r.outcome = outcomeFailed
 		return
@@ -2524,6 +3261,14 @@ func triggerResponseAtTurn(ctx context.Context, session *Session, conv *Conversa
 
 	pred, err := predFunc()
 	if err != nil {
+		if ctx.Err() != nil {
+			// The barge-in landed while the model was generating: the call fails
+			// with the context error. Without this the response ended as failed,
+			// with an error and no response.done, and the client waited for it.
+			xlog.Debug("Response cancelled during LLM inference (barge-in)")
+			r.outcome = outcomeCancelled
+			return
+		}
 		sendError(t, "prediction_failed", fmt.Sprintf("backend error: %v", err), "", "")
 		r.outcome = outcomeFailed
 		return
@@ -2564,6 +3309,9 @@ func triggerResponseAtTurn(ctx context.Context, session *Session, conv *Conversa
 		template = config.TemplateConfig.Chat
 	}
 	thinkingStartToken := reasoning.DetectThinkingStartToken(template, &config.ReasoningConfig)
+	if config.TemplateConfig.UseTokenizerTemplate {
+		thinkingStartToken = reasoning.DetectThinkingStartTokenInTemplate(template, &config.ReasoningConfig)
+	}
 
 	// When the C++ autoparser emitted ChatDeltas with actionable data,
 	// prefer them — the backend clears Reply.Message in that path and

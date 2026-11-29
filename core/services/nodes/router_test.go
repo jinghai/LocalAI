@@ -5,19 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/mudler/LocalAI/core/services/messaging"
 	"github.com/mudler/LocalAI/core/services/nodes/prefixcache"
 	"github.com/mudler/LocalAI/core/services/testutil"
+	"github.com/mudler/LocalAI/core/services/workerctl"
 	"github.com/mudler/LocalAI/pkg/distributedhdr"
 	grpc "github.com/mudler/LocalAI/pkg/grpc"
 	pb "github.com/mudler/LocalAI/pkg/grpc/proto"
-	"github.com/nats-io/nats.go"
 	ggrpc "google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 	"gorm.io/gorm"
@@ -94,6 +96,9 @@ type fakeModelRouter struct {
 	// FindLRUModel returns
 	findLRUModel *NodeModel
 	findLRUErr   error
+	// findLRUExclude records the exclusion list EvictLRU passed, so specs can
+	// assert pinned models were filtered at the query, not post-hoc.
+	findLRUExclude []string
 
 	// NextFreeReplicaIndex returns
 	nextFreeReplicaIdx int
@@ -153,9 +158,14 @@ type fakeModelRouter struct {
 	// Preferences passed to FindAndLockNodeWithModel, in call order. nil
 	// entries are recorded too, so tests can assert "preference was nil".
 	findAndLockPrefs []*RoutePreference
+	// Candidate sets passed to FindAndLockNodeWithModel and to
+	// FindIdleNodeFromSet, in call order.
+	findAndLockCandidates [][]string
+	idleFromSetCandidates [][]string
 }
 
-func (f *fakeModelRouter) FindAndLockNodeWithModel(_ context.Context, modelName string, _ []string, pref *RoutePreference) (*BackendNode, *NodeModel, error) {
+func (f *fakeModelRouter) FindAndLockNodeWithModel(_ context.Context, modelName string, candidates []string, pref *RoutePreference) (*BackendNode, *NodeModel, error) {
+	f.findAndLockCandidates = append(f.findAndLockCandidates, candidates)
 	f.findAndLockPrefs = append(f.findAndLockPrefs, pref)
 	return f.findAndLockNode, f.findAndLockNM, f.findAndLockErr
 }
@@ -169,52 +179,99 @@ func (f *fakeModelRouter) LoadedReplicaStats(_ context.Context, modelName string
 
 // fakeLoadJobStore is an in-memory LoadJobStore so tests that build a
 // SmartRouter over a fake registry get the real claim/wait semantics without a
-// database.
+// database. Jobs are keyed by (model, node), as in the registry.
 type fakeLoadJobStore struct {
 	mu   sync.Mutex
 	jobs map[string]*ModelLoadJob
 }
 
-func (s *fakeLoadJobStore) ClaimLoadJob(_ context.Context, trackingKey, owner string) (*ModelLoadJob, bool, error) {
+func fakeJobKey(trackingKey, nodeID string) string { return trackingKey + "\x00" + nodeID }
+
+func (s *fakeLoadJobStore) ClaimLoadJobOn(_ context.Context, trackingKey, nodeID, owner string) (*ModelLoadJob, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.jobs == nil {
 		s.jobs = map[string]*ModelLoadJob{}
 	}
-	if existing, ok := s.jobs[trackingKey]; ok && !existing.IsOrphaned(time.Now()) {
-		cp := *existing
-		return &cp, false, nil
-	}
 	now := time.Now()
-	job := &ModelLoadJob{TrackingKey: trackingKey, State: LoadJobStatePending, OwnerReplica: owner, CreatedAt: now, UpdatedAt: now, LastProgress: now}
-	s.jobs[trackingKey] = job
+	key := fakeJobKey(trackingKey, nodeID)
+	if existing, ok := s.jobs[key]; ok {
+		past := func(t *time.Time) bool { return t != nil && now.After(*t) }
+		reclaim := existing.State == LoadJobStateFailed && past(existing.StopDeadline) ||
+			existing.State != LoadJobStateFailed && past(existing.LeaseUntil)
+		if !reclaim {
+			cp := *existing
+			return &cp, false, nil
+		}
+	}
+	lease := now.Add(loadJobLeaseTTL)
+	job := &ModelLoadJob{TrackingKey: trackingKey, NodeID: nodeID, Generation: uuid.NewString(), State: LoadJobStatePending, OwnerReplica: owner, CreatedAt: now, UpdatedAt: now, LastProgress: now, ProgressAt: &now, LeaseUntil: &lease}
+	s.jobs[key] = job
 	cp := *job
 	return &cp, true, nil
 }
 
-func (s *fakeLoadJobStore) GetLoadJob(_ context.Context, trackingKey string) (*ModelLoadJob, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	job, ok := s.jobs[trackingKey]
-	if !ok {
-		return nil, nil
-	}
-	cp := *job
-	return &cp, nil
+// ClaimLoadJob claims the job of the empty node, as the registry's does.
+func (s *fakeLoadJobStore) ClaimLoadJob(ctx context.Context, trackingKey, owner string) (*ModelLoadJob, bool, error) {
+	return s.ClaimLoadJobOn(ctx, trackingKey, "", owner)
 }
 
-func (s *fakeLoadJobStore) UpdateLoadJob(_ context.Context, trackingKey string, u LoadJobUpdate) error {
+func (s *fakeLoadJobStore) ListLoadJobs(_ context.Context, trackingKey string) ([]ModelLoadJob, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	job, ok := s.jobs[trackingKey]
-	if !ok {
+	out := []ModelLoadJob{}
+	for _, job := range s.jobs {
+		if job.TrackingKey == trackingKey {
+			out = append(out, *job)
+		}
+	}
+	slices.SortFunc(out, func(a, b ModelLoadJob) int { return strings.Compare(a.NodeID, b.NodeID) })
+	return out, nil
+}
+
+func (s *fakeLoadJobStore) GetLoadJob(ctx context.Context, trackingKey string) (*ModelLoadJob, error) {
+	jobs, err := s.ListLoadJobs(ctx, trackingKey)
+	return MostAdvancedLoadJob(jobs), err
+}
+
+func (s *fakeLoadJobStore) GetLoadJobByRef(_ context.Context, ref LoadJobRef) (*ModelLoadJob, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if job := s.owned(ref); job != nil {
+		cp := *job
+		return &cp, nil
+	}
+	return nil, nil
+}
+
+// owned returns the row ref still names, or nil when the attempt lost it.
+// Callers hold s.mu.
+func (s *fakeLoadJobStore) owned(ref LoadJobRef) *ModelLoadJob {
+	if !ref.owned() {
 		return nil
+	}
+	for _, job := range s.jobs {
+		if job.TrackingKey == ref.TrackingKey && job.Generation == ref.Generation {
+			return job
+		}
+	}
+	return nil
+}
+
+func (s *fakeLoadJobStore) UpdateLoadJob(_ context.Context, ref LoadJobRef, u LoadJobUpdate) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	job := s.owned(ref)
+	if job == nil || job.State == LoadJobStateFailed {
+		return ErrStaleLoadJob
 	}
 	if u.State != "" {
 		job.State = u.State
 	}
-	if u.NodeID != "" {
+	if u.NodeID != "" && job.NodeID == "" {
 		job.NodeID = u.NodeID
+	}
+	if u.NodeID != "" {
 		job.ReplicaIndex = u.ReplicaIndex
 	}
 	if u.NodeName != "" {
@@ -226,24 +283,64 @@ func (s *fakeLoadJobStore) UpdateLoadJob(_ context.Context, trackingKey string, 
 	job.BytesSent, job.TotalBytes = u.BytesSent, u.TotalBytes
 	job.FileIndex, job.TotalFiles = u.FileIndex, u.TotalFiles
 	job.LastProgress = time.Now()
+	lease := time.Now().Add(loadJobLeaseTTL)
+	job.LeaseUntil = &lease
 	return nil
 }
 
-func (s *fakeLoadJobStore) FailLoadJob(_ context.Context, trackingKey, msg string) error {
+func (s *fakeLoadJobStore) FailLoadJob(_ context.Context, ref LoadJobRef, msg string, workMayRun bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if job, ok := s.jobs[trackingKey]; ok {
-		job.State = LoadJobStateFailed
-		job.LastError = msg
-		job.LastProgress = time.Now()
+	job := s.owned(ref)
+	if job == nil || job.State == LoadJobStateFailed {
+		return ErrStaleLoadJob
 	}
+	job.State = LoadJobStateFailed
+	job.LastError = msg
+	job.LastProgress = time.Now()
+	hold := loadJobFailureReport
+	if workMayRun {
+		hold = loadJobStopWindow
+	}
+	deadline := time.Now().Add(hold)
+	job.StopDeadline = &deadline
 	return nil
 }
 
-func (s *fakeLoadJobStore) DeleteLoadJob(_ context.Context, trackingKey string) error {
+func (s *fakeLoadJobStore) remove(job *ModelLoadJob) {
+	delete(s.jobs, fakeJobKey(job.TrackingKey, job.NodeID))
+}
+
+func (s *fakeLoadJobStore) DeleteLoadJob(_ context.Context, ref LoadJobRef) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.jobs, trackingKey)
+	job := s.owned(ref)
+	if job == nil || job.State == LoadJobStateFailed {
+		return ErrStaleLoadJob
+	}
+	s.remove(job)
+	return nil
+}
+
+func (s *fakeLoadJobStore) ConfirmLoadOp(_ context.Context, ref LoadJobRef) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	job := s.owned(ref)
+	if job == nil || job.State != LoadJobStateFailed {
+		return ErrStaleLoadJob
+	}
+	job.OpConfirmed = true
+	return nil
+}
+
+func (s *fakeLoadJobStore) DeleteFailedLoadJob(_ context.Context, ref LoadJobRef) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	job := s.owned(ref)
+	if job == nil || job.State != LoadJobStateFailed || job.StopDeadline == nil || time.Now().Before(*job.StopDeadline) {
+		return ErrStaleLoadJob
+	}
+	s.remove(job)
 	return nil
 }
 
@@ -346,7 +443,11 @@ func (f *fakeModelRouter) FindGlobalLRUModelWithZeroInFlight(_ context.Context) 
 	return f.findGlobalLRUModel, f.findGlobalLRUErr
 }
 
-func (f *fakeModelRouter) FindLRUModel(_ context.Context, _ string) (*NodeModel, error) {
+func (f *fakeModelRouter) FindLRUModel(_ context.Context, _ string, excludeModels []string) (*NodeModel, error) {
+	f.findLRUExclude = excludeModels
+	if f.findLRUModel != nil && slices.Contains(excludeModels, f.findLRUModel.ModelName) {
+		return nil, fmt.Errorf("finding LRU model: record not found")
+	}
 	return f.findLRUModel, f.findLRUErr
 }
 
@@ -369,10 +470,20 @@ func (f *fakeModelRouter) FindNodesBySelector(_ context.Context, _ map[string]st
 	return f.findBySelectorNodes, f.findBySelectorErr
 }
 
-func (f *fakeModelRouter) FindNodesWithFreeSlot(_ context.Context, _ string, _ []string) ([]BackendNode, error) {
-	// Default: same answer as FindNodesBySelector. Tests that need a
-	// specific filter can override by reusing findBySelectorNodes.
-	return f.findBySelectorNodes, f.findBySelectorErr
+func (f *fakeModelRouter) FindNodesWithFreeSlot(_ context.Context, _ string, candidates []string) ([]BackendNode, error) {
+	// Default: same answer as FindNodesBySelector, limited to the candidate set
+	// when one is given, as the registry does. Tests that need a specific
+	// filter can override by reusing findBySelectorNodes.
+	if len(candidates) == 0 {
+		return f.findBySelectorNodes, f.findBySelectorErr
+	}
+	var out []BackendNode
+	for _, n := range f.findBySelectorNodes {
+		if slices.Contains(candidates, n.ID) {
+			out = append(out, n)
+		}
+	}
+	return out, f.findBySelectorErr
 }
 
 func (f *fakeModelRouter) NarrowByDiskHeadroom(_ context.Context, candidateNodeIDs []string, required uint64) ([]string, error) {
@@ -398,7 +509,8 @@ func (f *fakeModelRouter) FindNodeWithVRAMFromSet(_ context.Context, _ uint64, _
 	return f.findVRAMFromSetNode, f.findVRAMFromSetErr
 }
 
-func (f *fakeModelRouter) FindIdleNodeFromSet(_ context.Context, _ []string) (*BackendNode, error) {
+func (f *fakeModelRouter) FindIdleNodeFromSet(_ context.Context, ids []string) (*BackendNode, error) {
+	f.idleFromSetCandidates = append(f.idleFromSetCandidates, ids)
 	return f.findIdleFromSetNode, f.findIdleFromSetErr
 }
 
@@ -439,16 +551,21 @@ type stubBackend struct {
 
 	healthResult bool
 	healthErr    error
-	loadResult   *pb.Result
-	loadErr      error
-	loadHook     func(*pb.ModelOptions)
-	loadOpts     []*pb.ModelOptions
-	mu           sync.Mutex
+	// dialErr is what LastDialError reports: the error of the custom dialer of
+	// a client whose transport failed.
+	dialErr    error
+	loadResult *pb.Result
+	loadErr    error
+	loadHook   func(*pb.ModelOptions)
+	loadOpts   []*pb.ModelOptions
+	mu         sync.Mutex
 }
 
 func (f *stubBackend) HealthCheck(_ context.Context) (bool, error) {
 	return f.healthResult, f.healthErr
 }
+
+func (f *stubBackend) LastDialError() error { return f.dialErr }
 
 func (f *stubBackend) LoadModel(_ context.Context, opts *pb.ModelOptions, _ ...ggrpc.CallOption) (*pb.Result, error) {
 	cloned := proto.Clone(opts).(*pb.ModelOptions)
@@ -468,7 +585,7 @@ type stubClientFactory struct {
 	client *stubBackend
 }
 
-func (f *stubClientFactory) NewClient(_ string, _ bool) grpc.Backend {
+func (f *stubClientFactory) NewClient(_, _ string, _ bool) grpc.Backend {
 	return f.client
 }
 
@@ -481,7 +598,7 @@ type fakeUnloader struct {
 	// goroutines (e.g. singleflight specs) don't race the slice appends.
 	mu sync.Mutex
 
-	installReply *messaging.BackendInstallReply
+	installReply *workerctl.BackendInstallReply
 	installErr   error
 	installCalls []installCall // every InstallBackend invocation, in order
 	// installHook, if non-nil, runs at the start of InstallBackend before
@@ -490,7 +607,7 @@ type fakeUnloader struct {
 	// blocks on a channel to overlap two callers.
 	installHook func()
 
-	upgradeReply *messaging.BackendUpgradeReply
+	upgradeReply *workerctl.BackendUpgradeReply
 	upgradeErr   error
 	upgradeCalls []upgradeCall // every UpgradeBackend invocation, in order
 
@@ -506,6 +623,9 @@ type fakeUnloader struct {
 	// node that is reachable but answering badly.
 	pingErr   error
 	unloadErr error
+	// unloadHook, if non-nil, runs at the start of UnloadModelOnNode, so a
+	// spec can change the registry between two unloads of one pass.
+	unloadHook func(nodeID, modelName string)
 }
 
 // installCall captures the args we care about when asserting that the
@@ -513,6 +633,7 @@ type fakeUnloader struct {
 // every call so tests can verify both presence and shape (e.g. that backend
 // is non-empty).
 type installCall struct {
+	env     map[string]string
 	nodeID  string
 	backend string
 	modelID string
@@ -525,7 +646,7 @@ type upgradeCall struct {
 	replica int
 }
 
-func (f *fakeUnloader) InstallBackend(nodeID, backend, modelID, _, _, _, _ string, replica int, _ string, _ func(messaging.BackendInstallProgressEvent)) (*messaging.BackendInstallReply, error) {
+func (f *fakeUnloader) InstallBackend(nodeID, backend, modelID, _, _, _, _ string, replica int, _ string, _ func(workerctl.BackendInstallProgressEvent), env ...map[string]string) (*workerctl.BackendInstallReply, error) {
 	// installHook intentionally runs OUTSIDE the mutex: the hook may block
 	// on a channel and we don't want to serialize concurrent callers,
 	// which would defeat the singleflight-overlap test.
@@ -533,24 +654,52 @@ func (f *fakeUnloader) InstallBackend(nodeID, backend, modelID, _, _, _, _ strin
 		f.installHook()
 	}
 	f.mu.Lock()
-	f.installCalls = append(f.installCalls, installCall{nodeID, backend, modelID, replica})
+	f.installCalls = append(f.installCalls, installCall{nodeID: nodeID, backend: backend, modelID: modelID, replica: replica, env: installEnvSnapshot(env)})
 	f.mu.Unlock()
 	return f.installReply, f.installErr
 }
 
-func (f *fakeUnloader) UpgradeBackend(nodeID, backend, _, _, _, _ string, replica int, _ string, _ func(messaging.BackendInstallProgressEvent)) (*messaging.BackendUpgradeReply, error) {
+// The load operation verbs of the carrier seam. The default fake is a worker
+// that names operations and acknowledges every stop.
+func (f *fakeUnloader) InstallBackendOp(nodeID, backend, modelID, galleries string, replica int, opID, _ string, _ time.Duration, progress func(workerctl.BackendInstallProgressEvent), env ...map[string]string) (*workerctl.BackendInstallReply, error) {
+	reply, err := f.InstallBackend(nodeID, backend, modelID, galleries, "", "", "", replica, opID, progress, env...)
+	if reply != nil {
+		withOps := *reply
+		withOps.ReportsOperations = true
+		reply = &withOps
+	}
+	return reply, err
+}
+
+func (f *fakeUnloader) StopLoadOperation(_ context.Context, _ string, req workerctl.ModelStopRequest) (workerctl.ModelStopReply, error) {
+	return workerctl.ModelStopReply{Matched: true, Terminated: true, ProcessKey: req.ProcessKey}, nil
+}
+
+func (f *fakeUnloader) OperationControl(_ string, req workerctl.OperationRequest) (*workerctl.OperationReply, error) {
+	return &workerctl.OperationReply{Renewed: req.Renew, Completed: req.Complete}, nil
+}
+
+func (f *fakeUnloader) StopModelReplica(_ context.Context, _ string, replica NodeModel, _ bool) (workerctl.ModelStopReply, error) {
+	return workerctl.ModelStopReply{Matched: true, Terminated: true, ProcessKey: replica.ModelName}, nil
+}
+
+func (f *fakeUnloader) UnloadReplica(nodeID string, replica NodeModel) error {
+	return f.UnloadModelOnNode(nodeID, replica.ModelName)
+}
+
+func (f *fakeUnloader) UpgradeBackend(nodeID, backend, _, _, _, _ string, replica int, _ string, _ func(workerctl.BackendInstallProgressEvent)) (*workerctl.BackendUpgradeReply, error) {
 	f.mu.Lock()
 	f.upgradeCalls = append(f.upgradeCalls, upgradeCall{nodeID, backend, replica})
 	f.mu.Unlock()
 	return f.upgradeReply, f.upgradeErr
 }
 
-func (f *fakeUnloader) DeleteBackend(_, _ string) (*messaging.BackendDeleteReply, error) {
-	return &messaging.BackendDeleteReply{Success: true}, nil
+func (f *fakeUnloader) DeleteBackend(_, _ string) (*workerctl.BackendDeleteReply, error) {
+	return &workerctl.BackendDeleteReply{Success: true}, nil
 }
 
-func (f *fakeUnloader) ListBackends(_ string) (*messaging.BackendListReply, error) {
-	return &messaging.BackendListReply{}, nil
+func (f *fakeUnloader) ListBackends(_ string) (*workerctl.BackendListReply, error) {
+	return &workerctl.BackendListReply{}, nil
 }
 
 func (f *fakeUnloader) StopBackend(nodeID, backend string) error {
@@ -559,6 +708,9 @@ func (f *fakeUnloader) StopBackend(nodeID, backend string) error {
 }
 
 func (f *fakeUnloader) UnloadModelOnNode(nodeID, modelName string) error {
+	if f.unloadHook != nil {
+		f.unloadHook(nodeID, modelName)
+	}
 	f.unloadCalls = append(f.unloadCalls, nodeID+":"+modelName)
 	return f.unloadErr
 }
@@ -574,7 +726,7 @@ func (f *fakeUnloader) PingNode(nodeID string) error {
 	dead := f.deadNodes[nodeID]
 	f.mu.Unlock()
 	if dead {
-		return nats.ErrNoResponders
+		return ErrNoRoute
 	}
 	return f.pingErr
 }
@@ -600,7 +752,7 @@ var _ = Describe("SmartRouter", func() {
 			backend = &stubBackend{}
 			factory = &stubClientFactory{client: backend}
 			unloader = &fakeUnloader{
-				installReply: &messaging.BackendInstallReply{
+				installReply: &workerctl.BackendInstallReply{
 					Success: true,
 					Address: "10.0.0.1:9001",
 				},
@@ -751,7 +903,7 @@ var _ = Describe("SmartRouter", func() {
 			}
 			factory = &stubClientFactory{client: backend}
 			unloader = &fakeUnloader{
-				installReply: &messaging.BackendInstallReply{
+				installReply: &workerctl.BackendInstallReply{
 					Success: true,
 					Address: "10.0.0.1:9001",
 				},
@@ -835,6 +987,26 @@ var _ = Describe("SmartRouter", func() {
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("no available nodes"))
 		})
+
+		It("wraps ErrNoAvailableNodes when all nodes are full and eviction cannot help", func() {
+			// gorm.ErrRecordNotFound is the registry's verdict that no node
+			// matches — the scheduler then falls through to eviction. With
+			// DB nil, eviction returns ErrEvictionBusy, and the scheduler
+			// wraps the error with ErrNoAvailableNodes so the HTTP layer can
+			// map it to 503 instead of 500.
+			reg.findIdleErr = errors.New("no idle")
+			reg.findLeastLoadedErr = gorm.ErrRecordNotFound
+
+			router := NewSmartRouter(reg, SmartRouterOptions{
+				Unloader:      unloader,
+				ClientFactory: factory,
+			})
+
+			_, err := router.Route(context.Background(), "m5", "models/m5.gguf", "llama-cpp", "", nil, false)
+			Expect(err).To(HaveOccurred())
+			Expect(errors.Is(err, ErrNoAvailableNodes)).To(BeTrue())
+			Expect(errors.Is(err, ErrEvictionBusy)).To(BeTrue())
+		})
 	})
 
 	Describe("UnloadModel (mock-based)", func() {
@@ -913,7 +1085,7 @@ var _ = Describe("SmartRouter", func() {
 			}
 			factory = &stubClientFactory{client: backend}
 			unloader = &fakeUnloader{
-				installReply: &messaging.BackendInstallReply{
+				installReply: &workerctl.BackendInstallReply{
 					Success: true,
 					Address: "10.0.0.1:9001",
 				},
@@ -962,6 +1134,7 @@ var _ = Describe("SmartRouter", func() {
 			_, err := router.Route(context.Background(), "aliased-model", "models/aliased.gguf", "llama-cpp", "", nil, false)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("no healthy nodes match selector"))
+			Expect(errors.Is(err, ErrNoAvailableNodes)).To(BeTrue())
 		})
 
 		It("returns error when no nodes match selector", func() {
@@ -980,6 +1153,7 @@ var _ = Describe("SmartRouter", func() {
 			_, err := router.Route(context.Background(), "no-match-model", "models/nomatch.gguf", "llama-cpp", "", nil, false)
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring("no healthy nodes match selector"))
+			Expect(errors.Is(err, ErrNoAvailableNodes)).To(BeTrue())
 		})
 
 		It("uses regular methods when model has no scheduling config", func() {
@@ -1010,7 +1184,7 @@ var _ = Describe("SmartRouter", func() {
 			}
 			factory := &stubClientFactory{client: backend}
 			unloader := &fakeUnloader{
-				installReply: &messaging.BackendInstallReply{
+				installReply: &workerctl.BackendInstallReply{
 					Success: true,
 					Address: "10.0.0.71:9001",
 				},
@@ -1046,6 +1220,35 @@ var _ = Describe("SmartRouter", func() {
 			Expect(result.Node.ID).To(Equal("n-new"))
 			// Old node should have had its in-flight decremented
 			Expect(reg.decrementCalls).To(ContainElement("n-old:sel-model"))
+		})
+	})
+
+	// The warm path must judge a cached replica by the rule the way placement
+	// does: a selector it cannot read, or labels it cannot read, are not
+	// proof that the node matches, so the replica is not used.
+	Describe("nodeMatchesScheduling fails closed", func() {
+		node := &BackendNode{ID: "n-1", Name: "node-1"}
+
+		It("rejects a node when the selector cannot be parsed", func() {
+			reg := &fakeModelRouter{getNodeLabels: []NodeLabel{{NodeID: "n-1", Key: "gpu.vendor", Value: "nvidia"}}}
+			router := NewSmartRouter(reg, SmartRouterOptions{})
+			Expect(router.nodeMatchesScheduling(context.Background(), node,
+				&ModelSchedulingConfig{ModelName: "m", NodeSelector: `{not json`})).To(BeFalse())
+		})
+
+		It("rejects a node when its labels cannot be read", func() {
+			reg := &fakeModelRouter{getNodeLabelsErr: errors.New("canceling statement due to statement timeout")}
+			router := NewSmartRouter(reg, SmartRouterOptions{})
+			Expect(router.nodeMatchesScheduling(context.Background(), node,
+				&ModelSchedulingConfig{ModelName: "m", NodeSelector: `{"gpu.vendor":"nvidia"}`})).To(BeFalse())
+		})
+
+		It("accepts a node that carries every label of the selector", func() {
+			reg := &fakeModelRouter{getNodeLabels: []NodeLabel{{NodeID: "n-1", Key: "gpu.vendor", Value: "nvidia"}}}
+			router := NewSmartRouter(reg, SmartRouterOptions{})
+			Expect(router.nodeMatchesScheduling(context.Background(), node,
+				&ModelSchedulingConfig{ModelName: "m", NodeSelector: `{"gpu.vendor":"nvidia"}`})).To(BeTrue())
+			Expect(router.nodeMatchesScheduling(context.Background(), node, nil)).To(BeTrue())
 		})
 	})
 
@@ -1280,7 +1483,7 @@ var _ = Describe("SmartRouter", func() {
 			started := make(chan struct{}, 5)
 			release := make(chan struct{})
 			unloader := &fakeUnloader{
-				installReply: &messaging.BackendInstallReply{Success: true, Address: "10.0.0.1:50100"},
+				installReply: &workerctl.BackendInstallReply{Success: true, Address: "10.0.0.1:50100"},
 			}
 			unloader.installHook = func() {
 				started <- struct{}{}
@@ -1296,7 +1499,7 @@ var _ = Describe("SmartRouter", func() {
 			done := make(chan error, 5)
 			for i := 0; i < 5; i++ {
 				go func() {
-					_, err := router.installBackendOnNode(context.Background(), node, "llama-cpp", "my-model", 0)
+					_, err := router.installBackendOnNode(context.Background(), node, "llama-cpp", "my-model", 0, map[string]string{"TOKEN": "same-snapshot"})
 					done <- err
 				}()
 			}
@@ -1319,7 +1522,7 @@ var _ = Describe("SmartRouter", func() {
 		It("does NOT coalesce installs for different (modelID, replica) keys", func() {
 			node := &BackendNode{ID: "n1", Name: "node-1", Address: "10.0.0.1:50051"}
 			unloader := &fakeUnloader{
-				installReply: &messaging.BackendInstallReply{Success: true, Address: "10.0.0.1:50100"},
+				installReply: &workerctl.BackendInstallReply{Success: true, Address: "10.0.0.1:50100"},
 			}
 			router := NewSmartRouter(&fakeModelRouter{}, SmartRouterOptions{
 				Unloader:      unloader,
@@ -1393,7 +1596,7 @@ var _ = Describe("SmartRouter prefix-cache routing", func() {
 		backend = &stubBackend{healthResult: true}
 		factory = &stubClientFactory{client: backend}
 		unloader = &fakeUnloader{
-			installReply: &messaging.BackendInstallReply{Success: true, Address: "10.0.0.1:9001"},
+			installReply: &workerctl.BackendInstallReply{Success: true, Address: "10.0.0.1:9001"},
 		}
 	})
 

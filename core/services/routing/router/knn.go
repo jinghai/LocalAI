@@ -97,7 +97,7 @@ func NewKNNClassifier(embedder backend.Embedder, store backend.VectorStore, opts
 // the probe embeds the most recent turns that fit instead of a
 // caller-chosen size. nil tokenizer / non-positive context leaves
 // trimming off. Returns the receiver for chaining at construction.
-func (c *KNNClassifier) WithTokenTrim(tokenize func(string) (int, error), maxContextTokens int) *KNNClassifier {
+func (c *KNNClassifier) WithTokenTrim(tokenize Tokenizer, maxContextTokens int) *KNNClassifier {
 	c.budget = &lazyBudget{tokenize: tokenize, maxContext: maxContextTokens}
 	return c
 }
@@ -105,9 +105,16 @@ func (c *KNNClassifier) WithTokenTrim(tokenize func(string) (int, error), maxCon
 func (c *KNNClassifier) Name() string { return ClassifierKNN }
 
 func (c *KNNClassifier) Classify(ctx context.Context, p Probe) (Decision, error) {
+	if err := ctx.Err(); err != nil {
+		return Decision{}, err
+	}
+	if err := requireTextProbe(ctx, p); err != nil {
+		return Decision{}, err
+	}
+
 	start := time.Now()
 
-	vec, err := c.embedder.Embed(ctx, trimmedProbeText(p, c.budget, identityRender))
+	vec, err := c.embedder.Embed(ctx, trimmedProbeText(ctx, p, c.budget, identityRender))
 	if err != nil {
 		return errDecision(start, fmt.Errorf("knn classifier embed: %w", err))
 	}

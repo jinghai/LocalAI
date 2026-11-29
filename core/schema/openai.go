@@ -98,7 +98,12 @@ type OpenAIResponse struct {
 	// `"usage":{"prompt_tokens":0,...}` on every chunk and break
 	// OpenAI-SDK consumers that filter on a truthy `result.usage`
 	// (continuedev/continue, Kilo Code, Roo Code, etc.).
-	Usage *OpenAIUsage `json:"usage,omitempty"`
+	Usage    *OpenAIUsage    `json:"usage,omitempty"`
+	Metadata json.RawMessage `json:"metadata,omitempty" swaggertype:"object"`
+
+	// ServiceTier is the service tier the request was served with, set on
+	// the chat and text completion responses.
+	ServiceTier string `json:"service_tier,omitempty"`
 }
 
 // StreamOptions mirrors OpenAI's `stream_options` request field. The only
@@ -186,6 +191,9 @@ type JsonSchema struct {
 }
 
 type OpenAIRequest struct {
+	IncludeSpeakerProfiles bool `json:"include_speaker_profiles,omitempty"`
+	IncludeText            bool `json:"include_text,omitempty"`
+	IncludeSounds          bool `json:"include_sounds,omitempty"`
 	PredictionOptions
 
 	Context context.Context    `json:"-"`
@@ -210,6 +218,10 @@ type OpenAIRequest struct {
 	Size string `json:"size,omitempty"`
 	// Prompt is read only by completion/image API calls
 	Prompt any `json:"prompt,omitempty" yaml:"prompt"`
+	// NegativePrompt for image generation (matches Stable Diffusion WebUI /
+	// vLLM-Omni conventions). Combined, comma-separated, with any "|"-suffixed
+	// negative tags in Prompt.
+	NegativePrompt string `json:"negative_prompt,omitempty" yaml:"negative_prompt"`
 
 	// Edit endpoint
 	Instruction string `json:"instruction,omitempty" yaml:"instruction"`
@@ -231,6 +243,13 @@ type OpenAIRequest struct {
 
 	// StreamOptions opts into OpenAI streaming extensions, e.g. include_usage.
 	StreamOptions *StreamOptions `json:"stream_options,omitempty" yaml:"stream_options,omitempty"`
+
+	// ServiceTier is the OpenAI service tier of the request: auto, default,
+	// flex or priority. It sets the priority class the backend serves the
+	// request with (core/priority); a caller who is not an administrator
+	// cannot raise it above default. After the request is read it holds the
+	// tier that applied.
+	ServiceTier string `json:"service_tier,omitempty"`
 
 	// Image (not supported by OpenAI)
 	Quality string `json:"quality,omitempty"`
@@ -255,6 +274,12 @@ type OpenAIRequest struct {
 	ReasoningEffort string `json:"reasoning_effort,omitempty" yaml:"reasoning_effort"`
 
 	Metadata map[string]string `json:"metadata,omitempty" yaml:"metadata"`
+
+	// ChatTemplateKwargs is the per-request chat_template_kwargs field that
+	// llama.cpp's llama-server, vLLM and SGLang accept (e.g.
+	// {"enable_thinking": false}). Scalar values are folded into Metadata, so
+	// they take the same path to the backend; an explicit Metadata key wins.
+	ChatTemplateKwargs map[string]any `json:"chat_template_kwargs,omitempty" yaml:"chat_template_kwargs"`
 }
 
 type ModelsDataResponse struct {
@@ -267,15 +292,25 @@ type ModelsDataResponse struct {
 // served by the LocalAI-specific /v1/models/capabilities endpoint so clients can
 // route attachments (image/audio/video) to a model only when it can handle them.
 type ModelCapabilities struct {
-	ID     string `json:"id"`
-	Object string `json:"object"`
+	UpscaleScale     int               `json:"upscale_scale,omitempty"`
+	ThreeDOperations []ThreeDOperation `json:"three_d_operations,omitempty"`
+	ID               string            `json:"id"`
+	Object           string            `json:"object"`
 	// Capabilities are canonical usecase strings (e.g. chat, vision, transcript,
 	// tts, embeddings, image, video) plus the modifiers "tools" and "thinking".
 	Capabilities []string `json:"capabilities"`
+	// Description is the short text the model's configuration carries, when it
+	// has one. It never includes paths or settings.
+	Description string `json:"description,omitempty"`
 	// InputModalities is the subset of {text,image,audio,video} the model accepts.
 	InputModalities []string `json:"input_modalities"`
 	// OutputModalities is the subset of {text,image,audio,video} the model produces.
 	OutputModalities []string `json:"output_modalities"`
+	// ContextSize is the effective context window in tokens the backend will
+	// run with: the configured context_size, or the default when unset. 0 means
+	// the value is unknown (e.g. a loose file with no config). Clients can use
+	// this to size their context budget for auto-compaction and pruning.
+	ContextSize int `json:"context_size,omitempty"`
 }
 
 // ModelCapabilitiesResponse is the envelope returned by /v1/models/capabilities.

@@ -112,6 +112,26 @@ func chooseDeferredReasoning(
 	return extractor.Reasoning()
 }
 
+// thinkingStartTokenFor returns the thinking-start token to use for this
+// request, or "" when the request disables thinking.
+//
+// The detectors scan the raw prompt/template without evaluating jinja
+// conditionals, so qwen3's <think> is found even when the surrounding
+// {% if enable_thinking %} guard will not render it. Prefilling it in that case
+// makes the extractor classify the whole answer as reasoning (issue #12939),
+// so detection is skipped when the request asks for no thinking. Real
+// <think>…</think> blocks that a model emits anyway are still extracted from
+// the content itself.
+func thinkingStartTokenFor(cfg *config.ModelConfig, template string) string {
+	if cfg.ReasoningDisabled() {
+		return ""
+	}
+	if cfg.TemplateConfig.UseTokenizerTemplate {
+		return reason.DetectThinkingStartTokenInTemplate(template, &cfg.ReasoningConfig)
+	}
+	return reason.DetectThinkingStartToken(template, &cfg.ReasoningConfig)
+}
+
 // processStream is the streaming worker for chat completions with no
 // tool/function calling involved. It pushes SSE-shaped chunks onto
 // `responses` and returns the authoritative cumulative TokenUsage from
@@ -149,7 +169,7 @@ func processStream(
 	} else {
 		template = s
 	}
-	thinkingStartToken := reason.DetectThinkingStartToken(template, &cfg.ReasoningConfig)
+	thinkingStartToken := thinkingStartTokenFor(cfg, template)
 	extractor := reason.NewReasoningExtractor(thinkingStartToken, cfg.ReasoningConfig)
 
 	// preferAutoparser is sticky: once the C++ autoparser has ever classified
@@ -247,10 +267,12 @@ func processStreamWithTools(
 	} else {
 		template = prompt
 	}
-	thinkingStartToken := reason.DetectThinkingStartToken(template, &cfg.ReasoningConfig)
+	thinkingStartToken := thinkingStartTokenFor(cfg, template)
 	extractor := reason.NewReasoningExtractor(thinkingStartToken, cfg.ReasoningConfig)
 
-	result := ""
+	// toolParser keeps the raw output and parses it for tool calls without
+	// starting over on every token when nothing can have changed.
+	toolParser := functions.NewStreamToolCallParser(cfg.FunctionsConfig)
 	lastEmittedCount := 0
 	sentInitialRole := false
 	sentReasoning := false
@@ -272,7 +294,7 @@ func processStreamWithTools(
 	// at the wrapper layer; no in-band signalling from this worker.
 
 	_, finalUsage, chatDeltas, err := ComputeChoices(req, prompt, cfg, cl, startupOptions, loader, func(s string, c *[]schema.Choice) {}, func(s string, usage backend.TokenUsage) bool {
-		result += s
+		toolParser.Write(s)
 
 		// Track whether ChatDeltas from the C++ autoparser contain
 		// tool calls or content, so the retry decision can account for them.
@@ -354,22 +376,10 @@ func processStreamWithTools(
 			return true
 		}
 
-		// Try incremental XML parsing for streaming support using iterative parser
-		// This allows emitting partial tool calls as they're being generated
-		cleanedResult := functions.CleanupLLMResult(result, cfg.FunctionsConfig)
-
-		// Determine XML format from config
-		var xmlFormat *functions.XMLToolCallFormat
-		if cfg.FunctionsConfig.XMLFormat != nil {
-			xmlFormat = cfg.FunctionsConfig.XMLFormat
-		} else if cfg.FunctionsConfig.XMLFormatPreset != "" {
-			xmlFormat = functions.GetXMLFormatPreset(cfg.FunctionsConfig.XMLFormatPreset)
-		}
-
-		// Use iterative parser for streaming (partial parsing enabled)
-		// Try XML parsing first
-		partialResults, parseErr := functions.ParseXMLIterative(cleanedResult, xmlFormat, true)
-		if parseErr == nil && len(partialResults) > 0 {
+		// Parse partial tool calls so they are emitted while they are generated:
+		// XML first, JSON when the XML parse finds none.
+		calls := toolParser.Parse()
+		if partialResults := calls.XML; len(partialResults) > 0 {
 			// Emit new XML tool calls that weren't emitted before
 			if len(partialResults) > lastEmittedCount {
 				for i := lastEmittedCount; i < len(partialResults); i++ {
@@ -405,12 +415,11 @@ func processStreamWithTools(
 				lastEmittedCount = len(partialResults)
 			}
 		} else {
-			// Try JSON tool call parsing for streaming.
-			// Only emit NEW tool calls (same guard as XML parser above).
-			jsonResults, jsonErr := functions.ParseJSONIterative(cleanedResult, true)
-			if jsonErr == nil {
+			// JSON tool calls. Only emit NEW tool calls (same guard as the XML
+			// branch above).
+			if calls.JSONErr == nil {
 				lastEmittedCount = emitJSONToolCallDeltas(
-					jsonResults, lastEmittedCount, id, req.Model, created, responses,
+					calls.JSON, lastEmittedCount, id, req.Model, created, responses,
 				)
 			}
 		}
@@ -431,7 +440,7 @@ func processStreamWithTools(
 				xlog.Warn("Streaming: backend produced only reasoning, retrying",
 					"reasoning_len", len(extractor.Reasoning()), "attempt", attempt+1)
 				extractor.ResetAndSuppressReasoning()
-				result = ""
+				toolParser.Reset()
 				lastEmittedCount = 0
 				sentInitialRole = false
 				hasChatDeltaToolCalls = false

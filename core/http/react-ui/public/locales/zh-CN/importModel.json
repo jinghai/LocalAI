@@ -115,10 +115,20 @@
       "title": "本机"
     },
     "oci": {
-      "title": "OCI 镜像仓库"
+      "title": "OCI registry"
     },
     "ollama": {
       "title": "Ollama"
+    }
+  },
+  "found": {
+    "kind": {
+      "magnet": "磁力链接",
+      "pirateface": "Pirate Face 模型"
+    },
+    "ref": {
+      "magnet": "信息哈希",
+      "pirateface": "模型"
     }
   }
 }

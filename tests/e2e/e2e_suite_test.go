@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -39,6 +40,7 @@ var (
 	apiURL            string
 	mockBackendPath   string
 	cloudProxyPath    string
+	localAIProxyPath  string
 	mcpServerURL      string
 	mcpServerShutdown func()
 	localAIApp        *localaiapp.Application
@@ -61,6 +63,11 @@ var (
 var _ = BeforeSuite(func() {
 	var err error
 
+	// The Slack and Telegram connectors talk to fakes of their platforms (see
+	// studio_slack_test.go and studio_connectors_test.go).
+	startFakeSlack()
+	startFakeTelegram()
+
 	// Create temporary directory
 	tmpDir, err = os.MkdirTemp("", "mock-backend-e2e-*")
 	Expect(err).ToNot(HaveOccurred())
@@ -76,6 +83,7 @@ var _ = BeforeSuite(func() {
 
 	// Check if mock-backend binary exists in the mock-backend directory
 	possiblePaths := []string{
+		os.Getenv("E2E_MOCK_BACKEND"),
 		filepath.Join(mockBackendDir, "mock-backend"),
 		filepath.Join("tests", "e2e", "mock-backend", "mock-backend"),
 		filepath.Join("..", "..", "tests", "e2e", "mock-backend", "mock-backend"),
@@ -109,6 +117,9 @@ var _ = BeforeSuite(func() {
 	modelConfig := map[string]any{
 		"name":    "mock-model",
 		"backend": "mock-backend",
+		// A chat reports the window of the model, and the tool schemas of a
+		// chat no longer fit in the default one.
+		"context_size": 32768,
 		"parameters": map[string]any{
 			"model": "mock-model.bin",
 		},
@@ -117,6 +128,29 @@ var _ = BeforeSuite(func() {
 	configYAML, err := yaml.Marshal(modelConfig)
 	Expect(err).ToNot(HaveOccurred())
 	Expect(os.WriteFile(configPath, configYAML, 0644)).To(Succeed())
+
+	// Failover chains, one per endpoint family: target 0 is a mock model whose
+	// load always fails (the mock rejects models named fail-load*), so every
+	// request exercises the retry onto mock-model.
+	for _, family := range []string{"chat", "completion", "embeddings", "transcription", "tts", "image", "rerank", "vad"} {
+		for _, cfg := range []map[string]any{
+			{
+				"name":       "fail-" + family,
+				"backend":    "mock-backend",
+				"parameters": map[string]any{"model": "fail-load-" + family},
+			},
+			{
+				"name": "chain-" + family,
+				"failover": map[string]any{
+					"targets": []map[string]any{{"model": "fail-" + family}, {"model": "mock-model"}},
+				},
+			},
+		} {
+			data, err := yaml.Marshal(cfg)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(os.WriteFile(filepath.Join(modelsPath, cfg["name"].(string)+".yaml"), data, 0644)).To(Succeed())
+		}
+	}
 
 	// Create model config for autoparser tests (NoGrammar so tool calls
 	// are driven entirely by the backend's ChatDeltas, not grammar enforcement)
@@ -249,6 +283,96 @@ var _ = BeforeSuite(func() {
 	pipelineData, err := yaml.Marshal(pipelineCfg)
 	Expect(err).ToNot(HaveOccurred())
 	Expect(os.WriteFile(filepath.Join(modelsPath, "realtime-pipeline.yaml"), pipelineData, 0644)).To(Succeed())
+
+	// Speech-to-speech model for the realtime S2S specs (realtime_s2s_test.go):
+	// one any-to-any model served by the mock backend, with server VAD from
+	// mock-vad. The specs stay pending until /v1/realtime routes S2S models.
+	s2sCfg := map[string]any{
+		"name":           "realtime-s2s-mock",
+		"backend":        "mock-backend",
+		"known_usecases": []string{"FLAG_REALTIME_AUDIO", "FLAG_CHAT", "FLAG_TRANSCRIPT", "FLAG_TTS"},
+		"parameters": map[string]any{
+			"model": "mock-s2s.bin",
+		},
+		"pipeline": map[string]any{
+			"any_to_any":    true,
+			"vad":           "mock-vad",
+			"transcription": "mock-stt", // the input transcript comes from a model of its own
+		},
+	}
+	s2sData, err := yaml.Marshal(s2sCfg)
+	Expect(err).ToNot(HaveOccurred())
+	Expect(os.WriteFile(filepath.Join(modelsPath, "realtime-s2s-mock.yaml"), s2sData, 0644)).To(Succeed())
+
+	// The same any-to-any model without a VAD model: nothing detects turns, so
+	// the client commits them (the lfm3-audio-2b gallery shape).
+	s2sNoVADCfg := map[string]any{
+		"name":           "realtime-s2s-mock-novad",
+		"backend":        "mock-backend",
+		"known_usecases": []string{"FLAG_REALTIME_AUDIO", "FLAG_CHAT", "FLAG_TRANSCRIPT", "FLAG_TTS"},
+		"parameters": map[string]any{
+			"model": "mock-s2s.bin",
+		},
+		"pipeline": map[string]any{
+			"any_to_any":    true,
+			"transcription": "mock-stt",
+		},
+	}
+	s2sNoVADData, err := yaml.Marshal(s2sNoVADCfg)
+	Expect(err).ToNot(HaveOccurred())
+	Expect(os.WriteFile(filepath.Join(modelsPath, "realtime-s2s-mock-novad.yaml"), s2sNoVADData, 0644)).To(Succeed())
+
+	// Chained pipeline without a VAD slot (the lfm3-audio-2b-pipeline gallery
+	// shape). realtime-pipeline above is the chained form with a VAD.
+	pipelineNoVADCfg := map[string]any{
+		"name": "realtime-pipeline-novad",
+		"pipeline": map[string]any{
+			"transcription": "mock-stt",
+			"llm":           "mock-llm",
+			"tts":           "mock-tts",
+		},
+	}
+	pipelineNoVADData, err := yaml.Marshal(pipelineNoVADCfg)
+	Expect(err).ToNot(HaveOccurred())
+	Expect(os.WriteFile(filepath.Join(modelsPath, "realtime-pipeline-novad.yaml"), pipelineNoVADData, 0644)).To(Succeed())
+
+	// Realtime pipelines whose LLM is a failover chain: target 0 always fails
+	// to load, target 1 is mock-llm. rt-failover skips the warm-up so the
+	// switch happens on the first turn, mid-session; rt-failover-warm keeps it
+	// so the switch happens while the session starts. Each has its own chain
+	// because chain state is shared across sessions.
+	for _, rt := range []struct {
+		name, suffix  string
+		disableWarmup bool
+	}{{"rt-failover", "rt", true}, {"rt-failover-warm", "rt-warm", false}} {
+		for _, cfg := range []map[string]any{
+			{
+				"name":       "fail-" + rt.suffix,
+				"backend":    "mock-backend",
+				"parameters": map[string]any{"model": "fail-load-" + rt.suffix},
+			},
+			{
+				"name": "chain-" + rt.suffix,
+				"failover": map[string]any{
+					"targets": []map[string]any{{"model": "fail-" + rt.suffix}, {"model": "mock-llm"}},
+				},
+			},
+			{
+				"name": rt.name,
+				"pipeline": map[string]any{
+					"vad":            "mock-vad",
+					"transcription":  "mock-stt",
+					"llm":            "chain-" + rt.suffix,
+					"tts":            "mock-tts",
+					"disable_warmup": rt.disableWarmup,
+				},
+			},
+		} {
+			data, err := yaml.Marshal(cfg)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(os.WriteFile(filepath.Join(modelsPath, cfg["name"].(string)+".yaml"), data, 0644)).To(Succeed())
+		}
+	}
 
 	// Classifier-mode pipeline (LocalAI extension): responses are
 	// prefill-scored against the option list via the mock backend's
@@ -463,6 +587,14 @@ var _ = BeforeSuite(func() {
 		}
 	}
 
+	// The real S2S run converts the input audio with ffmpeg; fail early with a
+	// clear message instead of a decode error in the middle of a response.
+	if os.Getenv("REALTIME_S2S_MODEL") != "" {
+		_, err := exec.LookPath("ffmpeg")
+		Expect(err).ToNot(HaveOccurred(), "the real S2S run needs ffmpeg on PATH (the input audio converter runs it)")
+		Expect(os.Getenv("REALTIME_BACKENDS_PATH")).ToNot(BeEmpty(), "the real S2S run needs REALTIME_BACKENDS_PATH to point at the extracted llama-cpp and sherpa-onnx backends")
+	}
+
 	// Set up system state. When REALTIME_BACKENDS_PATH is set, use it so the
 	// application can discover real backend binaries for real-model tests.
 	systemOpts := []system.SystemStateOptions{
@@ -579,10 +711,32 @@ var _ = BeforeSuite(func() {
 			},
 		}
 		for _, cfg := range cloudProxyConfigs {
+			// A chat reports the window of its model, and the tool schemas
+			// of a chat do not fit in the 4096 default.
+			if cfg["backend"] == "cloud-proxy" {
+				cfg["context_size"] = 32768
+			}
 			data, err := yaml.Marshal(cfg)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(os.WriteFile(filepath.Join(modelsPath, cfg["name"].(string)+".yaml"), data, 0644)).To(Succeed())
 		}
+	}
+
+	// localai-proxy backend: its models point back at this server, whose URL
+	// exists only once it listens, so the specs register them at runtime.
+	// Like cloud-proxy, a missing binary makes those specs Skip.
+	for _, p := range []string{
+		filepath.Join("..", "e2e", "mock-backend", "localai-proxy"),
+		filepath.Join("tests", "e2e", "mock-backend", "localai-proxy"),
+		filepath.Join("..", "..", "tests", "e2e", "mock-backend", "localai-proxy"),
+	} {
+		if _, err := os.Stat(p); err == nil {
+			localAIProxyPath = p
+			break
+		}
+	}
+	if localAIProxyPath != "" {
+		Expect(os.Chmod(localAIProxyPath, 0755)).To(Succeed())
 	}
 
 	// Live PII NER tier. When PII_NER_MODEL_GGUF points at a downloaded
@@ -622,6 +776,8 @@ var _ = BeforeSuite(func() {
 	systemState, err := system.GetSystemState(systemOpts...)
 	Expect(err).ToNot(HaveOccurred())
 
+	setupDecisionFixtures()
+
 	// Create application
 	appCtx, appCancel = context.WithCancel(context.Background())
 
@@ -633,19 +789,42 @@ var _ = BeforeSuite(func() {
 		config.WithSystemState(systemState),
 		config.WithDebug(true),
 		config.WithGeneratedContentDir(generatedDir),
+		config.WithDataPath(filepath.Join(tmpDir, "data")), // a workspace needs a data path
+		// Mirrors the CLI boundary (core/cli/run.go): the failover prober
+		// resolves api_key_env upstream credentials through this lookup.
+		// Without it, remote failover targets configured with api_key_env
+		// (e.g. the cloud-proxy chain-remote spec) never pass liveness.
+		config.WithProxyAPIKeyEnvLookup(os.Getenv),
+		// Without accounts the chats offer the built-in bash, which asks the
+		// administrator before each command. The mock model calls the first
+		// tool it is offered, and bash sorts first, so every chat turn would
+		// wait for an answer that no spec gives. The bash specs run on their
+		// own server (core/http/routes).
+		config.WithChatsHostExec("off"),
 	)
 	Expect(err).ToNot(HaveOccurred())
 
 	// Register mock backend (always available for non-realtime tests).
 	localAIApp.ModelLoader().SetExternalBackend("mock-backend", mockBackendPath)
 	localAIApp.ModelLoader().SetExternalBackend("opus", mockBackendPath)
+	// The real S2S run (REALTIME_S2S_MODEL) must reach the real llama-cpp
+	// backend found under REALTIME_BACKENDS_PATH, so the mock only stands in
+	// for it when that run is off.
+	if os.Getenv("REALTIME_S2S_MODEL") == "" {
+		localAIApp.ModelLoader().SetExternalBackend("llama-cpp", mockBackendPath)
+	}
 	if cloudProxyPath != "" {
 		localAIApp.ModelLoader().SetExternalBackend("cloud-proxy", cloudProxyPath)
+	}
+	if localAIProxyPath != "" {
+		localAIApp.ModelLoader().SetExternalBackend("localai-proxy", localAIProxyPath)
 	}
 
 	// Create HTTP app
 	app, err = httpapi.API(localAIApp)
 	Expect(err).ToNot(HaveOccurred())
+
+	app.Use(observeDecisionUsage)
 
 	// Get free port
 	port, err := freeport.GetFreePort()
@@ -674,6 +853,8 @@ var _ = BeforeSuite(func() {
 })
 
 var _ = AfterSuite(func() {
+	stopFakeTelegram()
+	stopFakeSlack()
 	// Synchronous shutdown — the context-cancel goroutine in application.New
 	// runs the same cleanup asynchronously, which races test-binary exit and
 	// orphans spawned mock-backend children to init.

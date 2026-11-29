@@ -25,9 +25,16 @@ on:
         required: false
         default: '1'
         type: string
+# nosqlite and purego_utp: pkg/downloader needs them when cgo is on (see CONTRIBUTING.md, "Build tags").
+env:
+  GOFLAGS: -tags=nosqlite,purego_utp
+
 jobs:
   gallery-agent:
     if: github.repository == 'mudler/LocalAI'
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -38,7 +45,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.21'
+          go-version-file: go.mod
       - name: Proto Dependencies
         run: |
           # Install protoc
@@ -48,9 +55,17 @@ jobs:
           go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.34.2
           go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@1958fcbe2ca8bd93af633f11e97d44e567e945af
           PATH="$PATH:$HOME/go/bin" make protogen-go
+      - name: Create GitHub App token for PR commands
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ vars.UPDATE_BOT_APP_ID }}
+          private-key: ${{ secrets.UPDATE_BOT_PRIVATE_KEY }}
+          permission-pull-requests: write
+
       - name: Process gallery-agent PR commands
         env:
-          GH_TOKEN: ${{ secrets.UPDATE_BOT_TOKEN }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REPO: ${{ github.repository }}
           SEARCH: 'gallery agent in:title'
         run: |
@@ -131,19 +146,25 @@ jobs:
           MAX_MODELS: ${{ github.event.inputs.max_models || '1' }}
           EXTRA_SKIP_URLS: ${{ steps.open_prs.outputs.urls }}
         run: |
-          export GALLERY_INDEX_PATH=$PWD/gallery/index.yaml
+          # The agent reads and appends to the model library, the source.
+          export GALLERY_INDEX_PATH=$PWD/gallery/models/index.yaml
           go run ./.github/gallery-agent
+
+      - name: Regenerate the gallery copy from the library
+        # gallery/index.yaml is generated from the library; the model library
+        # check fails the PR when they disagree.
+        run: go run ./scripts/models/cmd/modelcatalog --library gallery/models/index.yaml --out gallery/index.yaml
 
       - name: Check for changes
         id: check_changes
         run: |
-          if git diff --quiet gallery/index.yaml; then
+          if git diff --quiet gallery/models/index.yaml gallery/index.yaml; then
             echo "changes=false" >> $GITHUB_OUTPUT
-            echo "No changes detected in gallery/index.yaml"
+            echo "No changes detected in the model library"
           else
             echo "changes=true" >> $GITHUB_OUTPUT
-            echo "Changes detected in gallery/index.yaml"
-            git diff gallery/index.yaml
+            echo "Changes detected in the model library"
+            git diff gallery/models/index.yaml gallery/index.yaml
           fi
 
       - name: Read gallery agent summary
@@ -169,12 +190,21 @@ jobs:
             echo "summary_exists=false" >> $GITHUB_OUTPUT
           fi
 
+      - name: Create GitHub App token
+        id: app-token-pr
+        if: steps.check_changes.outputs.changes == 'true'
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ vars.UPDATE_BOT_APP_ID }}
+          private-key: ${{ secrets.UPDATE_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Create Pull Request
         if: steps.check_changes.outputs.changes == 'true'
         uses: peter-evans/create-pull-request@v8
         with:
-          token: ${{ secrets.UPDATE_BOT_TOKEN }}
-          push-to-fork: ci-forks/LocalAI
+          token: ${{ steps.app-token-pr.outputs.token }}
           commit-message: 'chore(model gallery): :robot: add new models via gallery agent'
           title: 'chore(model gallery): :robot: add ${{ steps.read_summary.outputs.models_added || 0 }} new models via gallery agent'
           # Branch has to be unique so PRs are not overriding each other

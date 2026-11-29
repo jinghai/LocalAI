@@ -14,7 +14,7 @@ const (
 type Function struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
-	Strict      bool           `json:"strict"`
+	Strict      bool           `json:"strict,omitempty"`
 	Parameters  map[string]any `json:"parameters"`
 }
 type Functions []Function
@@ -87,6 +87,11 @@ func (f Functions) ToJSONStructure(name, args string) JSONFunctionStructure {
 		*/
 	}
 	return js
+}
+
+// ToJSONStructure converts functions using the configured property keys.
+func (c FunctionsConfig) ToJSONStructure(functions Functions) JSONFunctionStructure {
+	return functions.ToJSONStructure(c.FunctionNameKey, c.FunctionArgumentsKey)
 }
 
 // Select returns a list of functions containing the function with the given name

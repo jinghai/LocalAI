@@ -209,6 +209,36 @@ func (l *liveTurnState) drainEvents(audioSec float64) {
 			if ev.Final != nil && strings.TrimSpace(ev.Final.Text) != "" {
 				l.finalText = ev.Final.Text
 			}
+			// Speaker and sound events from a companion diarization/scene
+			// stream: forward each as its own event under the turn's item
+			// id, same as caption deltas. Text is empty — the event exists
+			// to carry the speaker/segment boundary, not transcript text.
+			if l.transport != nil && l.itemID != "" {
+				for _, seg := range ev.Speakers {
+					sendEvent(l.transport, types.ConversationItemInputAudioTranscriptionSegmentEvent{
+						ServerEventBase: types.ServerEventBase{EventID: "event_TODO"},
+						ItemID:          l.itemID,
+						ContentIndex:    0,
+						Speaker:         seg.Speaker,
+						SpeakerName:     seg.Name,
+						Start:           seg.Start,
+						End:             seg.End,
+					})
+				}
+				for _, sound := range ev.Sounds {
+					start, end := sound.Start, sound.End
+					sendEvent(l.transport, types.ConversationItemSoundDetectionEvent{
+						ServerEventBase: types.ServerEventBase{EventID: "event_TODO"},
+						ItemID:          l.itemID,
+						ContentIndex:    0,
+						Detections: []types.SoundDetectionTag{
+							{Label: sound.Label, Score: sound.Peak, Index: sound.Index},
+						},
+						Start: &start,
+						End:   &end,
+					})
+				}
+			}
 		default:
 			return
 		}
@@ -259,16 +289,32 @@ func (l *liveTurnState) commitTrigger(eouPending bool, speechEndSec float64) (tr
 // finishTurn finalizes the live stream (flushing the decode tail — the last
 // ~2 encoder frames of text only appear here), folds the terminal events in,
 // and returns the turn's transcript. Returns nil when the stream never
-// produced text (the VAD triggered on something the model heard nothing in).
+// produced text (the VAD triggered on something the model heard nothing in),
+// or when the stream ended before its final transcript: the commit then
+// transcribes the turn's audio instead.
 func (l *liveTurnState) finishTurn(audioSec float64) *liveUtterance {
 	if l.live == nil {
 		return nil
 	}
-	if err := l.live.Close(); err != nil {
-		xlog.Warn("semantic_vad: live transcription finalize failed", "error", err)
-	}
+	closeErr := l.live.Close()
 	l.live = nil
 	l.drainEvents(audioSec)
+
+	if closeErr != nil {
+		// The live decode did not cover all the audio fed to it: it fell
+		// behind real time and Close gave up on the backlog, or the stream
+		// broke. The deltas received so far are only the start of the turn
+		// (none at all when the backlog covered the whole turn), so taking
+		// them as the transcript silently drops the rest of what was said.
+		// The commit audio holds the whole turn: transcribe that instead.
+		xlog.Warn("semantic_vad: live transcript is incomplete; transcribing the turn's audio instead",
+			"item_id", l.itemID,
+			"audio_s", audioSec,
+			"live_text_chars", len(l.previewText()),
+			"error", closeErr)
+		l.resetTurn()
+		return nil
+	}
 
 	text := strings.TrimSpace(l.finalText)
 	if text == "" {
@@ -337,6 +383,16 @@ func turnDetectionActive(td *types.TurnDetectionUnion) bool {
 	return td != nil && (td.ServerVad != nil || td.SemanticVad != nil)
 }
 
+// defaultSessionTurnDetection is the turn detection a new session starts with.
+// A pipeline that names no VAD model has nothing to detect turns with, so the
+// client commits them (turn_detection none).
+func defaultSessionTurnDetection(cfg *config.ModelConfig) *types.TurnDetectionUnion {
+	if cfg == nil || cfg.Pipeline.VAD == "" {
+		return nil
+	}
+	return defaultTurnDetection(cfg)
+}
+
 // defaultTurnDetection seeds a new session's turn detection from the
 // pipeline's server-side default: semantic_vad pipelines start sessions in
 // semantic mode (clients can still override via session.update); everything
@@ -358,4 +414,20 @@ func defaultTurnDetection(cfg *config.ModelConfig) *types.TurnDetectionUnion {
 			CreateResponse:    true,
 		},
 	}
+}
+
+// interruptResponseEnabled treats omission as true while preserving an explicit
+// false. The session lock also makes updates visible to the VAD goroutine.
+func (s *Session) interruptResponseEnabled() bool {
+	sessionLock.Lock()
+	defer sessionLock.Unlock()
+	var enabled *bool
+	if td := s.TurnDetection; td != nil {
+		if td.ServerVad != nil {
+			enabled = td.ServerVad.InterruptResponse
+		} else if td.SemanticVad != nil {
+			enabled = td.SemanticVad.InterruptResponse
+		}
+	}
+	return enabled == nil || *enabled
 }

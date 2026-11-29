@@ -1,4 +1,5 @@
 import { test, expect } from './coverage-fixtures.js'
+import { installStudioAddons } from './studio-addon.js'
 
 function mockCapabilities(page, capabilities) {
   return page.route('**/api/models/capabilities', (route) => {
@@ -95,13 +96,15 @@ function makeToneWav(name, freq = 1000, seconds = 0.4, sampleRate = 16000) {
 
 test.describe('Audio Transform', () => {
   test.beforeEach(async ({ page }) => {
+    // Studio is an add-on: the page opens inside it.
+    await installStudioAddons(page, { ids: ['studio'] })
     await mockCapabilities(page, [
       { id: 'localvqe', capabilities: ['FLAG_AUDIO_TRANSFORM'] },
     ])
   })
 
   test('audio input has Upload + Record tabs', async ({ page }) => {
-    await page.goto('/app/transform')
+    await page.goto('/app/addons/studio/studio/transform')
     await expect(page.getByRole('button', { name: 'localvqe' })).toBeVisible({ timeout: 10_000 })
 
     // The Audio (required) input should expose both tabs.
@@ -111,7 +114,7 @@ test.describe('Audio Transform', () => {
   })
 
   test('echo-test button only appears once a reference is loaded', async ({ page }) => {
-    await page.goto('/app/transform')
+    await page.goto('/app/addons/studio/studio/transform')
     await expect(page.getByRole('button', { name: 'localvqe' })).toBeVisible({ timeout: 10_000 })
 
     // No reference yet → echo button hidden.
@@ -123,7 +126,7 @@ test.describe('Audio Transform', () => {
   })
 
   test('renders the AudioTransform page directly', async ({ page }) => {
-    await page.goto('/app/transform')
+    await page.goto('/app/addons/studio/studio/transform')
     await expect(page.getByRole('heading', { name: /Audio Transform/ })).toBeVisible({ timeout: 10_000 })
     await expect(page.getByRole('button', { name: 'localvqe' })).toBeVisible()
     // Audio (required) + Reference (optional) drop zones
@@ -134,7 +137,7 @@ test.describe('Audio Transform', () => {
   test('uploads an audio file, posts multipart, renders enhanced waveform', async ({ page }) => {
     const submitted = mockAudioTransform(page, 'enhanced.wav')
 
-    await page.goto('/app/transform')
+    await page.goto('/app/addons/studio/studio/transform')
     await expect(page.getByRole('button', { name: 'localvqe' })).toBeVisible({ timeout: 10_000 })
 
     // Upload mic file via the hidden file input under "Audio (required)".
@@ -143,6 +146,8 @@ test.describe('Audio Transform', () => {
     await expect(page.getByText('mic.wav')).toBeVisible()
 
     // Set a backend tuning param so the form posts params[noise_gate]=true.
+    // The key=value box lives in the Advanced fold.
+    await page.getByRole('button', { name: /Advanced parameters/ }).click()
     await page.locator('.textarea').fill('noise_gate=true')
 
     await page.getByRole('button', { name: /Transform/ }).last().click()
@@ -160,7 +165,7 @@ test.describe('Audio Transform', () => {
   test('reference file is forwarded as a multipart field when provided', async ({ page }) => {
     const submitted = mockAudioTransform(page)
 
-    await page.goto('/app/transform')
+    await page.goto('/app/addons/studio/studio/transform')
     await expect(page.getByRole('button', { name: 'localvqe' })).toBeVisible({ timeout: 10_000 })
 
     const inputs = page.locator('input[type="file"]')
@@ -180,7 +185,7 @@ test.describe('Audio Transform', () => {
   test('history entry appears after a successful transform and persists across navigation', async ({ page }) => {
     mockAudioTransform(page, 'enhanced.wav')
 
-    await page.goto('/app/transform')
+    await page.goto('/app/addons/studio/studio/transform')
     await expect(page.getByRole('button', { name: 'localvqe' })).toBeVisible({ timeout: 10_000 })
 
     await page.locator('input[type="file"]').first().setInputFiles(makeFakeWav('mic.wav'))
@@ -192,14 +197,14 @@ test.describe('Audio Transform', () => {
 
     // Persist across page reloads via localStorage.
     await page.waitForTimeout(600)
-    await page.goto('/app/transform')
+    await page.goto('/app/addons/studio/studio/transform')
     await expect(page.getByTestId('media-history-item')).toHaveCount(1)
   })
 
   test('renders an input spectrogram on upload and an output one after transform', async ({ page }) => {
     mockAudioTransform(page, 'enhanced.wav')
 
-    await page.goto('/app/transform')
+    await page.goto('/app/addons/studio/studio/transform')
     await expect(page.getByRole('button', { name: 'localvqe' })).toBeVisible({ timeout: 10_000 })
 
     // Choosing a clip should render its input spectrogram immediately — no
@@ -226,7 +231,7 @@ test.describe('Audio Transform', () => {
       })
     })
 
-    await page.goto('/app/transform')
+    await page.goto('/app/addons/studio/studio/transform')
     await expect(page.getByRole('button', { name: 'localvqe' })).toBeVisible({ timeout: 10_000 })
 
     await page.locator('input[type="file"]').first().setInputFiles(makeFakeWav('mic.wav'))

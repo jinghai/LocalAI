@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"fmt"
 	"sync"
 
 	grpc "github.com/mudler/LocalAI/pkg/grpc"
@@ -30,8 +31,20 @@ func newConnectionEvictingClient(inner grpc.Backend, modelID string, evict func(
 	}
 }
 
+// Unwrap returns the client that this one decorates, so that a caller can ask it
+// why a dial failed. See grpc.BackendUnwrapper.
+func (c *ConnectionEvictingClient) Unwrap() grpc.Backend { return c.Backend }
+
 func (c *ConnectionEvictingClient) checkErr(err error) {
 	if err != nil && isConnectionError(err) {
+		// A dial that failed in the transport says nothing about the backend. The
+		// eviction drops the local stub of the model, and a backend that could
+		// not be reached has not been shown to be gone.
+		if transportErr := grpc.TransportFailureOf(c.Backend); transportErr != nil {
+			xlog.Debug("Connection error during inference came from the transport; keeping the model",
+				"model", c.modelID, "error", transportErr)
+			return
+		}
 		c.once.Do(func() {
 			xlog.Warn("Connection error during inference, evicting model from cache",
 				"model", c.modelID, "error", err)
@@ -68,6 +81,12 @@ func (c *ConnectionEvictingClient) GenerateImage(ctx context.Context, in *pb.Gen
 
 func (c *ConnectionEvictingClient) GenerateVideo(ctx context.Context, in *pb.GenerateVideoRequest, opts ...ggrpc.CallOption) (*pb.Result, error) {
 	result, err := c.Backend.GenerateVideo(ctx, in, opts...)
+	c.checkErr(err)
+	return result, err
+}
+
+func (c *ConnectionEvictingClient) Animate3D(ctx context.Context, in *pb.Animate3DRequest, opts ...ggrpc.CallOption) (*pb.Result, error) {
+	result, err := c.Backend.Animate3D(ctx, in, opts...)
 	c.checkErr(err)
 	return result, err
 }
@@ -120,6 +139,12 @@ func (c *ConnectionEvictingClient) Depth(ctx context.Context, in *pb.DepthReques
 	return result, err
 }
 
+func (c *ConnectionEvictingClient) Forecast(ctx context.Context, in *pb.ForecastRequest, opts ...ggrpc.CallOption) (*pb.ForecastResponse, error) {
+	result, err := c.Backend.Forecast(ctx, in, opts...)
+	c.checkErr(err)
+	return result, err
+}
+
 func (c *ConnectionEvictingClient) Rerank(ctx context.Context, in *pb.RerankRequest, opts ...ggrpc.CallOption) (*pb.RerankResult, error) {
 	result, err := c.Backend.Rerank(ctx, in, opts...)
 	c.checkErr(err)
@@ -136,4 +161,14 @@ func (c *ConnectionEvictingClient) Score(ctx context.Context, in *pb.ScoreReques
 	result, err := c.Backend.Score(ctx, in, opts...)
 	c.checkErr(err)
 	return result, err
+}
+
+func (c *ConnectionEvictingClient) TTSLive(ctx context.Context, in *pb.TTSRequest, text <-chan string, send func([]byte) error) error {
+	live, ok := c.Backend.(grpc.TTSLiveBackend)
+	if !ok {
+		return fmt.Errorf("backend does not support incremental text TTS")
+	}
+	err := live.TTSLive(ctx, in, text, send)
+	c.checkErr(err)
+	return err
 }

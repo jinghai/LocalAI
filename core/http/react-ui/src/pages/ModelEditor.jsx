@@ -1,7 +1,9 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react'
 import { useParams, useNavigate, useOutletContext, useSearchParams, useLocation } from 'react-router-dom'
 import YAML from 'yaml'
+import { isUnsetContextSize } from '../utils/contextDefaults'
 import { modelsApi } from '../utils/api'
+import { waitForImportJob as waitForJob } from '../utils/importJob'
 import { apiUrl } from '../utils/basePath'
 import { useConfigMetadata } from '../hooks/useConfigMetadata'
 import { useVramEstimate } from '../hooks/useVramEstimate'
@@ -9,27 +11,29 @@ import LoadingSpinner from '../components/LoadingSpinner'
 import CodeEditor from '../components/CodeEditor'
 import FieldBrowser from '../components/FieldBrowser'
 import ConfigFieldRenderer from '../components/ConfigFieldRenderer'
+import ProxyVisionSwitch from '../components/ProxyVisionSwitch'
 import { FormContextProvider } from '../contexts/FormContext'
 import TemplateSelector from '../components/TemplateSelector'
+import { ModelFailoverStatus } from '../components/FailoverChainStatus'
+// eslint-disable-next-line no-unused-vars
+import PlacementSection from '../components/models/placement/PlacementSection'
+// eslint-disable-next-line no-unused-vars
+import EngineRuntimeSection from '../components/models/engine/EngineRuntimeSection'
+import { useEngineForBackend } from '../hooks/useEngineSettings'
+import { useAuth } from '../context/AuthContext'
 import MODEL_TEMPLATES from '../utils/modelTemplates'
 import { useTranslation } from 'react-i18next'
+import Icon from '../components/Icon'
+import { Button, EmptyState } from '../components/ui'
 
 const SECTION_ICONS = {
-  general: 'fa-cog', llm: 'fa-microchip', parameters: 'fa-sliders',
-  templates: 'fa-file-code', functions: 'fa-wrench', reasoning: 'fa-brain',
-  diffusers: 'fa-image', tts: 'fa-volume-up', pipeline: 'fa-code-branch',
-  grpc: 'fa-server', agent: 'fa-robot', mcp: 'fa-plug', router: 'fa-route', proxy: 'fa-cloud',
-  mitm: 'fa-user-secret', pii: 'fa-user-shield', other: 'fa-ellipsis-h',
+  general: 'settings', llm: 'cpu', parameters: 'sliders',
+  templates: 'file-code', functions: 'wrench', reasoning: 'brain',
+  diffusers: 'image', tts: 'volume', pipeline: 'git-branch',
+  grpc: 'server', agent: 'robot', mcp: 'plug', router: 'route', proxy: 'cloud',
+  mitm: 'user-secret', pii: 'user-shield', failover: 'shuffle', other: 'more',
 }
 
-const SECTION_COLORS = {
-  general: 'var(--color-primary)', llm: 'var(--color-accent)', parameters: 'var(--color-success)',
-  templates: 'var(--color-warning)', functions: 'var(--color-info, var(--color-primary))',
-  reasoning: 'var(--color-accent)', diffusers: 'var(--color-warning)', tts: 'var(--color-success)',
-  pipeline: 'var(--color-accent)', grpc: 'var(--color-text-muted)', agent: 'var(--color-primary)',
-  mcp: 'var(--color-accent)', router: 'var(--color-accent)', proxy: 'var(--color-info, var(--color-primary))',
-  mitm: 'var(--color-warning)', pii: 'var(--color-error)', other: 'var(--color-text-muted)',
-}
 
 // flattenConfig turns a parsed YAML config into a flat { 'a.b.c': value }
 // map keyed by the same dotted paths the field registry uses. leafPaths is
@@ -82,6 +86,7 @@ function defaultForType(uiType) {
 
 export default function ModelEditor() {
   const { t } = useTranslation('modelEditor')
+  const { t: tModels } = useTranslation('models')
   const { name } = useParams()
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
@@ -91,6 +96,7 @@ export default function ModelEditor() {
   const backState = location.state && location.state.from ? location.state : null
   const { addToast } = useOutletContext()
   const { sections, fields, loading: metaLoading, error: metaError } = useConfigMetadata()
+  const { isAdmin } = useAuth()
 
   // Registered schema leaf paths. flattenConfig stops recursing at these so
   // map-typed fields (e.g. pii_detection.entity_actions) bind as a whole
@@ -116,8 +122,21 @@ export default function ModelEditor() {
   const [saving, setSaving] = useState(false)
   const [activeSection, setActiveSection] = useState(null)
   const [tabSwitchWarning, setTabSwitchWarning] = useState(false)
+  // Keys the Placement section unset. A patch only merges what it is given, so
+  // an unset key has to be sent as null for the file to lose it.
+  const [clearedPaths, setClearedPaths] = useState(new Set())
+  // False while a Runtime tuning field holds text that does not validate.
+  const [runtimeValid, setRuntimeValid] = useState(true)
 
   const sectionRefs = useRef({})
+
+  // Stops the wait for a queued import when the editor unmounts. Created in
+  // the effect as well so a StrictMode remount gets a live controller.
+  const importAbortRef = useRef(new AbortController())
+  useEffect(() => {
+    importAbortRef.current = new AbortController()
+    return () => importAbortRef.current.abort()
+  }, [])
 
   const vramEstimate = useVramEstimate({
     model: name,
@@ -171,6 +190,11 @@ export default function ModelEditor() {
   useEffect(() => {
     if (loadedConfig === null) return
     const flat = flattenConfig(loadedConfig, leafPaths)
+    // A key the Placement section set back to Auto is stored as null, which
+    // means unset. It must not come back as a field with a value.
+    for (const key of ['gpu_layers', 'tensor_split', 'main_gpu', 'options']) {
+      if (flat[key] === null) delete flat[key]
+    }
     setValues(flat)
     setInitialValues(structuredClone(flat))
     setActiveFieldPaths(new Set(Object.keys(flat)))
@@ -261,13 +285,18 @@ export default function ModelEditor() {
   }, [isCreateMode, yamlText, savedYamlText])
 
   const isDirty = tab === 'interactive' ? interactiveDirty : yamlDirty
+  // Runtime tuning is drawn for a saved model whose backend an engine of the
+  // server serves (GET /api/engines?backend=).
+  const runtimeEngine = useEngineForBackend(values['backend'], !isCreateMode).engine
+  const showRuntime = !isCreateMode && Boolean(runtimeEngine)
+  const blockedByRuntime = tab === 'interactive' && showRuntime && !runtimeValid
 
   const vramAnnotation = useMemo(() => {
     if (isCreateMode) return null
     if (vramEstimate.loading) {
       return (
         <div className="text-meta mt-xs">
-          <i className="fas fa-spinner fa-spin icon-before" />
+          <Icon name="spinner" spin className="icon-before" />
           Estimating VRAM...
         </div>
       )
@@ -275,7 +304,7 @@ export default function ModelEditor() {
     if (vramEstimate.vramDisplay) {
       return (
         <div className="text-xs text-warning fw-medium mt-xs">
-          <i className="fas fa-memory icon-before" />
+          <Icon name="memory" className="icon-before" />
           ~{vramEstimate.vramDisplay} VRAM
         </div>
       )
@@ -283,13 +312,43 @@ export default function ModelEditor() {
     return null
   }, [isCreateMode, vramEstimate.loading, vramEstimate.vramDisplay])
 
+  // A queued import (config with remote assets) answers with a job id;
+  // the config file exists only once the job finishes, so creation must
+  // not navigate to the editor before that — and a download failure has
+  // to surface here instead of after a premature success toast. A
+  // response without a job id is a synchronous import: config written.
+  const waitForImportJob = async (result) => {
+    const jobId = result?.uuid || result?.ID
+    if (!jobId) return false
+    addToast('Import queued — downloading model assets…', 'info')
+    await waitForJob(jobId, {
+      getStatus: modelsApi.getJobStatus,
+      signal: importAbortRef.current.signal,
+    })
+    return true
+  }
+
   // Interactive save — uses PATCH (edit mode) or importConfig (create mode)
   const handleInteractiveSave = async () => {
     setSaving(true)
     try {
       const patchFlat = {}
       for (const path of activeFieldPaths) {
-        if (path in values) patchFlat[path] = values[path]
+        if (!(path in values)) continue
+        // The LLM template starts context_size at 0, a placeholder. Saved as a
+        // value it would pin the window instead of letting the server size it.
+        if (path === 'context_size' && isCreateMode && isUnsetContextSize(values[path])) continue
+        patchFlat[path] = values[path]
+      }
+      if (!isCreateMode) {
+        // Only a key the file had needs removing; one that was never there does not.
+        for (const path of clearedPaths) if (path in initialValues && !(path in patchFlat)) patchFlat[path] = null
+      }
+      if (patchFlat['router.classifier'] === 'decisions') {
+        const available = await modelsApi.listNativeCapabilities()
+        if (!available?.data?.some(m => m.id === patchFlat['router.classifier_model'] && m.capabilities?.includes('decisions'))) {
+          throw new Error('Select an eligible native Decisions classifier model')
+        }
       }
       const config = unflattenConfig(patchFlat)
 
@@ -297,7 +356,8 @@ export default function ModelEditor() {
         const modelName = values['name']
         if (!modelName?.trim()) { addToast('Model name is required', 'error'); setSaving(false); return }
         if (!/^[a-zA-Z0-9_.-]+$/.test(modelName.trim())) { addToast('Invalid model name — use only letters, numbers, hyphens, underscores, and dots', 'error'); setSaving(false); return }
-        await modelsApi.importConfig(JSON.stringify(config), 'application/json')
+        const result = await modelsApi.importConfig(JSON.stringify(config), 'application/json')
+        await waitForImportJob(result)
         addToast('Model created successfully', 'success')
         // replace: the transient create URL shouldn't sit in history, so
         // Back (browser or in-page) skips it and returns to the linking page.
@@ -305,6 +365,7 @@ export default function ModelEditor() {
       } else {
         await modelsApi.patchConfig(name, config)
         setInitialValues(structuredClone(values))
+        setClearedPaths(new Set())
         try {
           const data = await modelsApi.getEditConfig(name)
           const refreshedYaml = data?.config || ''
@@ -315,6 +376,7 @@ export default function ModelEditor() {
         addToast('Configuration saved', 'success')
       }
     } catch (err) {
+      if (err?.name === 'AbortError') return
       addToast(`Save failed: ${err.message}`, 'error')
     } finally {
       setSaving(false)
@@ -327,7 +389,8 @@ export default function ModelEditor() {
     try {
       if (isCreateMode) {
         // In create mode, import the YAML as a new config
-        await modelsApi.importConfig(yamlText, 'application/x-yaml')
+        const result = await modelsApi.importConfig(yamlText, 'application/x-yaml')
+        await waitForImportJob(result)
         addToast('Model created successfully', 'success')
         try {
           const parsed = YAML.parse(yamlText)
@@ -365,6 +428,7 @@ export default function ModelEditor() {
         }
       }
     } catch (err) {
+      if (err?.name === 'AbortError') return
       addToast(`Save failed: ${err.message}`, 'error')
     } finally {
       setSaving(false)
@@ -375,7 +439,9 @@ export default function ModelEditor() {
     if (!isCreateMode || tab !== 'yaml') return ''
     const patchFlat = {}
     for (const path of activeFieldPaths) {
-      if (path in values && values[path] !== '' && values[path] !== null) patchFlat[path] = values[path]
+      if (!(path in values) || values[path] === '' || values[path] === null) continue
+      if (path === 'context_size' && isUnsetContextSize(values[path])) continue
+      patchFlat[path] = values[path]
     }
     try {
       return YAML.stringify(unflattenConfig(patchFlat))
@@ -397,6 +463,13 @@ export default function ModelEditor() {
     }, 50)
   }
 
+  // A change to a field that may not be in the form yet, like known_usecases
+  // from the cloud-proxy vision switch.
+  const handleAddedFieldChange = (path, val) => {
+    setActiveFieldPaths(prev => (prev.has(path) ? prev : new Set(prev).add(path)))
+    handleFieldChange(path, val)
+  }
+
   const handleRemoveField = (path) => {
     setActiveFieldPaths(prev => {
       const next = new Set(prev)
@@ -406,7 +479,29 @@ export default function ModelEditor() {
   }
 
   const handleFieldChange = (path, val) => {
-    setValues(prev => ({ ...prev, [path]: val }))
+    setValues(prev => {
+      const next = { ...prev, [path]: val }
+      // A classifier change invalidates its dependent model, not a tuned threshold.
+      if (prev[path] !== val) {
+        for (const field of fields) {
+          if (field.autocomplete_by?.field === path) next[field.path] = ''
+        }
+      }
+      return next
+    })
+  }
+
+  // The Placement section sets a key or, with undefined, unsets it.
+  const handlePlacementChange = (path, val) => {
+    if (val === undefined) {
+      setActiveFieldPaths(prev => { const next = new Set(prev); next.delete(path); return next })
+      setValues(prev => { const next = { ...prev }; delete next[path]; return next })
+      setClearedPaths(prev => new Set(prev).add(path))
+      return
+    }
+    setActiveFieldPaths(prev => new Set(prev).add(path))
+    setClearedPaths(prev => { if (!prev.has(path)) return prev; const next = new Set(prev); next.delete(path); return next })
+    handleFieldChange(path, val)
   }
 
   const toggleSection = (id) => {
@@ -422,7 +517,13 @@ export default function ModelEditor() {
   const showTemplateSelector = isCreateMode && !selectedTemplate
 
   if (loading) return <div className="page page--medium loading-center"><LoadingSpinner size="lg" /></div>
-  if (metaError) return <div className="page page--medium"><div className="empty-state"><p className="empty-state-text">Failed to load config metadata: {metaError}</p></div></div>
+  if (metaError) {
+    return (
+      <div className="page page--medium">
+        <EmptyState variant="unavailable" body={`Failed to load config metadata: ${metaError}`} />
+      </div>
+    )
+  }
 
   const backPage = isCreateMode && selectedTemplate ? t('actions.templates')
     : backState ? backState.fromLabel
@@ -442,25 +543,35 @@ export default function ModelEditor() {
           </p>
         </div>
         <div className="hstack">
-          <button className="btn btn-secondary" onClick={() => {
+          <Button icon="arrow-left" onClick={() => {
             if (isCreateMode && selectedTemplate) { setSelectedTemplate(null); setValues({}); setActiveFieldPaths(new Set()) }
             else if (backState) navigate(backState.from)
             else navigate(isCreateMode ? '/app/models' : '/app/models?view=installed')
           }}>
-            <i className="fas fa-arrow-left" /> {t('actions.backTo', {page: backPage})}
-          </button>
+            {t('actions.backTo', {page: backPage})}
+          </Button>
+          {/* Adding a model from a file or a Hugging Face repository is the
+              import flow; it starts here as well as from the models list. */}
+          {showTemplateSelector && (
+            <Button icon="upload" data-testid="add-model-import" onClick={() => navigate('/app/import-model')}>
+              {tModels('actions.importModel')}
+            </Button>
+          )}
           {!showTemplateSelector && tab === 'interactive' && (
-            <button className={`btn ${isDirty ? 'btn-primary' : 'btn-secondary'}`} onClick={handleInteractiveSave} disabled={saving || !isDirty}>
-              {saving ? <><LoadingSpinner size="sm" /> {t('actions.saving')}</> : <><i className="fas fa-save" /> {isCreateMode ? t('actions.createModel') : (isDirty ? t('actions.saveChanges') : t('actions.saved'))}</>}
-            </button>
+            <Button variant={isDirty ? 'primary' : 'secondary'} icon="save" busy={saving} onClick={handleInteractiveSave} disabled={saving || !isDirty || blockedByRuntime} data-testid="editor-save">
+              {saving ? t('actions.saving') : (isCreateMode ? t('actions.createModel') : (isDirty ? t('actions.saveChanges') : t('actions.saved')))}
+            </Button>
           )}
           {!showTemplateSelector && tab === 'yaml' && (
-            <button className={`btn ${isDirty ? 'btn-primary' : 'btn-secondary'}`} onClick={handleYamlSave} disabled={saving || !isDirty}>
-              {saving ? <><LoadingSpinner size="sm" /> {t('actions.saving')}</> : <><i className="fas fa-save" /> {isCreateMode ? t('actions.createModel') : (isDirty ? t('actions.saveChanges') : t('actions.saved'))}</>}
-            </button>
+            <Button variant={isDirty ? 'primary' : 'secondary'} icon="save" busy={saving} onClick={handleYamlSave} disabled={saving || !isDirty} data-testid="editor-save">
+              {saving ? t('actions.saving') : (isCreateMode ? t('actions.createModel') : (isDirty ? t('actions.saveChanges') : t('actions.saved')))}
+            </Button>
           )}
         </div>
       </div>
+
+      {/* Live failover health; renders only when this model is a chain */}
+      {!isCreateMode && <ModelFailoverStatus name={name} addToast={addToast} />}
 
       {/* Template selector (create mode, step 1) */}
       {showTemplateSelector && <TemplateSelector onSelect={handleSelectTemplate} />}
@@ -483,7 +594,7 @@ export default function ModelEditor() {
                   }}
                   className={`me-tab${active ? ' me-tab--on' : ''}${blocked ? ' me-tab--blocked' : ''}`}
                 >
-                  <i className={`fas ${tb === 'interactive' ? 'fa-sliders' : 'fa-code'} icon-before`} />
+                  <Icon name={tb === 'interactive' ? 'sliders' : 'code'} className="icon-before" />
                   {tb === 'interactive' ? t('tabs.interactive') : t('tabs.yaml')}
                 </button>
               )
@@ -491,23 +602,21 @@ export default function ModelEditor() {
           </div>
           {tabSwitchWarning && isDirty && (
             <div className="me-warn">
-              <i className="fas fa-exclamation-triangle" />
+              <Icon name="warning" />
               <span>{t('actions.switchWarning')}</span>
-              <button
-                className="btn btn-secondary ml-auto pill-tiny"
-                onClick={() => {
+              <Button className="ml-auto" onClick={() => {
                   if (tab === 'yaml') {
                     setYamlText(savedYamlText)
                   } else {
                     setValues(structuredClone(initialValues))
                     setActiveFieldPaths(new Set(Object.keys(initialValues)))
+                    setClearedPaths(new Set())
                   }
                   setTabSwitchWarning(false)
                   setTab(tab === 'yaml' ? 'interactive' : 'yaml')
-                }}
-              >
+                }}>
                 {t('actions.discardAndSwitch')}
-              </button>
+              </Button>
             </div>
           )}
         </div>
@@ -538,7 +647,7 @@ export default function ModelEditor() {
             <div className="me-pad mb-md">
               <div className="card pad-md">
                 <label className="form-label fw-semibold">
-                  <i className="fas fa-tag icon-before text-primary" />
+                  <Icon name="tag" className="icon-before text-primary" />
                   {t('forms.modelName.label')}
                 </label>
                 <input
@@ -571,16 +680,33 @@ export default function ModelEditor() {
           <div className="set-layout">
             {/* Sidebar — sticks to the top of the viewport as the body scrolls. */}
             <nav className="set-rail">
+              {!isCreateMode && (
+                <button
+                  onClick={() => scrollTo('placement')}
+                  className={`set-rail__item${activeSection === 'placement' ? ' set-rail__item--on' : ''}`}
+                  data-testid="rail-placement"
+                >
+                  <Icon name="cpu" className="set-rail__icon" />
+                  {tModels('placement.title')}
+                </button>
+              )}
+              {showRuntime && (
+                <button
+                  onClick={() => scrollTo('runtime')}
+                  className={`set-rail__item${activeSection === 'runtime' ? ' set-rail__item--on' : ''}`}
+                  data-testid="rail-runtime"
+                >
+                  <Icon name="gauge" className="set-rail__icon" />
+                  {t('engineSettings.title')}
+                </button>
+              )}
               {activeSections.map(s => (
                 <button
                   key={s.id}
                   onClick={() => scrollTo(s.id)}
                   className={`set-rail__item${activeSection === s.id ? ' set-rail__item--on' : ''}`}
                 >
-                  <i
-                    className={`fas ${SECTION_ICONS[s.id] || 'fa-cog'} set-rail__icon`}
-                    style={activeSection === s.id ? { color: SECTION_COLORS[s.id] || 'var(--color-primary)' } : undefined}
-                  />
+                  <Icon name={SECTION_ICONS[s.id] || 'settings'} className="set-rail__icon" />
                   {s.label}
                   <span className="ml-auto text-meta">
                     {fieldsBySection[s.id]?.length || 0}
@@ -598,14 +724,55 @@ export default function ModelEditor() {
             <div
               className="me-body"
             >
-              {activeSections.length === 0 && (
-                <div className="card loading-center text-center">
-                  <i className="fas fa-sliders icon-xl text-muted mb-md" />
-                  <h3 className="mb-sm">{t('forms.empty.title')}</h3>
-                  <p className="text-base text-secondary">
-                    {t('forms.empty.text')}
-                  </p>
+              {!isCreateMode && (
+                <div ref={el => { sectionRefs.current.placement = el }} className="mb-xl">
+                  <div className="card pad-md" data-testid="editor-placement">
+                    <PlacementSection
+                      model={name}
+                      values={{
+                        gpu_layers: values['gpu_layers'],
+                        tensor_split: values['tensor_split'],
+                        main_gpu: values['main_gpu'],
+                        context_size: values['context_size'],
+                        options: values['options'],
+                        backend: values['backend'],
+                      }}
+                      onChange={handlePlacementChange}
+                    />
+                  </div>
                 </div>
+              )}
+
+              {showRuntime && (
+                <div ref={el => { sectionRefs.current.runtime = el }} className="mb-xl">
+                  <div className="card pad-md" data-testid="editor-runtime">
+                    <EngineRuntimeSection
+                      engine={runtimeEngine}
+                      model={name}
+                      values={values}
+                      onChange={handlePlacementChange}
+                      readOnly={!isAdmin}
+                      onValidity={setRuntimeValid}
+                      onOpenYaml={() => {
+                        if (isDirty) { setTabSwitchWarning(true); return }
+                        setTab('yaml')
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {activeSections.length === 0 && (
+                // .loading-center is a flex row, which set the icon, the title and
+                // the text side by side with no gap; this is a stacked empty state.
+                <EmptyState
+                  variant="first-run"
+                  icon="sliders"
+                  title={t('forms.empty.title')}
+                  level={3}
+                  body={t('forms.empty.text')}
+                  testId="editor-no-fields"
+                />
               )}
 
               {activeSections.map(s => {
@@ -617,9 +784,8 @@ export default function ModelEditor() {
                       onClick={() => toggleSection(s.id)}
                       className={`me-section-head${isCollapsed ? ' me-section-head--collapsed' : ''}`}
                     >
-                      <i className={`fas ${isCollapsed ? 'fa-chevron-right' : 'fa-chevron-down'} me-chevron`} />
-                      <i className={`fas ${SECTION_ICONS[s.id] || 'fa-cog'}`}
-                        style={{ color: SECTION_COLORS[s.id] || 'var(--color-primary)' }} />
+                      <Icon name={isCollapsed ? 'chevron-right' : 'chevron-down'} className="me-chevron" />
+                      <Icon name={SECTION_ICONS[s.id] || 'settings'} className="me-section-icon" />
                       {s.label}
                       <span className="text-xs fw-normal text-muted">
                         ({sectionFields.length})
@@ -637,6 +803,9 @@ export default function ModelEditor() {
                             annotation={field.path === 'context_size' ? vramAnnotation : undefined}
                           />
                         ))}
+                        {s.id === 'proxy' && values.backend === 'cloud-proxy' && values['proxy.mode'] !== 'translate' && (
+                          <ProxyVisionSwitch usecases={values.known_usecases} onChange={v => handleAddedFieldChange('known_usecases', v)} />
+                        )}
                       </div>
                     )}
                   </div>

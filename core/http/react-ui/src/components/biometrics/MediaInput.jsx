@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { useMediaCapture } from '../../hooks/useMediaCapture'
 import { fileToBase64 } from '../../utils/api'
+import Icon from '../Icon'
+import { Button, TabPanel, Tabs } from '../ui'
 
 // MediaInput — one control, three ways to supply a sample.
 // mode: 'image' | 'audio'. onChange receives null | { base64, dataUrl, mime, source }.
@@ -14,7 +16,7 @@ function UnsupportedNotice({ mode }) {
   if (!isSecure) {
     return (
       <div className="biometrics-mediainput__notice">
-        <i className="fas fa-lock" aria-hidden="true" />
+        <Icon name="lock" />
         <div>
           <strong>{thing} needs a secure origin</strong>
           <p>
@@ -29,7 +31,7 @@ function UnsupportedNotice({ mode }) {
   }
   return (
     <div className="biometrics-mediainput__notice">
-      <i className="fas fa-circle-info" aria-hidden="true" />
+      <Icon name="info" />
       <div>
         <strong>Live {thing} not available</strong>
         <p>
@@ -133,22 +135,21 @@ export default function MediaInput({ mode, label, value, onChange, onError, maxB
     >
       {label && <label className="form-label" htmlFor={inputId}>{label}</label>}
 
-      <div className="biometrics-mediainput__tabs" role="tablist" aria-label={`${label || 'Media'} source`}>
-        <button type="button" role="tab" aria-selected={tab === 'file'}
-          className={`biometrics-mediainput__tab ${tab === 'file' ? 'active' : ''}`}
-          onClick={() => setTab('file')}>
-          <i className="fas fa-upload" aria-hidden="true" /> Upload
-        </button>
-        <button type="button" role="tab" aria-selected={tab === 'live'}
-          className={`biometrics-mediainput__tab ${tab === 'live' ? 'active' : ''}`}
-          onClick={() => setTab('live')}>
-          <i className={`fas ${mode === 'image' ? 'fa-camera' : 'fa-microphone'}`} aria-hidden="true" />
-          {mode === 'image' ? ' Webcam' : ' Record'}
-        </button>
-      </div>
+      <Tabs
+        variant="pill"
+        className="biometrics-mediainput__tabs"
+        label={`${label || 'Media'} source`}
+        idPrefix={`${idPrefix}-${mode}-src`}
+        value={tab}
+        onChange={setTab}
+        items={[
+          { id: 'file', label: 'Upload', icon: 'upload' },
+          { id: 'live', label: mode === 'image' ? 'Webcam' : 'Record', icon: mode === 'image' ? 'camera' : 'mic' },
+        ]}
+      />
 
       {tab === 'file' && (
-        <div className="biometrics-mediainput__body">
+        <TabPanel idPrefix={`${idPrefix}-${mode}-src`} value="file" flush className="biometrics-mediainput__body">
           <input
             ref={fileRef}
             id={inputId}
@@ -158,50 +159,48 @@ export default function MediaInput({ mode, label, value, onChange, onError, maxB
             onChange={handleFile}
           />
           {mode === 'image' && (
-            <p className="form-hint"><i className="fas fa-clipboard" aria-hidden="true" /> Paste an image from the clipboard</p>
+            <p className="form-hint"><Icon name="clipboard" /> Paste an image from the clipboard</p>
           )}
-        </div>
+        </TabPanel>
       )}
 
       {tab === 'live' && (
-        <div className="biometrics-mediainput__body">
+        <TabPanel idPrefix={`${idPrefix}-${mode}-src`} value="live" flush className="biometrics-mediainput__body">
           {!cap.supported && <UnsupportedNotice mode={mode} />}
           {cap.supported && !cap.active && (
-            <button type="button" className="btn btn-secondary btn-full" onClick={cap.start}>
-              <i className={`fas ${mode === 'image' ? 'fa-camera' : 'fa-microphone'}`} aria-hidden="true" />
-              {mode === 'image' ? ' Start webcam' : ' Enable microphone'}
-            </button>
+            <Button className="biometrics-mediainput__start" icon={mode === 'image' ? 'camera' : 'mic'} onClick={cap.start}>
+              {mode === 'image' ? 'Start webcam' : 'Enable microphone'}
+            </Button>
           )}
           {cap.active && mode === 'image' && (
             <div className="biometrics-mediainput__live">
               <video ref={cap.videoRef} autoPlay muted playsInline className="biometrics-mediainput__video" />
               <div className="biometrics-mediainput__controls">
-                <button type="button" className="btn btn-primary" onClick={handleSnap}>
-                  <i className="fas fa-circle-dot" aria-hidden="true" /> Capture
-                </button>
-                <button type="button" className="btn btn-secondary" onClick={cap.stop}>Stop</button>
+                <Button variant="primary" icon="circle-dot" onClick={handleSnap}>
+                  Capture
+                </Button>
+                <Button onClick={cap.stop}>Stop</Button>
               </div>
             </div>
           )}
           {cap.active && mode === 'audio' && (
             <div className="biometrics-mediainput__live">
               <div className={`biometrics-mediainput__meter ${cap.recording ? 'recording' : ''}`}>
-                <i className="fas fa-microphone" aria-hidden="true" />
+                <Icon name="mic" />
                 <span>{cap.recording ? `Recording… ${cap.elapsed.toFixed(1)}s` : 'Microphone ready'}</span>
               </div>
               <div className="biometrics-mediainput__controls">
-                <button type="button" className={`btn ${cap.recording ? 'btn-secondary' : 'btn-primary'}`} onClick={handleRecordToggle}>
-                  <i className={`fas ${cap.recording ? 'fa-stop' : 'fa-circle'}`} aria-hidden="true" />
-                  {cap.recording ? ' Stop' : ' Record'}
-                </button>
-                <button type="button" className="btn btn-secondary" onClick={cap.stop} disabled={cap.recording}>Close</button>
+                <Button variant={cap.recording ? 'secondary' : 'primary'} icon={cap.recording ? 'stop' : 'circle'} onClick={handleRecordToggle}>
+                  {cap.recording ? 'Stop' : 'Record'}
+                </Button>
+                <Button onClick={cap.stop} disabled={cap.recording}>Close</Button>
               </div>
             </div>
           )}
           {cap.error && (
             <p className="biometrics-mediainput__error" role="alert">{cap.error}</p>
           )}
-        </div>
+        </TabPanel>
       )}
 
       {value && (
@@ -211,11 +210,11 @@ export default function MediaInput({ mode, label, value, onChange, onError, maxB
             : <audio controls src={value.dataUrl} />}
           <div className="biometrics-mediainput__preview-meta">
             <span className="biometrics-mediainput__source-pill">
-              <i className={`fas ${value.source === 'live' ? (mode === 'image' ? 'fa-camera' : 'fa-microphone') : value.source === 'paste' ? 'fa-clipboard' : 'fa-file'}`} aria-hidden="true" />
+              <Icon name={value.source === 'live' ? mode === 'image' ? 'camera' : 'mic' : value.source === 'paste' ? 'clipboard' : 'file'} />
               {value.source === 'live' ? ' Captured' : value.source === 'paste' ? ' Pasted image' : ` ${value.name || 'Uploaded'}`}
             </span>
             <button type="button" className="biometrics-mediainput__clear" onClick={clear} aria-label="Remove sample">
-              <i className="fas fa-xmark" aria-hidden="true" />
+              <Icon name="close" />
             </button>
           </div>
         </div>

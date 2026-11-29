@@ -2,8 +2,13 @@ package nodes
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -11,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/mudler/LocalAI/core/services/advisorylock"
 	"github.com/mudler/LocalAI/pkg/system"
+	"github.com/mudler/LocalAI/pkg/utils"
 	"github.com/mudler/LocalAI/pkg/vrambudget"
 	"github.com/mudler/xlog"
 	"gorm.io/gorm"
@@ -21,13 +27,42 @@ import (
 // Workers are generic — they don't have a fixed backend type.
 // The SmartRouter dynamically installs backends via NATS backend.install events.
 type BackendNode struct {
-	ID            string `gorm:"primaryKey;size:36" json:"id"`
-	Name          string `gorm:"uniqueIndex;size:255" json:"name"`
-	NodeType      string `gorm:"size:32;default:backend" json:"node_type"`    // backend, agent
-	Address       string `gorm:"size:255" json:"address"`                     // host:port for gRPC
-	HTTPAddress   string `gorm:"size:255" json:"http_address"`                // host:port for HTTP file transfer
-	Status        string `gorm:"size:32;default:registering" json:"status"`   // registering, healthy, unhealthy, draining, pending
-	TokenHash     string `gorm:"size:64" json:"-"`                            // SHA-256 of registration token
+	// WorkerIncarnation identifies the worker process that last reported. A new
+	// value is proof that every load operation of the previous process ended.
+	WorkerIncarnation string `gorm:"size:36" json:"worker_incarnation,omitempty"`
+	ID                string `gorm:"primaryKey;size:36" json:"id"`
+	Name              string `gorm:"uniqueIndex;size:255" json:"name"`
+	NodeType          string `gorm:"size:32;default:backend" json:"node_type"`  // backend, agent
+	Address           string `gorm:"size:255" json:"address"`                   // host:port for gRPC
+	HTTPAddress       string `gorm:"size:255" json:"http_address"`              // host:port for HTTP file transfer
+	Status            string `gorm:"size:32;default:registering" json:"status"` // registering, healthy, unhealthy, draining, pending
+	TokenHash         string `gorm:"size:64" json:"-"`                          // SHA-256 of registration token
+	// TunnelTokenHash is the SHA-256 of the own credential of this node for the
+	// tunnel: the token that it presents at GET /api/cluster/connect. It is not
+	// the registration token. Registration mints a new random secret for each
+	// node, returns it once and stores only this hash, so a registration token
+	// that leaked does not open a tunnel for every node whose ID can be read.
+	//
+	// Empty means that no tunnel credential was minted for the node. A node that
+	// registered before the column existed looks like this, and it cannot open a
+	// tunnel until it registers again. The column cannot be filled in, because
+	// the secret exists only in the response that minted it.
+	TunnelTokenHash string `gorm:"size:64" json:"-"`
+	// NodeTokenHash is the SHA-256 of the own credential of this node for the
+	// self-service routes (heartbeat, drain, resume, deregister, its models, its
+	// split report) and for registering again. Registration with a join token or
+	// with the registration token mints it, returns the secret once and stores
+	// only this hash. The registration token itself opens none of those routes.
+	// Empty means that the node holds no credential yet: it registered before the
+	// column existed, and it must register again.
+	NodeTokenHash string `gorm:"size:64" json:"-"`
+	// JoinTokenID names the join token that the node registered with, or is empty
+	// for a node that registered another way. It is not a secret.
+	JoinTokenID string `gorm:"size:32" json:"join_token_id,omitempty"`
+	// JoinRoutes are the connections that the join token allowed (nats,
+	// websocket), comma separated. Empty means any. A registration of the node
+	// with its own credential may ask for those routes only.
+	JoinRoutes    string `gorm:"size:64" json:"join_routes,omitempty"`
 	TotalVRAM     uint64 `gorm:"column:total_vram" json:"total_vram"`         // Total GPU VRAM in bytes
 	AvailableVRAM uint64 `gorm:"column:available_vram" json:"available_vram"` // Available GPU VRAM in bytes
 	// ReservedVRAM is a soft, in-tick reservation deducted by the scheduler when
@@ -35,9 +70,12 @@ type BackendNode struct {
 	// heartbeat (the worker is the source of truth for actual free VRAM); the
 	// reservation is only here to keep two scheduling decisions within the
 	// same heartbeat window from over-committing the same node.
-	ReservedVRAM uint64 `gorm:"column:reserved_vram;default:0" json:"reserved_vram"`
-	TotalRAM     uint64 `gorm:"column:total_ram" json:"total_ram"`         // Total system RAM in bytes (fallback when no GPU)
-	AvailableRAM uint64 `gorm:"column:available_ram" json:"available_ram"` // Available system RAM in bytes
+	ReservedVRAM    uint64  `gorm:"column:reserved_vram;default:0" json:"reserved_vram"`
+	TotalRAM        uint64  `gorm:"column:total_ram" json:"total_ram"`         // Total system RAM in bytes (fallback when no GPU)
+	AvailableRAM    uint64  `gorm:"column:available_ram" json:"available_ram"` // Available system RAM in bytes
+	CPULogicalCores uint64  `gorm:"column:cpu_logical_cores;default:0" json:"cpu_logical_cores"`
+	CPUUsagePercent float64 `gorm:"column:cpu_usage_percent;default:0" json:"cpu_usage_percent"`
+	CPULoad1        float64 `gorm:"column:cpu_load_1;default:0" json:"cpu_load_1"`
 	// TotalDisk / AvailableDisk describe the filesystem that BACKS THE WORKER'S
 	// MODELS DIRECTORY, not the root filesystem: staged weights are written
 	// there, so that is the only mount whose free space decides whether a
@@ -84,12 +122,65 @@ type BackendNode struct {
 	// VRAMBudgetManuallySet marks the budget as a UI-set admin override so the
 	// worker's re-registration value does not clobber it (mirrors
 	// MaxReplicasPerModelManuallySet).
-	VRAMBudgetManuallySet bool      `gorm:"column:vram_budget_manually_set;default:false" json:"vram_budget_manually_set"`
-	APIKeyID              string    `gorm:"size:36" json:"-"` // auto-provisioned API key ID (for cleanup)
-	AuthUserID            string    `gorm:"size:36" json:"-"` // auto-provisioned user ID (for cleanup)
-	LastHeartbeat         time.Time `gorm:"column:last_heartbeat" json:"last_heartbeat"`
-	CreatedAt             time.Time `json:"created_at"`
-	UpdatedAt             time.Time `json:"updated_at"`
+	VRAMBudgetManuallySet bool `gorm:"column:vram_budget_manually_set;default:false" json:"vram_budget_manually_set"`
+	// LimitsWorker are the memory settings the worker's env set (NodeLimits
+	// as JSON), stored at registration. LimitsOverride are the ones an admin
+	// set for this node, sticky across worker restarts. See node_limits.go.
+	LimitsWorker   string `gorm:"column:limits_worker;type:text" json:"limits_worker,omitempty"`
+	LimitsOverride string `gorm:"column:limits_override;type:text" json:"limits_override,omitempty"`
+	// UnifiedMemory is reported by a worker whose GPU shares the system
+	// memory (for example a GB10 or Apple silicon).
+	UnifiedMemory bool `gorm:"column:unified_memory;default:false" json:"unified_memory,omitempty"`
+	// HeadroomVRAM is the GPU memory the memory reclaimer of this node keeps
+	// free when a model is placed: (1 - threshold) of its memory while the
+	// reclaimer is on, else 0. Refreshed on each heartbeat; the placement
+	// queries subtract it from the free VRAM.
+	HeadroomVRAM uint64 `gorm:"column:headroom_vram;default:0" json:"headroom_vram,omitempty"`
+	// Version is the LocalAI build version reported by the worker at
+	// registration. Empty for workers registered before this field existed.
+	Version string `gorm:"column:version;size:64" json:"version,omitempty"`
+	// Commit is the git commit hash the worker binary was built from.
+	Commit string `gorm:"column:commit;size:64" json:"commit,omitempty"`
+	// Attached lists the routes ("nats", "tunnel") that the worker reported it
+	// holds and is connected on, separated by commas. nodes.RoutesOf reads it.
+	Attached string `gorm:"column:attached;size:64" json:"attached,omitempty"`
+	// Follow lists the routes the operator gave the worker, separated by commas,
+	// and FollowError is why some of them are not held, in the words of the
+	// worker. A node that never sent a heartbeat has neither.
+	Follow      string `gorm:"column:follow;size:64" json:"follow,omitempty"`
+	FollowError string `gorm:"column:follow_error;size:255" json:"follow_error,omitempty"`
+	// SplitServer is set when the node is a split server: it may serve
+	// model-split workers (llama.cpp RPC and MLX helpers). A worker becomes
+	// one only by a choice of its operator (the worker's --split-server flag,
+	// sent at registration) or of the admin (the Nodes page, REST or MCP).
+	// Only a split server runs the P2P host for split workers, accepts them
+	// and is admitted on the relays for them.
+	SplitServer bool `gorm:"column:split_server;default:false" json:"split_server"`
+	// SplitServerManuallySet marks SplitServer as the admin's choice, which a
+	// re-registration does not overwrite (see MaxReplicasPerModelManuallySet).
+	SplitServerManuallySet bool `gorm:"column:split_server_manually_set;default:false" json:"split_server_manually_set,omitempty"`
+	// PeerID is the P2P peer ID of a worker that joined with a worker invite.
+	// The node is pinned to it: registration, the node routes and the tunnel
+	// accept such a node only from that peer, over P2P. Empty for a node that
+	// registers with the registration token.
+	PeerID string `gorm:"column:peer_id;size:64;index" json:"peer_id,omitempty"`
+	// TunnelTransport is how the tunnel of the worker reaches a frontend, as
+	// the worker reported it: "websocket" or "p2p". Empty when the worker holds
+	// no tunnel or does not report it. TunnelPath is the path of a P2P tunnel
+	// (direct, hole_punched or relayed), and TunnelLimited says that the relay
+	// of that path limits its data or its time.
+	TunnelTransport string    `gorm:"column:tunnel_transport;size:16" json:"tunnel_transport,omitempty"`
+	TunnelPath      string    `gorm:"column:tunnel_path;size:16" json:"tunnel_path,omitempty"`
+	TunnelLimited   bool      `gorm:"column:tunnel_limited;default:false" json:"tunnel_limited,omitempty"`
+	APIKeyID        string    `gorm:"size:36" json:"-"` // auto-provisioned API key ID (for cleanup)
+	AuthUserID      string    `gorm:"size:36" json:"-"` // auto-provisioned user ID (for cleanup)
+	LastHeartbeat   time.Time `gorm:"column:last_heartbeat" json:"last_heartbeat"`
+	// DrainDeadline is set while the node drains: the time at which the
+	// replicas still on it are removed even if no replacement is loaded yet.
+	// Nil when the node does not drain, or drains at once (see DrainNode).
+	DrainDeadline *time.Time `gorm:"column:drain_deadline" json:"drain_deadline,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
 }
 
 const (
@@ -107,6 +198,9 @@ const (
 	ColTotalVRAM           = "total_vram"
 	ColReservedVRAM        = "reserved_vram"
 	ColAvailableRAM        = "available_ram"
+	ColCPULogicalCores     = "cpu_logical_cores"
+	ColCPUUsagePercent     = "cpu_usage_percent"
+	ColCPULoad1            = "cpu_load_1"
 	ColTotalDisk           = "total_disk"
 	ColAvailableDisk       = "available_disk"
 	ColGPUVendor           = "gpu_vendor"
@@ -115,6 +209,21 @@ const (
 	ColMaxReplicasPerModel = "max_replicas_per_model"
 	ColVRAMBudget          = "vram_budget"
 	ColVRAMBudgetBytes     = "vram_budget_bytes"
+	ColLimitsWorker        = "limits_worker"
+	ColLimitsOverride      = "limits_override"
+	ColHeadroomVRAM        = "headroom_vram"
+)
+
+var (
+	// ErrNodeNotFound reports that a lifecycle transition targeted a missing node.
+	ErrNodeNotFound = gorm.ErrRecordNotFound
+	// ErrNodeStatusConflict reports that a node exists but no longer has the
+	// status required by a conditional lifecycle transition.
+	ErrNodeStatusConflict = errors.New("node status conflict")
+	// ErrNodePinned reports a registration under the name of a node that
+	// belongs to another P2P peer, or that belongs to the registration token
+	// while the caller is a P2P worker (or the other way round).
+	ErrNodePinned = errors.New("the node name belongs to another worker")
 )
 
 // NodeModel tracks which models are loaded on which nodes.
@@ -140,8 +249,14 @@ type NodeModel struct {
 	CleanupError         string     `gorm:"column:cleanup_error;type:text" json:"cleanup_error,omitempty"`
 	CleanupAttempts      int        `gorm:"column:cleanup_attempts;default:0" json:"cleanup_attempts,omitempty"`
 	CleanupNextRetryAt   *time.Time `gorm:"column:cleanup_next_retry_at" json:"cleanup_next_retry_at,omitempty"`
-	CreatedAt            time.Time  `json:"created_at"`
-	UpdatedAt            time.Time  `json:"updated_at"`
+	// LoadGeneration names the load attempt that created this replica row. A row
+	// still staging or loading whose attempt no longer has a job is abandoned.
+	LoadGeneration string `gorm:"column:load_generation;size:36;not null;default:''" json:"-"`
+	// SizeBytes is the memory estimate the replica was placed with, for the
+	// largest-first eviction order (size_aware_eviction). 0 when unknown.
+	SizeBytes uint64    `gorm:"column:size_bytes;default:0" json:"size_bytes,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 // ModelLoadInfo is per-model load metadata kept independently of NodeModel rows
@@ -210,10 +325,15 @@ type ModelSchedulingConfig struct {
 	// Prefix-cache-aware routing (epic #10063). RoutePolicy "" means inherit
 	// the cluster-wide default. Thresholds are per-model overrides; 0 means
 	// inherit the global default.
-	RoutePolicy         string  `gorm:"column:route_policy;size:32" json:"route_policy,omitempty"`
-	BalanceAbsThreshold int     `gorm:"column:balance_abs_threshold;default:0" json:"balance_abs_threshold,omitempty"`
-	BalanceRelThreshold float64 `gorm:"column:balance_rel_threshold;default:0" json:"balance_rel_threshold,omitempty"`
-	MinPrefixMatch      float64 `gorm:"column:min_prefix_match;default:0" json:"min_prefix_match,omitempty"`
+	RoutePolicy         string             `gorm:"column:route_policy;size:32" json:"route_policy,omitempty"`
+	BalanceAbsThreshold int                `gorm:"column:balance_abs_threshold;default:0" json:"balance_abs_threshold,omitempty"`
+	BalanceRelThreshold float64            `gorm:"column:balance_rel_threshold;default:0" json:"balance_rel_threshold,omitempty"`
+	MinPrefixMatch      float64            `gorm:"column:min_prefix_match;default:0" json:"min_prefix_match,omitempty"`
+	ScorerWeights       map[string]float64 `gorm:"column:routing_scorer_weights;serializer:json" json:"scorer_weights,omitempty"`
+	// UpgradeStrategy is how an upgrade of the model replaces its running
+	// replicas (UpgradeStrategyStopAndStart, UpgradeStrategyCanary). Empty
+	// means stop and start.
+	UpgradeStrategy string `gorm:"column:upgrade_strategy;size:32" json:"upgrade_strategy,omitempty"`
 	// UnsatisfiableUntil is set by the reconciler when no candidate node has
 	// free capacity for this model; while in the future, the reconciler skips
 	// scale-up attempts for this model. Cleared on cluster events that could
@@ -254,6 +374,37 @@ type ModelSchedulingConfig struct {
 	Shadowed bool `gorm:"-" json:"shadowed,omitempty"`
 }
 
+// The upgrade strategies of a model in a cluster.
+const (
+	// UpgradeStrategyStopAndStart stops every replica, switches the files and
+	// the config, and loads the new version as the load check. It is the
+	// default, and the only strategy a standalone server has.
+	UpgradeStrategyStopAndStart = "stop_and_start"
+	// UpgradeStrategyCanary loads one replica of the new version next to the
+	// old ones and replaces the others after its check. It is accepted and
+	// stored, but not available yet: an upgrade stops and starts.
+	UpgradeStrategyCanary = "canary"
+)
+
+// ValidUpgradeStrategy reports whether s is a strategy a rule may store. The
+// empty string means the default.
+func ValidUpgradeStrategy(s string) bool {
+	switch s {
+	case "", UpgradeStrategyStopAndStart, UpgradeStrategyCanary:
+		return true
+	}
+	return false
+}
+
+// EffectiveUpgradeStrategy is the strategy the rule asks for, with the
+// default for an empty value.
+func (c ModelSchedulingConfig) EffectiveUpgradeStrategy() string {
+	if c.UpgradeStrategy == "" {
+		return UpgradeStrategyStopAndStart
+	}
+	return c.UpgradeStrategy
+}
+
 // Target returns the model this rule governs. It falls back to ModelName when
 // the rule was built by hand rather than read through the registry, so a rule
 // that was never alias-resolved still governs itself.
@@ -270,6 +421,26 @@ type NodeWithExtras struct {
 	ModelCount    int               `json:"model_count"`
 	InFlightCount int               `json:"in_flight_count"`
 	Labels        map[string]string `json:"labels,omitempty"`
+	// LoadHistory holds the node's recent load readings in percent, oldest
+	// first: VRAM use on a node with a GPU, CPU use otherwise. It lives in
+	// memory only and is absent for a worker that has not reported yet.
+	LoadHistory []float64 `json:"load_history,omitempty"`
+	// RouteState says, for each route of the node (the heartbeat, NATS, the
+	// tunnel), if it is live: what the health monitor judges the node by. The
+	// registry does not fill it; the node endpoints do, in distributed mode.
+	RouteState []RouteState `json:"route_state,omitempty"`
+	// LeavingReplicas is, on a draining node, the number of loaded replicas
+	// still on it: they serve until a replacement loads elsewhere, the model no
+	// longer needs them, or the drain deadline passes. Zero on any other node.
+	LeavingReplicas int `json:"leaving_replicas,omitempty"`
+}
+
+// leavingReplicas is the LeavingReplicas of a node with loaded replicas.
+func leavingReplicas(status string, loaded int) int {
+	if status == StatusDraining {
+		return loaded
+	}
+	return 0
 }
 
 // PendingBackendOp is a durable intent for a backend lifecycle operation
@@ -308,10 +479,19 @@ type PendingBackendOp struct {
 // record of what is loaded, and keeping finished jobs would create a second
 // source of truth about it.
 type ModelLoadJob struct {
-	TrackingKey  string `gorm:"primaryKey;size:255" json:"tracking_key"`
+	// A job is keyed by the model and the node it loads on, so a slow load on
+	// one node never blocks a load of the same model on another node. A row
+	// with an empty NodeID was written before the node was chosen first (an
+	// older binary), and is treated as a load on an unknown node.
+	TrackingKey string `gorm:"primaryKey;size:255" json:"tracking_key"`
+	NodeID      string `gorm:"primaryKey;size:36;not null;default:''" json:"node_id"`
+	// Generation names one attempt to load the model. It is immutable for the
+	// life of the row, and every write of the row is conditional on it, so an
+	// owner that lost the job cannot change its successor. The empty string
+	// marks a row an older binary wrote; see backfillLoadJobGenerations.
+	Generation   string `gorm:"size:36;not null;default:''" json:"-"`
 	State        string `gorm:"size:16;not null;index" json:"state"`
 	OwnerReplica string `gorm:"size:64" json:"owner_replica"`
-	NodeID       string `gorm:"size:36" json:"node_id"`
 	NodeName     string `gorm:"size:255" json:"node_name"`
 	ReplicaIndex int    `json:"replica_index"`
 	BytesSent    int64  `json:"bytes_sent"`
@@ -332,6 +512,28 @@ type ModelLoadJob struct {
 	// minutes, so a reaper keyed on byte movement would reclaim a healthy job
 	// mid-load. Byte progress is measured separately, by load_deadline.go.
 	LastProgress time.Time `gorm:"index" json:"last_progress_at"`
+	// ProgressAt is when the load last moved forward: a new phase, a new file
+	// or more bytes. Unlike LastProgress it does not move while a load sits
+	// still, so a request can tell a stalled load from a slow one. Nil on rows
+	// an older binary wrote; CreatedAt stands in for it.
+	ProgressAt *time.Time `json:"progress_at,omitempty"`
+	// LeaseUntil is the owner's lease, in database time. The owner pushes it
+	// forward with every heartbeat. A running job whose lease is missing or in
+	// the past has no live owner.
+	LeaseUntil *time.Time `json:"-"`
+	// LegacyWorker is true when the load runs on a worker that cannot name
+	// operations. Its stop is by exact address, and its hold is the load
+	// deadline.
+	LegacyWorker bool `gorm:"not null;default:false" json:"-"`
+	// OpConfirmed is true once the remote work of a failed job is known to have
+	// ended: the owner saw the backend answer, the worker acknowledged a stop, or
+	// the worker restarted. It shortens the stop window.
+	OpConfirmed bool `gorm:"not null;default:false" json:"-"`
+	// CancelRequested marks a job an administrator cancelled.
+	CancelRequested bool `gorm:"not null;default:false" json:"-"`
+	// StopDeadline is set when the job fails: the earliest moment the model may
+	// be loaded again. It is database time too.
+	StopDeadline *time.Time `json:"-"`
 }
 
 // Op constants mirror the operation names used by DistributedBackendManager
@@ -345,6 +547,21 @@ const (
 // NodeRegistry manages backend node registration and lookup in PostgreSQL.
 type NodeRegistry struct {
 	db *gorm.DB
+	// weightSource and ranks break ties between equally fit nodes by the carrier
+	// that reaches them (see carrier_rank.go). weightSource is nil until
+	// SetCarrierWeights.
+	weightSource atomic.Pointer[CarrierWeightSource]
+	ranks        rankCache
+	// clock stamps display fields of load jobs. Tests replace it to prove that
+	// the lease never depends on it. nil means time.Now.
+	clock func() time.Time
+	// leaseTTL overrides loadJobLeaseTTL when set (tests).
+	leaseTTL time.Duration
+	// backendOpLocks keeps live backend operations and the reconciler off the
+	// same (node, backend) at the same time.
+	backendOpLocks backendOpLocks
+	// incarnations caches the last worker incarnation seen per node.
+	incarnations sync.Map
 	// replicaRemovedHooks are invoked after a replica row for (modelName, nodeID)
 	// is removed. This is the single chokepoint that lets dependent state be
 	// invalidated no matter which removal path (router eviction, reconciler
@@ -368,11 +585,22 @@ type NodeRegistry struct {
 	// startup wiring writes it while request handling reads it.
 	aliasResolver atomic.Pointer[AliasResolver]
 
+	// memoryPolicy reads the cluster memory settings (see node_limits.go);
+	// nil means DefaultMemoryPolicy.
+	memoryPolicy atomic.Pointer[MemoryPolicySource]
+
 	// heartbeatCheckpoint bounds how often a beat that carries only a fresher
 	// timestamp reaches the database. Zero writes every beat.
 	heartbeatCheckpoint time.Duration
 	hbMu                sync.Mutex
 	hbLastWrite         map[string]heartbeatSnapshot
+
+	// loadHist feeds NodeWithExtras.LoadHistory.
+	loadHist loadHistory
+
+	// drainTimeout is the default deadline of a drain that names none. Zero
+	// means DefaultDrainTimeout. See drain.go.
+	drainTimeout atomic.Int64
 }
 
 // AddReplicaRemovedHook registers a callback invoked after a replica row for
@@ -454,6 +682,8 @@ type heartbeatSnapshot struct {
 	// suppressed beat costs no query at all.
 	availableVRAM uint64
 	vramCeiling   uint64
+	// vramTotal is the raw total the ceiling was applied against.
+	vramTotal     uint64
 	availableRAM  uint64
 	availableDisk uint64
 	totalVRAM     uint64
@@ -471,9 +701,26 @@ const heartbeatMaterialDelta = 256 << 20 // 256 MiB
 // when multiple instances (frontend + workers) start at the same time.
 func NewNodeRegistry(db *gorm.DB) (*NodeRegistry, error) {
 	if err := advisorylock.WithLockCtx(context.Background(), db, advisorylock.KeySchemaMigrate, func() error {
-		return db.AutoMigrate(&BackendNode{}, &NodeModel{}, &NodeLabel{}, &ModelSchedulingConfig{}, &PendingBackendOp{}, &ModelLoadInfo{}, &ModelLoadJob{}, &ModelConfigState{})
+		if err := prepareLoadJobKeyMigration(db); err != nil {
+			return err
+		}
+		if err := db.AutoMigrate(&BackendNode{}, &NodeModel{}, &NodeLabel{}, &ModelSchedulingConfig{}, &PendingBackendOp{}, &ModelLoadInfo{}, &ModelLoadJob{}, &ModelConfigState{}, &NodeSplitReport{}); err != nil {
+			return err
+		}
+		if err := migrateLoadJobKey(db); err != nil {
+			return err
+		}
+		return dropRemovedNodeColumns(db)
 	}); err != nil {
 		return nil, fmt.Errorf("migrating node tables: %w", err)
+	}
+
+	// Rows written before the generation column existed get one, so they follow
+	// the same reclaim rules as any other job.
+	if err := advisorylock.WithLockCtx(context.Background(), db, advisorylock.KeySchemaMigrate, func() error {
+		return backfillLoadJobGenerations(context.Background(), db)
+	}); err != nil {
+		return nil, fmt.Errorf("backfilling load job generations: %w", err)
 	}
 
 	// Rules written before scheduling rules could be keyed by an alias have no
@@ -516,6 +763,26 @@ func NewNodeRegistry(db *gorm.DB) (*NodeRegistry, error) {
 	}, nil
 }
 
+// removedNodeColumns are columns of backend_nodes that nothing reads any more:
+// attached_epoch was the epoch of the old change of carrier that a worker had
+// followed.
+var removedNodeColumns = []string{"attached_epoch"}
+
+// dropRemovedNodeColumns drops the removedNodeColumns that a database still
+// has. It uses the migrator of gorm, so it runs on PostgreSQL and on SQLite.
+func dropRemovedNodeColumns(db *gorm.DB) error {
+	m := db.Migrator()
+	for _, col := range removedNodeColumns {
+		if !m.HasColumn(&BackendNode{}, col) {
+			continue
+		}
+		if err := m.DropColumn(&BackendNode{}, col); err != nil {
+			return fmt.Errorf("dropping column backend_nodes.%s: %w", col, err)
+		}
+	}
+	return nil
+}
+
 // resolveVRAMBudgetBytes turns a budget string into an absolute byte ceiling
 // against the node's raw total VRAM, clamped to that total. 0 means no cap or
 // unparseable (fail-open at this layer; the endpoint validates input).
@@ -536,14 +803,24 @@ func (r *NodeRegistry) ResolveVRAMBudgetBytesForTest(budget string, totalVRAM ui
 	return r.resolveVRAMBudgetBytes(budget, totalVRAM)
 }
 
-// capAvailable applies a node's resolved budget ceiling to a reported available
-// figure. ceilingBytes == 0 means no cap; otherwise the result is the smaller
-// of the two so the SQL scheduler never sees more free VRAM than the budget.
-func capAvailable(reported, ceilingBytes uint64) uint64 {
-	if ceilingBytes == 0 || reported <= ceilingBytes {
+// capAvailable applies a node's resolved budget ceiling to a reported free
+// VRAM figure. ceilingBytes == 0 means no cap. The budget keeps
+// total - ceiling of the node's memory out of reach, so the free VRAM the
+// scheduler may use is the reported free minus that reserve: a node with a
+// 12 GB budget on 24 GB that already uses 4 GB has 8 GB left, not 12.
+// Without a known total the ceiling is applied as a plain cap.
+func capAvailable(reported, ceilingBytes, totalBytes uint64) uint64 {
+	if ceilingBytes == 0 {
 		return reported
 	}
-	return ceilingBytes
+	if totalBytes == 0 || ceilingBytes >= totalBytes {
+		return min(reported, ceilingBytes)
+	}
+	reserve := totalBytes - ceilingBytes
+	if reported <= reserve {
+		return 0
+	}
+	return reported - reserve
 }
 
 // Register adds or updates a backend node.
@@ -553,13 +830,28 @@ func capAvailable(reported, ceilingBytes uint64) uint64 {
 // nodes that were never approved stay in "pending".
 func (r *NodeRegistry) Register(ctx context.Context, node *BackendNode, autoApprove bool) error {
 	node.LastHeartbeat = time.Now()
+	hasCPUTelemetry := node.CPULogicalCores > 0 || node.CPUUsagePercent != 0 || node.CPULoad1 != 0
+	node.CPUUsagePercent = clampCPUUsage(node.CPUUsagePercent)
 
 	// Try to find existing node by name
 	var existing BackendNode
 	err := r.db.WithContext(ctx).Where("name = ?", node.Name).First(&existing).Error
 	if err == nil {
+		// A node that joined over P2P belongs to its peer, and a node that
+		// registered with the registration token belongs to that path. Neither
+		// may take the name of the other: a holder of the registration token
+		// would otherwise take over a P2P worker by its name, and a paired
+		// worker would take over a node it never was.
+		if existing.PeerID != node.PeerID {
+			return fmt.Errorf("%w: node %s", ErrNodePinned, node.Name)
+		}
 		// Re-registration (node restart): preserve ID, respect approval history
 		node.ID = existing.ID
+		// A node that registers again may bind its split host to a new peer,
+		// for example after it lost its key.
+		if err := unpinSplitPeer(r.db.WithContext(ctx), existing.ID); err != nil {
+			return err
+		}
 		if autoApprove || existing.Status != StatusPending {
 			// Auto-approve enabled, or node was previously approved — restore healthy
 			node.Status = StatusHealthy
@@ -579,17 +871,24 @@ func (r *NodeRegistry) Register(ctx context.Context, node *BackendNode, autoAppr
 			node.MaxReplicasPerModel = existing.MaxReplicasPerModel
 			node.MaxReplicasPerModelManuallySet = true
 		}
+		if existing.SplitServerManuallySet {
+			updateDB = updateDB.Omit("split_server", "split_server_manually_set")
+			node.SplitServer = existing.SplitServer
+			node.SplitServerManuallySet = true
+		}
 		// Preserve an admin-set VRAM budget across worker re-registration;
-		// otherwise the worker-reported budget (wired in a later task) wins.
+		// otherwise the worker's budget, else the cluster default, applies.
 		if existing.VRAMBudgetManuallySet {
 			node.VRAMBudget = existing.VRAMBudget
 			node.VRAMBudgetManuallySet = true
+		} else {
+			node.VRAMBudget = r.effectiveVRAMBudget(node)
 		}
 		// Resolve the effective budget against the (possibly updated) raw total
 		// VRAM and cap the reported available so the SQL scheduler places against
 		// budgeted capacity. TotalVRAM is written raw.
 		node.VRAMBudgetBytes = r.resolveVRAMBudgetBytes(node.VRAMBudget, node.TotalVRAM)
-		node.AvailableVRAM = capAvailable(node.AvailableVRAM, node.VRAMBudgetBytes)
+		node.AvailableVRAM = capAvailable(node.AvailableVRAM, node.VRAMBudgetBytes, node.TotalVRAM)
 		if err := updateDB.Updates(node).Error; err != nil {
 			return fmt.Errorf("updating node %s: %w", node.Name, err)
 		}
@@ -610,6 +909,23 @@ func (r *NodeRegistry) Register(ctx context.Context, node *BackendNode, autoAppr
 				return fmt.Errorf("clearing worker VRAM budget for node %s: %w", node.Name, err)
 			}
 		}
+		// The worker's limits and its memory kind are the worker's to report:
+		// write them even when empty or false, which Updates(struct) skips.
+		// A worker that registers again ends any drain of its node: it
+		// restarted, so it holds no replica to wait for.
+		if err := r.db.WithContext(ctx).Model(&BackendNode{}).Where("id = ?", node.ID).
+			Updates(map[string]any{ColLimitsWorker: node.LimitsWorker, "unified_memory": node.UnifiedMemory, "drain_deadline": nil}).Error; err != nil {
+			return fmt.Errorf("recording the worker limits of node %s: %w", node.Name, err)
+		}
+		node.LimitsOverride = existing.LimitsOverride
+		// The start flag of the worker decides while the admin has not: write
+		// it even when false, which Updates(struct) above skips.
+		if !existing.SplitServerManuallySet {
+			if err := r.db.WithContext(ctx).Model(&BackendNode{}).Where("id = ?", node.ID).
+				Update("split_server", node.SplitServer).Error; err != nil {
+				return fmt.Errorf("recording the split server declaration of node %s: %w", node.Name, err)
+			}
+		}
 		// Force-write the disk columns. Updates(struct) above zero-skips, and a
 		// worker whose models filesystem is 100% full re-registers with
 		// available_disk == 0 — the single most important reading there is.
@@ -621,6 +937,20 @@ func (r *NodeRegistry) Register(ctx context.Context, node *BackendNode, autoAppr
 				ColAvailableDisk: node.AvailableDisk,
 			}).Error; err != nil {
 			return fmt.Errorf("recording disk capacity for node %s: %w", node.Name, err)
+		}
+		// A successful CPU sample always reports logical cores. Use that as the
+		// presence signal so an omitted sample from an older or temporarily
+		// failing worker preserves the last reading, while a real 0% reading is
+		// still force-written despite GORM's struct zero-value suppression.
+		if hasCPUTelemetry {
+			if err := r.db.WithContext(ctx).Model(&BackendNode{}).Where("id = ?", node.ID).
+				Updates(map[string]any{
+					ColCPULogicalCores: node.CPULogicalCores,
+					ColCPUUsagePercent: node.CPUUsagePercent,
+					ColCPULoad1:        node.CPULoad1,
+				}).Error; err != nil {
+				return fmt.Errorf("recording CPU telemetry for node %s: %w", node.Name, err)
+			}
 		}
 		// Preserve auth references from existing record.
 		// GORM Updates(struct) skips zero-value fields, so the DB retains
@@ -661,10 +991,11 @@ func (r *NodeRegistry) Register(ctx context.Context, node *BackendNode, autoAppr
 		} else {
 			node.Status = StatusPending
 		}
-		// Resolve a worker-reported budget (wired in a later task) against the
+		// Resolve the worker's budget, else the cluster default, against the
 		// node's raw total VRAM and cap the reported available accordingly.
+		node.VRAMBudget = r.effectiveVRAMBudget(node)
 		node.VRAMBudgetBytes = r.resolveVRAMBudgetBytes(node.VRAMBudget, node.TotalVRAM)
-		node.AvailableVRAM = capAvailable(node.AvailableVRAM, node.VRAMBudgetBytes)
+		node.AvailableVRAM = capAvailable(node.AvailableVRAM, node.VRAMBudgetBytes, node.TotalVRAM)
 		if err := r.db.WithContext(ctx).Create(node).Error; err != nil {
 			return fmt.Errorf("creating node %s: %w", node.Name, err)
 		}
@@ -712,8 +1043,13 @@ func (r *NodeRegistry) ApproveNode(ctx context.Context, nodeID string) error {
 
 // setStatus updates a node's status column in the database.
 func (r *NodeRegistry) setStatus(ctx context.Context, nodeID, status string) error {
+	updates := map[string]any{"status": status}
+	if status != StatusDraining {
+		// A node that leaves the draining state is no longer drained.
+		updates["drain_deadline"] = nil
+	}
 	result := r.db.WithContext(ctx).Model(&BackendNode{}).
-		Where("id = ?", nodeID).Update("status", status)
+		Where("id = ?", nodeID).Updates(updates)
 	if result.Error != nil {
 		return fmt.Errorf("setting node %s to %s: %w", nodeID, status, result.Error)
 	}
@@ -721,6 +1057,27 @@ func (r *NodeRegistry) setStatus(ctx context.Context, nodeID, status string) err
 		return fmt.Errorf("node %s not found", nodeID)
 	}
 	return nil
+}
+
+func transitionStatus(db *gorm.DB, nodeID, expectedStatus, nextStatus string) error {
+	result := db.Model(&BackendNode{}).
+		Where("id = ? AND status = ?", nodeID, expectedStatus).
+		Update("status", nextStatus)
+	if result.Error != nil {
+		return fmt.Errorf("transitioning node %s from %s to %s: %w", nodeID, expectedStatus, nextStatus, result.Error)
+	}
+	if result.RowsAffected > 0 {
+		return nil
+	}
+
+	var node BackendNode
+	if err := db.Select("id", "status").First(&node, "id = ?", nodeID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("node %s: %w", nodeID, ErrNodeNotFound)
+		}
+		return fmt.Errorf("checking node %s after conditional transition: %w", nodeID, err)
+	}
+	return fmt.Errorf("node %s has status %s, expected %s: %w", nodeID, node.Status, expectedStatus, ErrNodeStatusConflict)
 }
 
 // MarkOffline sets a node to offline status and clears its model records.
@@ -778,19 +1135,19 @@ func (r *NodeRegistry) FindNodeWithVRAM(ctx context.Context, minBytes uint64) (*
 	// Try idle nodes with enough effectively-free VRAM first, prefer the one
 	// with most free VRAM (after deducting the in-tick reservation).
 	var node BackendNode
-	err := db.Where("status = ? AND node_type = ? AND (available_vram - reserved_vram) >= ? AND id NOT IN (?)",
+	err := db.Where("status = ? AND node_type = ? AND (available_vram - reserved_vram - headroom_vram) >= ? AND id NOT IN (?)",
 		StatusHealthy, NodeTypeBackend, minBytes, loadedModels).
-		Order("(available_vram - reserved_vram) DESC").
+		Scopes(r.weightTail(ctx, "(available_vram - reserved_vram) DESC")).
 		First(&node).Error
 	if err == nil {
 		return &node, nil
 	}
 
 	// Fall back to least-loaded nodes with enough effectively-free VRAM
-	err = db.Where("status = ? AND node_type = ? AND (available_vram - reserved_vram) >= ?",
+	err = db.Where("status = ? AND node_type = ? AND (available_vram - reserved_vram - headroom_vram) >= ?",
 		StatusHealthy, NodeTypeBackend, minBytes).
 		Joins("LEFT JOIN (?) AS load ON load.node_id = backend_nodes.id", subquery).
-		Order("COALESCE(load.total_inflight, 0) ASC, (backend_nodes.available_vram - backend_nodes.reserved_vram) DESC").
+		Scopes(r.weightTail(ctx, "COALESCE(load.total_inflight, 0) ASC, (backend_nodes.available_vram - backend_nodes.reserved_vram) DESC")).
 		First(&node).Error
 	if err != nil {
 		return nil, fmt.Errorf("no healthy nodes with %d bytes available VRAM: %w", minBytes, err)
@@ -871,6 +1228,9 @@ func (r *NodeRegistry) Deregister(ctx context.Context, nodeID string) error {
 		if err := tx.Where("id = ?", nodeID).Delete(&BackendNode{}).Error; err != nil {
 			return fmt.Errorf("deleting node %s: %w", nodeID, err)
 		}
+		if err := tx.Where("node_id = ?", nodeID).Delete(&NodeSplitReport{}).Error; err != nil {
+			return fmt.Errorf("deleting the split report of node %s: %w", nodeID, err)
+		}
 		// Clean up auto-provisioned auth user (cascades to API keys via FK)
 		if node.AuthUserID != "" {
 			if err := tx.Exec("DELETE FROM users WHERE id = ?", node.AuthUserID).Error; err != nil {
@@ -890,6 +1250,7 @@ func (r *NodeRegistry) Deregister(ctx context.Context, nodeID string) error {
 	// churns workers, and makes a re-registration under the same ID write its
 	// first beat immediately.
 	r.forgetHeartbeatCheckpoint(nodeID)
+	r.loadHist.forget(nodeID)
 	return nil
 }
 
@@ -958,7 +1319,7 @@ func heartbeatMaterial(prev heartbeatSnapshot, update *HeartbeatUpdate) bool {
 	// while the persisted value never moves, so suppression is defeated on
 	// precisely the nodes that have a budget set.
 	if update.AvailableVRAM != nil &&
-		absDiff(capAvailable(*update.AvailableVRAM, prev.vramCeiling), prev.availableVRAM) > heartbeatMaterialDelta {
+		absDiff(capAvailable(*update.AvailableVRAM, prev.vramCeiling, prev.vramTotal), prev.availableVRAM) > heartbeatMaterialDelta {
 		return true
 	}
 	if update.AvailableRAM != nil && absDiff(*update.AvailableRAM, prev.availableRAM) > heartbeatMaterialDelta {
@@ -974,7 +1335,7 @@ func heartbeatMaterial(prev heartbeatSnapshot, update *HeartbeatUpdate) bool {
 // beat compares like with like. ceiling is the VRAM budget the write resolved;
 // it is kept so the next beat can cap its own reading without re-reading the
 // column, and free VRAM is stored capped for the same reason the column is.
-func (r *NodeRegistry) recordHeartbeatWrite(nodeID string, update *HeartbeatUpdate, ceiling uint64) {
+func (r *NodeRegistry) recordHeartbeatWrite(nodeID string, update *HeartbeatUpdate, ceiling, total uint64) {
 	r.hbMu.Lock()
 	defer r.hbMu.Unlock()
 
@@ -985,6 +1346,7 @@ func (r *NodeRegistry) recordHeartbeatWrite(nodeID string, update *HeartbeatUpda
 	next := r.hbLastWrite[nodeID]
 	next.writtenAt = time.Now()
 	next.vramCeiling = ceiling
+	next.vramTotal = total
 	if update != nil {
 		if update.GPUVendor != "" {
 			next.gpuVendor = update.GPUVendor
@@ -996,7 +1358,7 @@ func (r *NodeRegistry) recordHeartbeatWrite(nodeID string, update *HeartbeatUpda
 			next.totalDisk = *update.TotalDisk
 		}
 		if update.AvailableVRAM != nil {
-			next.availableVRAM = capAvailable(*update.AvailableVRAM, ceiling)
+			next.availableVRAM = capAvailable(*update.AvailableVRAM, ceiling, next.vramTotal)
 		}
 		if update.AvailableRAM != nil {
 			next.availableRAM = *update.AvailableRAM
@@ -1031,9 +1393,51 @@ type HeartbeatUpdate struct {
 	// AvailableDisk / TotalDisk describe the worker's models filesystem.
 	// Pointers so a worker that cannot read them omits the fields rather than
 	// reporting a zero the scheduler would act on.
-	AvailableDisk *uint64 `json:"available_disk,omitempty"`
-	TotalDisk     *uint64 `json:"total_disk,omitempty"`
-	GPUVendor     string  `json:"gpu_vendor,omitempty"`
+	AvailableDisk   *uint64  `json:"available_disk,omitempty"`
+	TotalDisk       *uint64  `json:"total_disk,omitempty"`
+	GPUVendor       string   `json:"gpu_vendor,omitempty"`
+	CPUUsagePercent *float64 `json:"cpu_usage_percent,omitempty"`
+	CPULoad1        *float64 `json:"cpu_load_1,omitempty"`
+	// WorkerIncarnation is the worker process identity. See BackendNode.
+	WorkerIncarnation string `json:"worker_incarnation,omitempty"`
+
+	// The route report. A worker sends it in every heartbeat: the routes its
+	// operator gave it (Routes, never empty in a report, so it tells a report
+	// from its absence), the routes it holds and is connected on (Attached), and
+	// why each of the others is not (RouteError).
+	Routes     []string `json:"routes,omitempty"`
+	Attached   []string `json:"attached,omitempty"`
+	RouteError string   `json:"route_error,omitempty"`
+	// The tunnel the worker holds: its transport ("websocket" or "p2p"), and
+	// for P2P the path and whether a relay limits it. See BackendNode.
+	TunnelTransport string `json:"tunnel_transport,omitempty"`
+	TunnelPath      string `json:"tunnel_path,omitempty"`
+	TunnelLimited   bool   `json:"tunnel_limited,omitempty"`
+}
+
+// RouteReport returns the route report of a heartbeat, and false when the
+// worker sent none. The routes the worker was given are stored in the follow
+// column, and why some are not held in follow_error.
+func (u HeartbeatUpdate) RouteReport() (RouteReport, bool) {
+	if len(u.Routes) == 0 {
+		return RouteReport{}, false
+	}
+	return RouteReport{
+		Attached:    parseRoutes(u.Attached),
+		Follow:      parseRoutes(u.Routes),
+		FollowError: utils.TruncateUTF8(u.RouteError, followErrorMax),
+		Tunnel:      parseTunnelRoute(u.TunnelTransport, u.TunnelPath, u.TunnelLimited),
+	}, true
+}
+
+func clampCPUUsage(usage float64) float64 {
+	if math.IsNaN(usage) || usage < 0 {
+		return 0
+	}
+	if usage > 100 {
+		return 100
+	}
+	return usage
 }
 
 // Heartbeat updates the heartbeat timestamp and status for a node.
@@ -1041,6 +1445,10 @@ type HeartbeatUpdate struct {
 // they must be approved or re-register respectively.
 func (r *NodeRegistry) Heartbeat(ctx context.Context, nodeID string, update *HeartbeatUpdate) error {
 	db := r.db.WithContext(ctx)
+
+	// Sampled before the checkpoint decision: a beat the database skips still
+	// carries a reading.
+	r.recordLoad(ctx, nodeID, update)
 
 	// Decided BEFORE the updates map is built, because building that map costs
 	// a SELECT for the node's VRAM budget ceiling, and a beat the database does
@@ -1058,15 +1466,19 @@ func (r *NodeRegistry) Heartbeat(ctx context.Context, nodeID string, update *Hea
 		ColLastHeartbeat: time.Now(),
 	}
 
-	var ceiling uint64
+	var ceiling, total uint64
 	if update != nil {
 		if update.AvailableVRAM != nil {
 			// Cap the reported available against the node's resolved budget
 			// ceiling (0 = none) so the SQL scheduler only ever sees budgeted
 			// capacity. TotalVRAM stays raw (written below).
-			db.Model(&BackendNode{}).
-				Select(ColVRAMBudgetBytes).Where("id = ?", nodeID).Scan(&ceiling)
-			updates[ColAvailableVRAM] = capAvailable(*update.AvailableVRAM, ceiling)
+			var headroom uint64
+			ceiling, total, headroom = r.vramCeiling(ctx, nodeID)
+			if update.TotalVRAM != nil {
+				total = *update.TotalVRAM
+			}
+			updates[ColAvailableVRAM] = capAvailable(*update.AvailableVRAM, ceiling, total)
+			updates[ColHeadroomVRAM] = headroom
 			// The worker is the source of truth for actual free VRAM.
 			// Whenever it sends us a fresh reading, the in-tick soft
 			// reservation is no longer needed — clear it. (See ReserveVRAM.)
@@ -1089,11 +1501,17 @@ func (r *NodeRegistry) Heartbeat(ctx context.Context, nodeID string, update *Hea
 		if update.GPUVendor != "" {
 			updates[ColGPUVendor] = update.GPUVendor
 		}
+		if update.CPUUsagePercent != nil {
+			updates[ColCPUUsagePercent] = clampCPUUsage(*update.CPUUsagePercent)
+		}
+		if update.CPULoad1 != nil {
+			updates[ColCPULoad1] = *update.CPULoad1
+		}
 	}
 
 	// Recorded with the ceiling this write actually resolved, so the snapshot
 	// and the column always measure the same quantity.
-	r.recordHeartbeatWrite(nodeID, update, ceiling)
+	r.recordHeartbeatWrite(nodeID, update, ceiling, total)
 
 	// Only update all fields (including status promotion) for active nodes.
 	// Pending and offline nodes must go through approval or re-registration.
@@ -1205,11 +1623,73 @@ func (r *NodeRegistry) GetWithExtras(ctx context.Context, nodeID string) (*NodeW
 	}
 
 	return &NodeWithExtras{
-		BackendNode:   *node,
-		ModelCount:    int(modelCount),
-		InFlightCount: inFlight.Total,
-		Labels:        labels,
+		BackendNode:     *node,
+		ModelCount:      int(modelCount),
+		InFlightCount:   inFlight.Total,
+		Labels:          labels,
+		LoadHistory:     r.loadHist.snapshot(nodeID),
+		LeavingReplicas: leavingReplicas(node.Status, int(modelCount)),
 	}, nil
+}
+
+// SetTunnelTokenHash stores the hash of the tunnel credential of a node. An
+// empty hash clears it. It writes the one column on its own because Register
+// updates from a struct, and a struct update skips an empty value, so it could
+// not clear a credential.
+func (r *NodeRegistry) SetTunnelTokenHash(ctx context.Context, nodeID, hash string) error {
+	res := r.db.WithContext(ctx).Model(&BackendNode{}).Where("id = ?", nodeID).Update("tunnel_token_hash", hash)
+	if res.Error != nil {
+		return fmt.Errorf("storing the tunnel credential of node %s: %w", nodeID, res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("storing the tunnel credential of node %s: %w", nodeID, gorm.ErrRecordNotFound)
+	}
+	return nil
+}
+
+// SetNodeCredential stores the hash of the own credential of a node, the join
+// token that it registered with (empty when none) and the connections that
+// token allowed. It replaces the previous
+// credential, which stops working at once.
+func (r *NodeRegistry) SetNodeCredential(ctx context.Context, nodeID, hash, joinTokenID, joinRoutes string) error {
+	res := r.db.WithContext(ctx).Model(&BackendNode{}).Where("id = ?", nodeID).
+		Updates(map[string]any{"node_token_hash": hash, "join_token_id": joinTokenID, "join_routes": joinRoutes})
+	if res.Error != nil {
+		return fmt.Errorf("storing the credential of node %s: %w", nodeID, res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("storing the credential of node %s: %w", nodeID, gorm.ErrRecordNotFound)
+	}
+	return nil
+}
+
+// HashNodeSecret is the hash that the database holds for the credential of a
+// node, or for any other secret that a worker presents.
+func HashNodeSecret(secret string) string {
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:])
+}
+
+// NodeCredentialMatches reports whether secret is the credential of the node, in
+// constant time. A node with no credential matches nothing.
+func NodeCredentialMatches(node *BackendNode, secret string) bool {
+	if node == nil || node.NodeTokenHash == "" || secret == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(HashNodeSecret(secret)), []byte(node.NodeTokenHash)) == 1
+}
+
+// ClearAddresses removes the addresses of a node. A worker that holds only a
+// tunnel advertises none, and Register does not clear a column when the new
+// value is empty, so a node that registered with addresses before would keep
+// them.
+func (r *NodeRegistry) ClearAddresses(ctx context.Context, nodeID string) error {
+	err := r.db.WithContext(ctx).Model(&BackendNode{}).Where("id = ?", nodeID).
+		Updates(map[string]any{"address": "", "http_address": ""}).Error
+	if err != nil {
+		return fmt.Errorf("clearing the addresses of node %s: %w", nodeID, err)
+	}
+	return nil
 }
 
 // GetByName returns a single node by name.
@@ -1222,53 +1702,39 @@ func (r *NodeRegistry) GetByName(ctx context.Context, name string) (*BackendNode
 }
 
 // MarkUnhealthy sets a node status to unhealthy. Deliberately status-only:
-// callers fire this on transient triggers (a single nats.ErrNoResponders from
+// callers fire this on transient triggers (a single ErrNoRoute from
 // managers_distributed / reconciler) where the next heartbeat is expected to
 // flip the node back to healthy, and cascade-deleting node_models here would
 // force a full model reload on every brief NATS hiccup. Stale rows are reaped
 // by the per-model health probe (on by default; see HealthMonitor) and by
 // MarkOffline when the heartbeat really has gone away.
+//
+// A draining node stays draining: the drain is an operator decision that a
+// transient route error must not undo, and the health monitor would otherwise
+// promote the node back to healthy on its next live beat.
 func (r *NodeRegistry) MarkUnhealthy(ctx context.Context, nodeID string) error {
-	return r.setStatus(ctx, nodeID, StatusUnhealthy)
+	result := r.db.WithContext(ctx).Model(&BackendNode{}).
+		Where("id = ? AND status <> ?", nodeID, StatusDraining).
+		Updates(map[string]any{"status": StatusUnhealthy, "drain_deadline": nil})
+	if result.Error != nil {
+		return fmt.Errorf("setting node %s to %s: %w", nodeID, StatusUnhealthy, result.Error)
+	}
+	if result.RowsAffected > 0 {
+		return nil
+	}
+	var n int64
+	if err := r.db.WithContext(ctx).Model(&BackendNode{}).Where("id = ?", nodeID).Count(&n).Error; err != nil {
+		return fmt.Errorf("checking node %s: %w", nodeID, err)
+	}
+	if n == 0 {
+		return fmt.Errorf("node %s not found", nodeID)
+	}
+	return nil
 }
 
 // MarkHealthy sets a node status to healthy.
 func (r *NodeRegistry) MarkHealthy(ctx context.Context, nodeID string) error {
 	return r.setStatus(ctx, nodeID, StatusHealthy)
-}
-
-// MarkDraining sets a node status to draining (no new requests) and clears its
-// model records. Routing already filters out non-healthy nodes, so removing
-// the rows on drain doesn't change new-request behavior — but it does stop the
-// Models UI from showing the node's models as "running" while the box has been
-// taken out of rotation, and it prevents stale rows from being selected if
-// (re)scheduling logic gets relaxed elsewhere. In-flight requests already hold
-// their gRPC client through Route() and will finish normally; the only
-// observable effect is that the per-call IncrementInFlight bookkeeping logs a
-// non-fatal warning, which is acceptable for a drain.
-func (r *NodeRegistry) MarkDraining(ctx context.Context, nodeID string) error {
-	if err := r.setStatus(ctx, nodeID, StatusDraining); err != nil {
-		return err
-	}
-	// Capture the distinct models and run the bulk delete inside a single
-	// transaction so the set of fired hooks equals exactly the set of rows
-	// deleted: a SetNodeModel landing between the capture and the delete can no
-	// longer be deleted without its hook firing (no interleaving gap). The
-	// status flip above is a separate, pre-existing operation and stays outside
-	// this transaction. Fire hooks only after commit so a rollback does not
-	// invalidate the index for a removal that did not persist.
-	var removedModels []string
-	if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		removedModels = r.nodeModelNames(ctx, tx, nodeID)
-		return tx.Where("node_id = ?", nodeID).Delete(&NodeModel{}).Error
-	}); err != nil {
-		xlog.Warn("Failed to clear model records on draining", "node", nodeID, "error", err)
-	} else {
-		for _, m := range removedModels {
-			r.fireReplicaRemoved(m, nodeID, -1)
-		}
-	}
-	return nil
 }
 
 // FindStaleNodes returns nodes that haven't sent a heartbeat within the given threshold.
@@ -1308,14 +1774,23 @@ func (r *NodeRegistry) setNodeModelRevision(ctx context.Context, nodeID, modelNa
 	// both create and update. This prevents overwriting the primary key on
 	// subsequent calls for the same (node, model, replica_index).
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := requireLoadOwnership(ctx, tx); err != nil {
+			return err
+		}
 		if err := requireCurrentRevision(tx, modelName, revision); err != nil {
 			return err
+		}
+		assign := map[string]any{"address": address, "state": state, "last_used": now, "in_flight": initialInFlight,
+			"config_revision": revision, "effective_options_hash": effectiveOptionsHash}
+		// A row written by a load owner names its attempt, so the reconciler can
+		// tell when that attempt is gone.
+		if ref, owned := ctx.Value(loadOwnershipKey{}).(LoadJobRef); owned {
+			assign["load_generation"] = ref.Generation
 		}
 		var nm NodeModel
 		return tx.Where("node_id = ? AND model_name = ? AND replica_index = ?", nodeID, modelName, replicaIndex).
 			Attrs(NodeModel{ID: uuid.New().String(), NodeID: nodeID, ModelName: modelName, ReplicaIndex: replicaIndex}).
-			Assign(map[string]any{"address": address, "state": state, "last_used": now, "in_flight": initialInFlight,
-				"config_revision": revision, "effective_options_hash": effectiveOptionsHash}).
+			Assign(assign).
 			FirstOrCreate(&nm).Error
 	})
 }
@@ -1337,6 +1812,9 @@ func (r *NodeRegistry) setNodeModelLoadInfoRevision(ctx context.Context, nodeID,
 		return err
 	}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := requireLoadOwnership(ctx, tx); err != nil {
+			return err
+		}
 		if err := requireCurrentRevision(tx, modelName, revision); err != nil {
 			return err
 		}
@@ -1379,6 +1857,9 @@ func (r *NodeRegistry) upsertModelLoadInfoRevision(ctx context.Context, modelNam
 		UpdatedAt:      now,
 	}
 	return r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := requireLoadOwnership(ctx, tx); err != nil {
+			return err
+		}
 		if err := requireCurrentRevision(tx, modelName, revision); err != nil {
 			return err
 		}
@@ -1627,12 +2108,38 @@ func (r *NodeRegistry) RemoveClaimedModelCleanup(ctx context.Context, replica No
 // to keep the contract explicit (probeLoadedModels and scaleDownIdle iterate
 // per-row and must not orphan healthy siblings).
 func (r *NodeRegistry) RemoveNodeModel(ctx context.Context, nodeID, modelName string, replicaIndex int) error {
-	if err := r.db.WithContext(ctx).Where("node_id = ? AND model_name = ? AND replica_index = ?", nodeID, modelName, replicaIndex).
-		Delete(&NodeModel{}).Error; err != nil {
+	// A load owner removes its own replica row inside the fence, so a stale
+	// owner cannot delete the row of the attempt that replaced it.
+	if err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := requireLoadOwnershipFor(ctx, tx, true); err != nil {
+			return err
+		}
+		return tx.Where("node_id = ? AND model_name = ? AND replica_index = ?", nodeID, modelName, replicaIndex).
+			Delete(&NodeModel{}).Error
+	}); err != nil {
 		return err
 	}
 	r.fireReplicaRemoved(modelName, nodeID, replicaIndex)
 	return nil
+}
+
+// RemoveIdleNodeModel removes the replica row nm only while it is still the
+// idle replica that a sweep read: loaded, no request in flight, and not used
+// since nm.LastUsed. It reports whether it removed the row. A sweep unloads
+// a replica only after this succeeds, so a request that took the replica
+// after the sweep read it keeps its backend.
+func (r *NodeRegistry) RemoveIdleNodeModel(ctx context.Context, nm NodeModel) (bool, error) {
+	res := r.db.WithContext(ctx).
+		Where("id = ? AND state = ? AND in_flight = 0 AND last_used <= ?", nm.ID, "loaded", nm.LastUsed).
+		Delete(&NodeModel{})
+	if res.Error != nil {
+		return false, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return false, nil
+	}
+	r.fireReplicaRemoved(nm.ModelName, nm.NodeID, nm.ReplicaIndex)
+	return true, nil
 }
 
 // RemoveAllNodeModelReplicas removes every replica of modelName on nodeID.
@@ -1648,12 +2155,14 @@ func (r *NodeRegistry) RemoveAllNodeModelReplicas(ctx context.Context, nodeID, m
 	return nil
 }
 
-// FindNodesWithModel returns nodes that have the given model loaded.
+// FindNodesWithModel returns nodes that have the given model loaded. A
+// draining node counts: its replicas still run until they leave, so an unload
+// or a file upgrade of the model must reach them too.
 func (r *NodeRegistry) FindNodesWithModel(ctx context.Context, modelName string) ([]BackendNode, error) {
 	var nodes []BackendNode
 	if err := r.db.WithContext(ctx).Joins("JOIN node_models ON node_models.node_id = backend_nodes.id").
-		Where("node_models.model_name = ? AND node_models.state = ? AND backend_nodes.status = ?",
-			modelName, "loaded", StatusHealthy).
+		Where("node_models.model_name = ? AND node_models.state = ? AND backend_nodes.status IN ?",
+			modelName, "loaded", servingNodeStatuses).
 		Where("NOT EXISTS (SELECT 1 FROM model_config_states WHERE model_config_states.model_name = node_models.model_name) OR node_models.config_revision = (SELECT config_revision FROM model_config_states WHERE model_config_states.model_name = node_models.model_name)").
 		Order("node_models.in_flight ASC").
 		Find(&nodes).Error; err != nil {
@@ -1689,12 +2198,32 @@ type RoutePreference struct {
 // spec ("agrees with PickBestReplica on a seeded dataset") fails fast if they
 // drift.
 //
+// One deliberate difference: when a carrier weight source is set (distributed
+// mode), the ORDER BY adds the carrier weight after in_flight, and puts a
+// replica behind a data-limited relay last (see warmOrder). PickBestReplica has
+// no such key. With no source the two agree exactly.
+//
 // When candidateNodeIDs is non-empty, only nodes in that set are considered.
 // Pass nil (or empty) to consider any node. This lets callers pre-filter by
 // NodeSelector so a cached replica on a now-excluded node isn't picked over a
 // matching replica elsewhere — the selector-mismatch fall-through path used to
 // trigger an eviction-busy loop when both sides had the model loaded.
 func (r *NodeRegistry) FindAndLockNodeWithModel(ctx context.Context, modelName string, candidateNodeIDs []string, pref *RoutePreference) (*BackendNode, *NodeModel, error) {
+	return r.findAndLockReplica(ctx, modelName, StatusHealthy, candidateNodeIDs, nil, pref, -1)
+}
+
+// FindAndLockDrainingReplica locks the least busy loaded replica of modelName
+// on a draining node that matches selector. The router uses it when no
+// healthy node has the model, and when the healthy replicas are busier than
+// a draining one (inFlightBelow, the in-flight count of the least busy
+// healthy replica; a negative value takes any replica). A draining node
+// keeps serving the replicas it has until they leave, so a drain never
+// leaves a model with no replica while a request waits.
+func (r *NodeRegistry) FindAndLockDrainingReplica(ctx context.Context, modelName string, selector map[string]string, inFlightBelow int) (*BackendNode, *NodeModel, error) {
+	return r.findAndLockReplica(ctx, modelName, StatusDraining, nil, selector, nil, inFlightBelow)
+}
+
+func (r *NodeRegistry) findAndLockReplica(ctx context.Context, modelName, nodeStatus string, candidateNodeIDs []string, selector map[string]string, pref *RoutePreference, inFlightBelow int) (*BackendNode, *NodeModel, error) {
 	var nm NodeModel
 	var node BackendNode
 
@@ -1736,12 +2265,16 @@ func (r *NodeRegistry) FindAndLockNodeWithModel(ctx context.Context, modelName s
 		base := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 			Joins("JOIN backend_nodes ON backend_nodes.id = node_models.node_id").
 			Where("node_models.model_name = ? AND node_models.state = ? AND backend_nodes.status = ?",
-				modelName, "loaded", StatusHealthy)
+				modelName, "loaded", nodeStatus).
+			Scopes(onNodesMatching(selector))
 		if hasCurrentRevision {
 			base = base.Where("node_models.config_revision = ?", currentState.ConfigRevision)
 		}
 		if len(candidateNodeIDs) > 0 {
 			base = base.Where("node_models.node_id IN ?", candidateNodeIDs)
+		}
+		if inFlightBelow >= 0 {
+			base = base.Where("node_models.in_flight < ?", inFlightBelow)
 		}
 
 		picked := false
@@ -1759,7 +2292,7 @@ func (r *NodeRegistry) FindAndLockNodeWithModel(ctx context.Context, modelName s
 		}
 		if !picked {
 			if err := base.
-				Order("node_models.in_flight ASC, node_models.last_used ASC, backend_nodes.available_vram DESC").
+				Scopes(func(q *gorm.DB) *gorm.DB { return q.Clauses(r.warmOrder(ctx)) }).
 				First(&nm).Error; err != nil {
 				return err
 			}
@@ -1772,7 +2305,7 @@ func (r *NodeRegistry) FindAndLockNodeWithModel(ctx context.Context, modelName s
 			return err
 		}
 
-		if err := tx.Where("id = ? AND status = ?", nm.NodeID, StatusHealthy).
+		if err := tx.Where("id = ? AND status = ?", nm.NodeID, nodeStatus).
 			First(&node).Error; err != nil {
 			return err
 		}
@@ -1907,7 +2440,7 @@ func (r *NodeRegistry) FindLeastLoadedNode(ctx context.Context) (*BackendNode, e
 		Group("node_id")
 
 	err := query.Joins("LEFT JOIN (?) AS load ON load.node_id = backend_nodes.id", subquery).
-		Order("COALESCE(load.total_inflight, 0) ASC, backend_nodes.available_vram DESC").
+		Scopes(r.weightTail(ctx, "COALESCE(load.total_inflight, 0) ASC, backend_nodes.available_vram DESC")).
 		First(&node).Error
 	if err != nil {
 		return nil, fmt.Errorf("finding least loaded node: %w", err)
@@ -1926,7 +2459,7 @@ func (r *NodeRegistry) FindIdleNode(ctx context.Context) (*BackendNode, error) {
 		Where("node_models.state = ?", "loaded").
 		Group("node_id")
 	err := db.Where("status = ? AND node_type = ? AND id NOT IN (?)", StatusHealthy, NodeTypeBackend, loadedModels).
-		Order("available_vram DESC").
+		Scopes(r.weightTail(ctx, "available_vram DESC")).
 		First(&node).Error
 	if err != nil {
 		return nil, err
@@ -2000,10 +2533,13 @@ func (r *NodeRegistry) FindNodeForModel(ctx context.Context, modelName string) (
 }
 
 // FindLRUModel returns the least-recently-used model on a node.
-func (r *NodeRegistry) FindLRUModel(ctx context.Context, nodeID string) (*NodeModel, error) {
+func (r *NodeRegistry) FindLRUModel(ctx context.Context, nodeID string, excludeModels []string) (*NodeModel, error) {
 	var nm NodeModel
-	err := currentModelRevision(r.db.WithContext(ctx)).Where("node_models.node_id = ? AND node_models.state = ? AND node_models.in_flight = 0", nodeID, "loaded").
-		Order("last_used ASC").First(&nm).Error
+	q := currentModelRevision(r.db.WithContext(ctx)).Where("node_models.node_id = ? AND node_models.state = ? AND node_models.in_flight = 0", nodeID, "loaded")
+	if len(excludeModels) > 0 {
+		q = q.Where("node_models.model_name NOT IN ?", excludeModels)
+	}
+	err := q.Order("last_used ASC").First(&nm).Error
 	if err != nil {
 		return nil, fmt.Errorf("finding LRU model on node %s: %w", nodeID, err)
 	}
@@ -2110,6 +2646,21 @@ func (r *NodeRegistry) GetAllNodeLabelsMap(ctx context.Context) (map[string]map[
 	return result, nil
 }
 
+// LabelValuesOfHealthy returns the distinct values of the label key on the
+// healthy nodes of nodeType that carry every label of selector. It reads only
+// those rows, so a caller on a hot path does not load the whole label table.
+func (r *NodeRegistry) LabelValuesOfHealthy(ctx context.Context, nodeType string, selector map[string]string, key string) ([]string, error) {
+	db := r.db.WithContext(ctx).Model(&NodeLabel{}).
+		Joins("JOIN backend_nodes ON backend_nodes.id = node_labels.node_id").
+		Where("node_labels.key = ? AND node_labels.value <> '' AND backend_nodes.status = ? AND backend_nodes.node_type = ?", key, StatusHealthy, nodeType)
+	for k, v := range selector {
+		db = db.Where("EXISTS (SELECT 1 FROM node_labels AS s WHERE s.node_id = node_labels.node_id AND s.key = ? AND s.value = ?)", k, v)
+	}
+	var values []string
+	err := db.Distinct().Pluck("node_labels.value", &values).Error
+	return values, err
+}
+
 // --- Selector-based queries ---
 
 // FindNodesBySelector returns healthy backend nodes matching ALL key-value pairs in the selector.
@@ -2147,19 +2698,19 @@ func (r *NodeRegistry) FindNodeWithVRAMFromSet(ctx context.Context, minBytes uin
 
 	// Try idle nodes with enough effectively-free VRAM first.
 	var node BackendNode
-	err := db.Where("status = ? AND node_type = ? AND (available_vram - reserved_vram) >= ? AND id NOT IN (?) AND id IN ?",
+	err := db.Where("status = ? AND node_type = ? AND (available_vram - reserved_vram - headroom_vram) >= ? AND id NOT IN (?) AND id IN ?",
 		StatusHealthy, NodeTypeBackend, minBytes, loadedModels, nodeIDs).
-		Order("(available_vram - reserved_vram) DESC").
+		Scopes(r.weightTail(ctx, "(available_vram - reserved_vram) DESC")).
 		First(&node).Error
 	if err == nil {
 		return &node, nil
 	}
 
 	// Fall back to least-loaded nodes with enough effectively-free VRAM
-	err = db.Where("status = ? AND node_type = ? AND (available_vram - reserved_vram) >= ? AND backend_nodes.id IN ?",
+	err = db.Where("status = ? AND node_type = ? AND (available_vram - reserved_vram - headroom_vram) >= ? AND backend_nodes.id IN ?",
 		StatusHealthy, NodeTypeBackend, minBytes, nodeIDs).
 		Joins("LEFT JOIN (?) AS load ON load.node_id = backend_nodes.id", subquery).
-		Order("COALESCE(load.total_inflight, 0) ASC, (backend_nodes.available_vram - backend_nodes.reserved_vram) DESC").
+		Scopes(r.weightTail(ctx, "COALESCE(load.total_inflight, 0) ASC, (backend_nodes.available_vram - backend_nodes.reserved_vram) DESC")).
 		First(&node).Error
 	if err != nil {
 		return nil, fmt.Errorf("no healthy nodes in set with %d bytes available VRAM: %w", minBytes, err)
@@ -2177,7 +2728,7 @@ func (r *NodeRegistry) FindIdleNodeFromSet(ctx context.Context, nodeIDs []string
 		Where("node_models.state = ?", "loaded").
 		Group("node_id")
 	err := db.Where("status = ? AND node_type = ? AND id NOT IN (?) AND id IN ?", StatusHealthy, NodeTypeBackend, loadedModels, nodeIDs).
-		Order("available_vram DESC").
+		Scopes(r.weightTail(ctx, "available_vram DESC")).
 		First(&node).Error
 	if err != nil {
 		return nil, err
@@ -2198,7 +2749,7 @@ func (r *NodeRegistry) FindLeastLoadedNodeFromSet(ctx context.Context, nodeIDs [
 		Group("node_id")
 
 	err := query.Joins("LEFT JOIN (?) AS load ON load.node_id = backend_nodes.id", subquery).
-		Order("COALESCE(load.total_inflight, 0) ASC, backend_nodes.available_vram DESC").
+		Scopes(r.weightTail(ctx, "COALESCE(load.total_inflight, 0) ASC, backend_nodes.available_vram DESC")).
 		First(&node).Error
 	if err != nil {
 		return nil, fmt.Errorf("finding least loaded node in set: %w", err)
@@ -2220,7 +2771,7 @@ func (r *NodeRegistry) SetModelScheduling(ctx context.Context, config *ModelSche
 			DoUpdates: clause.AssignmentColumns([]string{
 				"node_selector", "min_replicas", "max_replicas", "spread_all",
 				"route_policy", "balance_abs_threshold", "balance_rel_threshold", "min_prefix_match",
-				"target_model", "updated_at",
+				"routing_scorer_weights", "upgrade_strategy", "target_model", "updated_at",
 			}),
 		}).
 		Create(config).Error
@@ -2265,14 +2816,27 @@ func (r *NodeRegistry) ListModelSchedulings(ctx context.Context) ([]ModelSchedul
 	return configs, err
 }
 
-// ListAutoScalingConfigs returns scheduling configs where auto-scaling is enabled.
+// ListAutoScalingConfigs returns the scheduling configs where auto-scaling is
+// enabled, leaving out every rule that another rule overrides (see
+// markShadowed). The replica reconciler acts on these, so a rule whose alias
+// this frontend resolves from an outdated config keeps the stored target
+// instead (see applyCurrentTarget).
+//
+// Every rule is read, not only the auto-scaling ones, because a rule without
+// replica bounds can still govern a model: the router places that model by it
+// alone, so an alias rule it overrides must not scale the model elsewhere.
 func (r *NodeRegistry) ListAutoScalingConfigs(ctx context.Context) ([]ModelSchedulingConfig, error) {
 	var configs []ModelSchedulingConfig
-	err := r.db.WithContext(ctx).Where("min_replicas > 0 OR max_replicas > 0 OR spread_all = ?", true).Find(&configs).Error
-	for i := range configs {
-		r.applyTarget(&configs[i])
+	if err := r.db.WithContext(ctx).Find(&configs).Error; err != nil {
+		return nil, err
 	}
-	return configs, err
+	for i := range configs {
+		r.applyCurrentTarget(ctx, &configs[i])
+	}
+	markShadowed(configs)
+	return slices.DeleteFunc(configs, func(cfg ModelSchedulingConfig) bool {
+		return cfg.Shadowed || (cfg.MinReplicas <= 0 && cfg.MaxReplicas <= 0 && !cfg.SpreadAll)
+	}), nil
 }
 
 // DeleteModelScheduling removes a scheduling config by model name.
@@ -2282,11 +2846,31 @@ func (r *NodeRegistry) DeleteModelScheduling(ctx context.Context, modelName stri
 
 // CountLoadedReplicas returns the number of loaded replicas for a model.
 func (r *NodeRegistry) CountLoadedReplicas(ctx context.Context, modelName string) (int64, error) {
+	return r.CountLoadedReplicasMatching(ctx, modelName, nil)
+}
+
+// CountLoadedReplicasMatching returns the number of loaded replicas for a
+// model on nodes whose labels match selector. An empty selector matches every
+// node. Unlike FindNodesBySelector it does not look at node health, so a
+// replica on a node that briefly misses a heartbeat still counts.
+func (r *NodeRegistry) CountLoadedReplicasMatching(ctx context.Context, modelName string, selector map[string]string) (int64, error) {
 	var count int64
 	err := currentModelRevision(r.db.WithContext(ctx).Model(&NodeModel{})).
+		Scopes(onNodesMatching(selector)).
 		Where("node_models.model_name = ? AND node_models.state = ?", modelName, "loaded").
 		Count(&count).Error
 	return count, err
+}
+
+// onNodesMatching limits a node_models query to rows on nodes whose labels
+// match selector. An empty selector leaves the query unchanged.
+func onNodesMatching(selector map[string]string) func(*gorm.DB) *gorm.DB {
+	return func(db *gorm.DB) *gorm.DB {
+		for k, v := range selector {
+			db = db.Where("EXISTS (SELECT 1 FROM node_labels WHERE node_labels.node_id = node_models.node_id AND node_labels.key = ? AND node_labels.value = ?)", k, v)
+		}
+		return db
+	}
 }
 
 // FindNodesWithFreeSlot returns healthy backend nodes that have at least one
@@ -2326,6 +2910,11 @@ func (r *NodeRegistry) FindNodesWithFreeSlot(ctx context.Context, modelName stri
 // current_replicas[n,m]). When candidateNodeIDs is empty all healthy backend
 // nodes are considered.
 //
+// The model limit of a node (max_active_backends of its memory policy) caps
+// what it can take. With model swap off the node can take only its free
+// model slots (CountNodeReplicas); with swap on it can unload other models,
+// so it can take up to the limit minus the replicas of this model it holds.
+//
 // The reconciler uses this to bound MinReplicas at what the cluster can
 // actually host, preventing the "scale-up forever" loop from #9XXX where a
 // MinReplicas=2 with one worker × one slot churned the model every 30s.
@@ -2335,24 +2924,40 @@ func (r *NodeRegistry) ClusterCapacityForModel(ctx context.Context, modelName st
 	if len(candidateNodeIDs) > 0 {
 		q = q.Where("id IN ?", candidateNodeIDs)
 	}
-	subq := currentModelRevision(r.db.Model(&NodeModel{})).
-		Select("node_id, COUNT(*) as cnt").
-		Where("node_models.model_name = ? AND node_models.state <> ?", modelName, "unloading").
-		Group("node_id")
-
-	var nodes []struct {
-		MaxReplicasPerModel int
-		Loaded              int
-	}
-	err := q.Select("backend_nodes.max_replicas_per_model AS max_replicas_per_model, COALESCE(rc.cnt, 0) AS loaded").
-		Joins("LEFT JOIN (?) AS rc ON rc.node_id = backend_nodes.id", subq).
-		Scan(&nodes).Error
-	if err != nil {
+	var nodes []BackendNode
+	if err := q.Find(&nodes).Error; err != nil {
 		return 0, fmt.Errorf("computing cluster capacity for %s: %w", modelName, err)
 	}
+	var counts []struct {
+		NodeID string
+		Cnt    int
+	}
+	if err := currentModelRevision(r.db.WithContext(ctx).Model(&NodeModel{})).
+		Select("node_id, COUNT(*) as cnt").
+		Where("node_models.model_name = ? AND node_models.state <> ?", modelName, "unloading").
+		Group("node_id").
+		Scan(&counts).Error; err != nil {
+		return 0, fmt.Errorf("computing cluster capacity for %s: %w", modelName, err)
+	}
+	held := make(map[string]int, len(counts))
+	for _, c := range counts {
+		held[c.NodeID] = c.Cnt
+	}
 	total := 0
-	for _, n := range nodes {
-		free := n.MaxReplicasPerModel - n.Loaded
+	for i := range nodes {
+		n := &nodes[i]
+		free := n.MaxReplicasPerModel - held[n.ID]
+		if pol := r.NodePolicy(n); pol.MaxActiveBackends > 0 && free > 0 {
+			limitFree := pol.MaxActiveBackends - held[n.ID]
+			if !pol.ModelSwap {
+				used, err := r.CountNodeReplicas(ctx, n.ID, modelName)
+				if err != nil {
+					return 0, fmt.Errorf("computing cluster capacity for %s: %w", modelName, err)
+				}
+				limitFree = pol.MaxActiveBackends - used
+			}
+			free = min(free, limitFree)
+		}
 		if free > 0 {
 			total += free
 		}
@@ -2452,6 +3057,34 @@ func (r *NodeRegistry) ResetMaxReplicasPerModel(ctx context.Context, nodeID stri
 	return nil
 }
 
+// SetSplitServer declares a node a split server, or clears the declaration,
+// as the admin's choice: a re-registration keeps it until ResetSplitServer.
+func (r *NodeRegistry) SetSplitServer(ctx context.Context, nodeID string, on bool) error {
+	res := r.db.WithContext(ctx).Model(&BackendNode{}).Where("id = ?", nodeID).
+		Updates(map[string]any{"split_server": on, "split_server_manually_set": true})
+	if res.Error != nil {
+		return fmt.Errorf("updating the split server declaration of %s: %w", nodeID, res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("node %s not found", nodeID)
+	}
+	return nil
+}
+
+// ResetSplitServer hands the split server declaration back to the start flag
+// of the worker: the next registration sets it. The current value stays.
+func (r *NodeRegistry) ResetSplitServer(ctx context.Context, nodeID string) error {
+	res := r.db.WithContext(ctx).Model(&BackendNode{}).Where("id = ?", nodeID).
+		Update("split_server_manually_set", false)
+	if res.Error != nil {
+		return fmt.Errorf("resetting the split server declaration of %s: %w", nodeID, res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("node %s not found", nodeID)
+	}
+	return nil
+}
+
 // UpdateVRAMBudget sets a node's VRAM allocation cap as a sticky admin override.
 // It resolves the budget against the node's raw TotalVRAM, stores the ceiling,
 // and immediately re-caps available_vram so the scheduler reflects the change
@@ -2469,7 +3102,7 @@ func (r *NodeRegistry) UpdateVRAMBudget(ctx context.Context, nodeID, budget stri
 			ColVRAMBudget:              budget,
 			ColVRAMBudgetBytes:         ceiling,
 			"vram_budget_manually_set": true,
-			ColAvailableVRAM:           capAvailable(node.AvailableVRAM, ceiling),
+			ColAvailableVRAM:           capAvailable(uncapAvailable(node.AvailableVRAM, node.VRAMBudgetBytes, node.TotalVRAM), ceiling, node.TotalVRAM),
 		})
 	if res.Error != nil {
 		return fmt.Errorf("updating vram_budget on %s: %w", nodeID, res.Error)
@@ -2488,10 +3121,18 @@ func (r *NodeRegistry) UpdateVRAMBudget(ctx context.Context, nodeID, budget stri
 // ResetVRAMBudget clears the admin override and the resolved ceiling, handing
 // budget control back to the worker's reported budget on next register.
 func (r *NodeRegistry) ResetVRAMBudget(ctx context.Context, nodeID string) error {
+	node, err := r.Get(ctx, nodeID)
+	if err != nil {
+		return err
+	}
+	// The worker's budget, else the cluster default, applies again.
+	budget := r.effectiveVRAMBudget(&BackendNode{LimitsWorker: node.LimitsWorker})
+	ceiling := r.resolveVRAMBudgetBytes(budget, node.TotalVRAM)
 	res := r.db.WithContext(ctx).Model(&BackendNode{}).Where("id = ?", nodeID).
 		Updates(map[string]any{
-			ColVRAMBudget:              "",
-			ColVRAMBudgetBytes:         0,
+			ColVRAMBudget:              budget,
+			ColVRAMBudgetBytes:         ceiling,
+			ColAvailableVRAM:           capAvailable(uncapAvailable(node.AvailableVRAM, node.VRAMBudgetBytes, node.TotalVRAM), ceiling, node.TotalVRAM),
 			"vram_budget_manually_set": false,
 		})
 	if res.Error != nil {
@@ -2576,10 +3217,12 @@ func (r *NodeRegistry) ListWithExtras(ctx context.Context) ([]NodeWithExtras, er
 	result := make([]NodeWithExtras, len(nodes))
 	for i, n := range nodes {
 		result[i] = NodeWithExtras{
-			BackendNode:   n,
-			ModelCount:    countMap[n.ID],
-			InFlightCount: inFlightMap[n.ID],
-			Labels:        labelsMap[n.ID],
+			BackendNode:     n,
+			ModelCount:      countMap[n.ID],
+			InFlightCount:   inFlightMap[n.ID],
+			Labels:          labelsMap[n.ID],
+			LoadHistory:     r.loadHist.snapshot(n.ID),
+			LeavingReplicas: leavingReplicas(n.Status, countMap[n.ID]),
 		}
 	}
 	return result, nil
@@ -2690,8 +3333,8 @@ func (r *NodeRegistry) DeleteStalePendingBackendOps(ctx context.Context, grace t
 	cutoff := time.Now().Add(-grace)
 	// Draining nodes are cleared immediately (admin action; model rows already
 	// purged). Offline AND unhealthy nodes are cleared only once their heartbeat
-	// is older than the grace window: a node marked unhealthy on a NATS
-	// ErrNoResponders never transitions to offline (health.go skips re-marking
+	// is older than the grace window: a node marked unhealthy on an
+	// ErrNoRoute never transitions to offline (health.go skips re-marking
 	// it), so without including unhealthy here its ops would leak exactly like
 	// the offline case. A node with a fresh heartbeat (last_heartbeat > cutoff)
 	// is recovering and keeps its op for retry.

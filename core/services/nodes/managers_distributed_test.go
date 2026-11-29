@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"runtime"
 	"sync"
 	"time"
@@ -18,6 +19,8 @@ import (
 	"github.com/mudler/LocalAI/core/services/galleryop"
 	"github.com/mudler/LocalAI/core/services/messaging"
 	"github.com/mudler/LocalAI/core/services/testutil"
+	"github.com/mudler/LocalAI/core/services/workerctl"
+	"github.com/mudler/LocalAI/pkg/system"
 )
 
 // scriptedMessagingClient maps a NATS subject to a canned reply payload
@@ -28,21 +31,8 @@ type scriptedMessagingClient struct {
 	replies                    map[string][]byte
 	errs                       map[string]error
 	calls                      []requestCall
-	matchedReplies             map[string][]matchedReply
-	publishes                  []progressPublishCall
 	scheduledProgressPublishes []scheduledProgressPublish
 	subscribes                 []string
-}
-
-// progressPublishCall records a single Publish invocation. The progress
-// publisher tests assert on the sequence of BackendInstallProgressEvent
-// values written to a per-op subject, so we capture both subject and the
-// decoded event. Named to avoid clashing with the simpler `publishCall`
-// already defined in unloader_test.go (which stores raw JSON bytes for
-// non-progress assertions).
-type progressPublishCall struct {
-	Subject string
-	Event   messaging.BackendInstallProgressEvent
 }
 
 // scheduledProgressPublish queues a batch of BackendInstallProgressEvent
@@ -52,18 +42,7 @@ type progressPublishCall struct {
 // delivered as soon as the subscription appears.
 type scheduledProgressPublish struct {
 	subject string
-	events  []messaging.BackendInstallProgressEvent
-}
-
-// matchedReply lets a test script a canned reply that only fires when the
-// inbound request matches a predicate. Used by scriptReplyMatching to
-// distinguish "install Force=true" (the fallback) from "install Force=false"
-// on the same subject.
-type matchedReply struct {
-	pred        func(messaging.BackendInstallRequest) bool
-	reply       []byte
-	fallback    []byte
-	fallbackErr error
+	events  []workerctl.BackendInstallProgressEvent
 }
 
 func newScriptedMessagingClient() *scriptedMessagingClient {
@@ -97,58 +76,10 @@ func (s *scriptedMessagingClient) scriptNoResponders(subject string) {
 	s.errs[subject] = nats.ErrNoResponders
 }
 
-// scriptReplyMatching is like scriptReply but the canned reply only fires
-// when the inbound request payload matches `pred(req)`. Lets tests
-// differentiate "install with Force=true" from "install Force=false" on
-// the same subject — useful for asserting the rolling-update fallback
-// path actually sets Force=true on its retry.
-//
-// If `pred` returns false (or the unmarshal of the payload into the
-// predicate's expected type fails), the subject falls through to whatever
-// was scripted before (or to the unscripted default ErrNoResponders).
-func (s *scriptedMessagingClient) scriptReplyMatching(subject string, pred func(messaging.BackendInstallRequest) bool, reply messaging.BackendInstallReply) {
-	raw, err := json.Marshal(reply)
-	Expect(err).ToNot(HaveOccurred())
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	prev := s.replies[subject] // may be nil — that's fine
-	prevErr := s.errs[subject] // may be nil — that's fine
-	if s.matchedReplies == nil {
-		s.matchedReplies = map[string][]matchedReply{}
-	}
-	s.matchedReplies[subject] = append(s.matchedReplies[subject], matchedReply{
-		pred:        pred,
-		reply:       raw,
-		fallback:    prev,
-		fallbackErr: prevErr,
-	})
-}
-
 func (s *scriptedMessagingClient) Request(subject string, data []byte, timeout time.Duration) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, requestCall{Subject: subject, Data: data, Timeout: timeout})
-
-	// Predicate-matched replies take precedence over flat scriptReply.
-	if matchers, ok := s.matchedReplies[subject]; ok {
-		var req messaging.BackendInstallRequest
-		_ = json.Unmarshal(data, &req)
-		for _, m := range matchers {
-			if m.pred(req) {
-				return m.reply, nil
-			}
-		}
-		// No predicate matched — fall through to the recorded fallback
-		// (whatever was scripted before scriptReplyMatching took over).
-		if matchers[0].fallback != nil {
-			return matchers[0].fallback, nil
-		}
-		if matchers[0].fallbackErr != nil {
-			return nil, matchers[0].fallbackErr
-		}
-		// No fallback either — default to ErrNoResponders.
-		return nil, nats.ErrNoResponders
-	}
 
 	if err, ok := s.errs[subject]; ok && err != nil {
 		return nil, err
@@ -161,45 +92,17 @@ func (s *scriptedMessagingClient) Request(subject string, data []byte, timeout t
 	return nil, &fakeNoRespondersErr{}
 }
 
-// Publish records each call so progress-publisher tests can assert on the
-// stream of events written to a subject. The real messaging.Client JSON
-// encodes the payload before sending, but our publisher hands a typed
-// struct directly, so we handle both shapes.
-func (s *scriptedMessagingClient) Publish(subject string, data any) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	switch ev := data.(type) {
-	case messaging.BackendInstallProgressEvent:
-		s.publishes = append(s.publishes, progressPublishCall{Subject: subject, Event: ev})
-	case []byte:
-		var e messaging.BackendInstallProgressEvent
-		_ = json.Unmarshal(ev, &e)
-		s.publishes = append(s.publishes, progressPublishCall{Subject: subject, Event: e})
-	}
+// Publish drops every event: no spec reads what the frontend publishes
+// through this fake.
+func (s *scriptedMessagingClient) Publish(string, any) error {
 	return nil
-}
-
-// publishCalls returns every BackendInstallProgressEvent that was published
-// to `subject`, in order. Lets tests assert on debounce behavior without
-// depending on internal Publish timing.
-func (s *scriptedMessagingClient) publishCalls(subject string) []messaging.BackendInstallProgressEvent {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	out := make([]messaging.BackendInstallProgressEvent, 0)
-	for _, c := range s.publishes {
-		if c.Subject != subject {
-			continue
-		}
-		out = append(out, c.Event)
-	}
-	return out
 }
 
 // scheduleProgressPublish queues a set of BackendInstallProgressEvent values
 // to be delivered on the next Subscribe call matching the per-op progress
 // subject. A short delay before delivery gives the subscriber time to install
 // its message handler before the events arrive.
-func (s *scriptedMessagingClient) scheduleProgressPublish(nodeID, opID string, events []messaging.BackendInstallProgressEvent) {
+func (s *scriptedMessagingClient) scheduleProgressPublish(nodeID, opID string, events []workerctl.BackendInstallProgressEvent) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.scheduledProgressPublishes = append(s.scheduledProgressPublishes, scheduledProgressPublish{
@@ -324,6 +227,9 @@ func (stubLocalBackendManager) CheckUpgrades(_ context.Context) (map[string]gall
 	return nil, nil
 }
 func (stubLocalBackendManager) IsDistributed() bool { return false }
+func (stubLocalBackendManager) BackendAvailable(_ string) (bool, error) {
+	return false, nil
+}
 
 var _ = Describe("DistributedBackendManager", func() {
 	var (
@@ -347,9 +253,10 @@ var _ = Describe("DistributedBackendManager", func() {
 		mc = newScriptedMessagingClient()
 		adapter = NewRemoteUnloaderAdapter(nil, mc, 3*time.Minute, 15*time.Minute)
 		mgr = &DistributedBackendManager{
-			local:    stubLocalBackendManager{},
-			adapter:  adapter,
-			registry: registry,
+			local:       stubLocalBackendManager{},
+			adapter:     adapter,
+			registry:    registry,
+			systemState: &system.SystemState{},
 		}
 		ctx = context.Background()
 	})
@@ -386,9 +293,9 @@ var _ = Describe("DistributedBackendManager", func() {
 				n2 := registerHealthyBackend("worker-b", "10.0.0.2:50051")
 
 				mc.scriptReply(messaging.SubjectNodeBackendInstall(n1.ID),
-					messaging.BackendInstallReply{Success: true, Address: "10.0.0.1:50100"})
+					workerctl.BackendInstallReply{Success: true, Address: "10.0.0.1:50100"})
 				mc.scriptReply(messaging.SubjectNodeBackendInstall(n2.ID),
-					messaging.BackendInstallReply{Success: true, Address: "10.0.0.2:50100"})
+					workerctl.BackendInstallReply{Success: true, Address: "10.0.0.2:50100"})
 
 				Expect(mgr.InstallBackend(ctx, op("vllm-development"), nil)).To(Succeed())
 			})
@@ -400,9 +307,9 @@ var _ = Describe("DistributedBackendManager", func() {
 				n2 := registerHealthyBackend("nvidia-thor", "10.0.0.2:50051")
 
 				mc.scriptReply(messaging.SubjectNodeBackendInstall(n1.ID),
-					messaging.BackendInstallReply{Success: false, Error: "no child with platform linux/arm64 in index quay.io/...master-cpu-vllm"})
+					workerctl.BackendInstallReply{Success: false, Error: "no child with platform linux/arm64 in index quay.io/...master-cpu-vllm"})
 				mc.scriptReply(messaging.SubjectNodeBackendInstall(n2.ID),
-					messaging.BackendInstallReply{Success: false, Error: "disk full"})
+					workerctl.BackendInstallReply{Success: false, Error: "disk full"})
 
 				err := mgr.InstallBackend(ctx, op("vllm-development"), nil)
 				Expect(err).To(HaveOccurred())
@@ -420,9 +327,9 @@ var _ = Describe("DistributedBackendManager", func() {
 				bad := registerHealthyBackend("worker-bad", "10.0.0.2:50051")
 
 				mc.scriptReply(messaging.SubjectNodeBackendInstall(ok.ID),
-					messaging.BackendInstallReply{Success: true, Address: "10.0.0.1:50100"})
+					workerctl.BackendInstallReply{Success: true, Address: "10.0.0.1:50100"})
 				mc.scriptReply(messaging.SubjectNodeBackendInstall(bad.ID),
-					messaging.BackendInstallReply{Success: false, Error: "out of memory"})
+					workerctl.BackendInstallReply{Success: false, Error: "out of memory"})
 
 				err := mgr.InstallBackend(ctx, op("vllm-development"), nil)
 				Expect(err).To(HaveOccurred())
@@ -459,7 +366,7 @@ var _ = Describe("DistributedBackendManager", func() {
 				other := registerHealthyBackend("worker-other", "10.0.0.2:50051")
 
 				mc.scriptReply(messaging.SubjectNodeBackendInstall(target.ID),
-					messaging.BackendInstallReply{Success: true, Address: "10.0.0.1:50100"})
+					workerctl.BackendInstallReply{Success: true, Address: "10.0.0.1:50100"})
 				// No reply scripted for `other`: if InstallBackend fans out
 				// to it, the fakeNoRespondersErr default would surface and
 				// the test would fail.
@@ -545,8 +452,8 @@ var _ = Describe("DistributedBackendManager", func() {
 				// The worker finished installing in the background. Script
 				// backend.list on the same scriptedMessagingClient so the
 				// manager's ListBackends fan-out reports the backend.
-				mc.scriptReply(messaging.SubjectNodeBackendList(node.ID), messaging.BackendListReply{
-					Backends: []messaging.NodeBackendInfo{{Name: "vllm"}},
+				mc.scriptReply(messaging.SubjectNodeBackendList(node.ID), workerctl.BackendListReply{
+					Backends: []workerctl.NodeBackendInfo{{Name: "vllm"}},
 				})
 
 				backends, listErr := mgr.ListBackends()
@@ -581,8 +488,8 @@ var _ = Describe("DistributedBackendManager", func() {
 
 				// Worker finishes installing in the background. backend.list now
 				// confirms presence; ListBackends should proactively clear the row.
-				mc.scriptReply(messaging.SubjectNodeBackendList(node.ID), messaging.BackendListReply{
-					Backends: []messaging.NodeBackendInfo{{Name: "vllm"}},
+				mc.scriptReply(messaging.SubjectNodeBackendList(node.ID), workerctl.BackendListReply{
+					Backends: []workerctl.NodeBackendInfo{{Name: "vllm"}},
 				})
 
 				backends, listErr := mgr.ListBackends()
@@ -599,8 +506,8 @@ var _ = Describe("DistributedBackendManager", func() {
 
 				Expect(registry.UpsertPendingBackendOp(ctx, node.ID, "vllm", OpBackendUpgrade, []byte("[]"))).To(Succeed())
 
-				mc.scriptReply(messaging.SubjectNodeBackendList(node.ID), messaging.BackendListReply{
-					Backends: []messaging.NodeBackendInfo{{Name: "vllm"}},
+				mc.scriptReply(messaging.SubjectNodeBackendList(node.ID), workerctl.BackendListReply{
+					Backends: []workerctl.NodeBackendInfo{{Name: "vllm"}},
 				})
 
 				_, listErr := mgr.ListBackends()
@@ -615,8 +522,8 @@ var _ = Describe("DistributedBackendManager", func() {
 			It("invokes progressCb once per worker-published progress event", func() {
 				node := registerHealthyBackend("worker-prog", "10.0.0.7:50051")
 
-				mc.scriptReply(messaging.SubjectNodeBackendInstall(node.ID), messaging.BackendInstallReply{Success: true, Address: "10.0.0.7:50051"})
-				mc.scheduleProgressPublish(node.ID, "op-prog-1", []messaging.BackendInstallProgressEvent{
+				mc.scriptReply(messaging.SubjectNodeBackendInstall(node.ID), workerctl.BackendInstallReply{Success: true, Address: "10.0.0.7:50051"})
+				mc.scheduleProgressPublish(node.ID, "op-prog-1", []workerctl.BackendInstallProgressEvent{
 					{OpID: "op-prog-1", NodeID: node.ID, Backend: "vllm", FileName: "vllm.tar", Current: "100 MB", Total: "1 GB", Percentage: 10},
 					{OpID: "op-prog-1", NodeID: node.ID, Backend: "vllm", FileName: "vllm.tar", Current: "1 GB", Total: "1 GB", Percentage: 100},
 				})
@@ -659,7 +566,7 @@ var _ = Describe("DistributedBackendManager", func() {
 		Context("InstallBackend tolerates silent (pre-Phase-2) workers", func() {
 			It("completes successfully even when no progress events are ever published", func() {
 				node := registerHealthyBackend("worker-silent", "10.0.0.8:50051")
-				mc.scriptReply(messaging.SubjectNodeBackendInstall(node.ID), messaging.BackendInstallReply{Success: true, Address: "10.0.0.8:50051"})
+				mc.scriptReply(messaging.SubjectNodeBackendInstall(node.ID), workerctl.BackendInstallReply{Success: true, Address: "10.0.0.8:50051"})
 				// NO scheduleProgressPublish call - silent worker.
 
 				var ticks int
@@ -691,7 +598,7 @@ var _ = Describe("DistributedBackendManager", func() {
 				// mgr in the outer BeforeEach has progressSink=nil so the
 				// pre-existing specs keep verifying the no-sink behavior.
 				sink = &recordingProgressSink{}
-				appCfg := &config.ApplicationConfig{}
+				appCfg := &config.ApplicationConfig{SystemState: &system.SystemState{}}
 				mgr = NewDistributedBackendManager(appCfg, nil, adapter, registry, sink)
 				// stubLocalBackendManager mirrors the production behaviour
 				// where the frontend node rarely has the backend installed
@@ -702,7 +609,7 @@ var _ = Describe("DistributedBackendManager", func() {
 			It("emits a success entry for each healthy node visited", func() {
 				node := registerHealthyBackend("worker-ok", "10.0.0.9:50051")
 				mc.scriptReply(messaging.SubjectNodeBackendInstall(node.ID),
-					messaging.BackendInstallReply{Success: true, Address: "10.0.0.9:50051"})
+					workerctl.BackendInstallReply{Success: true, Address: "10.0.0.9:50051"})
 
 				opVal := op("vllm")
 				opVal.ID = "op-node-success"
@@ -731,9 +638,9 @@ var _ = Describe("DistributedBackendManager", func() {
 			It("emits downloading entries from progress events", func() {
 				node := registerHealthyBackend("worker-dl", "10.0.0.11:50051")
 				mc.scriptReply(messaging.SubjectNodeBackendInstall(node.ID),
-					messaging.BackendInstallReply{Success: true})
-				mc.scheduleProgressPublish(node.ID, "op-node-dl", []messaging.BackendInstallProgressEvent{
-					{OpID: "op-node-dl", NodeID: node.ID, Backend: "vllm", FileName: "vllm.tar", Current: "1 GB", Total: "1 GB", Percentage: 100, Phase: messaging.PhaseDownloading},
+					workerctl.BackendInstallReply{Success: true})
+				mc.scheduleProgressPublish(node.ID, "op-node-dl", []workerctl.BackendInstallProgressEvent{
+					{OpID: "op-node-dl", NodeID: node.ID, Backend: "vllm", FileName: "vllm.tar", Current: "1 GB", Total: "1 GB", Percentage: 100, Phase: workerctl.PhaseDownloading},
 				})
 
 				opVal := op("vllm")
@@ -766,13 +673,13 @@ var _ = Describe("DistributedBackendManager", func() {
 		scriptInstalled := func(backend string, nodeIDs ...string) {
 			for _, id := range nodeIDs {
 				mc.scriptReply(messaging.SubjectNodeBackendList(id),
-					messaging.BackendListReply{Backends: []messaging.NodeBackendInfo{{Name: backend}}})
+					workerctl.BackendListReply{Backends: []workerctl.NodeBackendInfo{{Name: backend}}})
 			}
 		}
 		scriptNoBackends := func(nodeIDs ...string) {
 			for _, id := range nodeIDs {
 				mc.scriptReply(messaging.SubjectNodeBackendList(id),
-					messaging.BackendListReply{Backends: nil})
+					workerctl.BackendListReply{Backends: nil})
 			}
 		}
 
@@ -783,9 +690,9 @@ var _ = Describe("DistributedBackendManager", func() {
 
 				scriptInstalled("vllm-development", n1.ID, n2.ID)
 				mc.scriptReply(messaging.SubjectNodeBackendUpgrade(n1.ID),
-					messaging.BackendUpgradeReply{Success: false, Error: "image manifest not found"})
+					workerctl.BackendUpgradeReply{Success: false, Error: "image manifest not found"})
 				mc.scriptReply(messaging.SubjectNodeBackendUpgrade(n2.ID),
-					messaging.BackendUpgradeReply{Success: false, Error: "registry unauthorized"})
+					workerctl.BackendUpgradeReply{Success: false, Error: "registry unauthorized"})
 
 				err := mgr.UpgradeBackend(ctx, upgradeOp("vllm-development"), nil)
 				Expect(err).To(HaveOccurred())
@@ -801,7 +708,7 @@ var _ = Describe("DistributedBackendManager", func() {
 				n1 := registerHealthyBackend("worker-a", "10.0.0.1:50051")
 				scriptInstalled("vllm-development", n1.ID)
 				mc.scriptReply(messaging.SubjectNodeBackendUpgrade(n1.ID),
-					messaging.BackendUpgradeReply{Success: true})
+					workerctl.BackendUpgradeReply{Success: true})
 				Expect(mgr.UpgradeBackend(ctx, upgradeOp("vllm-development"), nil)).To(Succeed())
 			})
 		})
@@ -819,7 +726,7 @@ var _ = Describe("DistributedBackendManager", func() {
 				scriptInstalled("cpu-insightface-development", has.ID)
 				scriptNoBackends(lacks.ID)
 				mc.scriptReply(messaging.SubjectNodeBackendUpgrade(has.ID),
-					messaging.BackendUpgradeReply{Success: true})
+					workerctl.BackendUpgradeReply{Success: true})
 				// Deliberately don't script SubjectNodeBackendUpgrade for `lacks`:
 				// if the manager attempts it, the scripted-client default returns
 				// fakeNoRespondersErr and the assertion below fails loudly.
@@ -847,9 +754,9 @@ var _ = Describe("DistributedBackendManager", func() {
 
 				scriptInstalled("vllm-development", n1.ID, n2.ID)
 				mc.scriptReply(messaging.SubjectNodeBackendUpgrade(n1.ID),
-					messaging.BackendUpgradeReply{Success: true})
+					workerctl.BackendUpgradeReply{Success: true})
 				mc.scriptReply(messaging.SubjectNodeBackendUpgrade(n2.ID),
-					messaging.BackendUpgradeReply{Success: true})
+					workerctl.BackendUpgradeReply{Success: true})
 
 				op := upgradeOp("vllm-development")
 				op.TargetNodeID = n2.ID
@@ -877,7 +784,7 @@ var _ = Describe("DistributedBackendManager", func() {
 				scriptInstalled("vllm-development", has.ID)
 				scriptNoBackends(lacks.ID)
 				mc.scriptReply(messaging.SubjectNodeBackendUpgrade(has.ID),
-					messaging.BackendUpgradeReply{Success: true})
+					workerctl.BackendUpgradeReply{Success: true})
 
 				op := upgradeOp("vllm-development")
 				op.TargetNodeID = lacks.ID
@@ -914,32 +821,186 @@ var _ = Describe("DistributedBackendManager", func() {
 			})
 		})
 
-		// Rolling-update fallback: pre-2026-05-08 workers don't subscribe to
-		// backend.upgrade, so the manager catches nats.ErrNoResponders and
-		// re-fires the legacy backend.install Force=true on the same node.
-		// Drop these specs once the fallback path itself is removed (see
-		// managers_distributed.go UpgradeBackend godoc for the deprecation).
-		Context("rolling-update fallback", func() {
-			It("falls back to backend.install Force=true when upgrade returns ErrNoResponders", func() {
+		Context("a worker that is older than backend.upgrade", func() {
+			It("fails the upgrade on that worker without marking it unhealthy or counting a failed attempt", func() {
+				n := registerHealthyBackend("worker-old", "10.0.0.1:50051")
+				scriptInstalled("vllm-development", n.ID)
+				mc.scriptErr(messaging.SubjectNodeBackendUpgrade(n.ID), fmt.Errorf("control request: %w", workerctl.ErrVerbNotServed))
+
+				err := mgr.UpgradeBackend(ctx, upgradeOp("vllm-development"), nil)
+				Expect(err).To(HaveOccurred())
+				Expect(errors.Is(err, ErrWorkerTooOld)).To(BeTrue(), "%v", err)
+				Expect(errors.Is(err, ErrNoRoute)).To(BeFalse(), "the worker answered: it is present")
+
+				fetched, getErr := registry.Get(ctx, n.ID)
+				Expect(getErr).ToNot(HaveOccurred())
+				Expect(fetched.Status).To(Equal(StatusHealthy), "the worker's own answer is not a routing fact")
+
+				rows, listErr := registry.ListPendingBackendOps(ctx)
+				Expect(listErr).ToNot(HaveOccurred())
+				for _, row := range rows {
+					Expect(row.Attempts).To(BeZero(), "an old worker does not burn the retries of the intent")
+				}
+			})
+		})
+
+		Context("a worker whose new build does not start", func() {
+			rolledBack := workerctl.BackendUpgradeReply{
+				Success: false, Error: "the new build did not start; the previous build was restored",
+				Code: "start", RolledBack: true, Cause: "fatal: libcuda.so.1: cannot open shared object file",
+			}
+
+			It("keeps the outcome of each node with its code and drops the rolled back intent", func() {
+				n1 := registerHealthyBackend("worker-a", "10.0.0.1:50051")
+				n2 := registerHealthyBackend("worker-b", "10.0.0.2:50051")
+				scriptInstalled("vllm-development", n1.ID, n2.ID)
+				mc.scriptReply(messaging.SubjectNodeBackendUpgrade(n1.ID), rolledBack)
+				mc.scriptReply(messaging.SubjectNodeBackendUpgrade(n2.ID), workerctl.BackendUpgradeReply{Success: true, Verified: true})
+
+				err := mgr.UpgradeBackend(ctx, upgradeOp("vllm-development"), nil)
+				Expect(err).To(HaveOccurred())
+				Expect(errors.Is(err, gallery.ErrUpgradeStart)).To(BeTrue())
+				Expect(gallery.UpgradeCodeOf(err)).To(Equal(gallery.UpgradeFailureStart))
+				Expect(gallery.UpgradeRolledBack(err)).To(BeTrue())
+				Expect(err.Error()).To(ContainSubstring("worker-a"))
+				Expect(err.Error()).To(ContainSubstring("libcuda.so.1"), "the cause of the failed start reaches the frontend")
+
+				var nodesErr *gallery.UpgradeNodesError
+				Expect(errors.As(err, &nodesErr)).To(BeTrue())
+				Expect(nodesErr.Nodes).To(HaveLen(2))
+				byID := map[string]gallery.UpgradeNodeResult{}
+				for _, n := range nodesErr.Nodes {
+					byID[n.NodeID] = n
+				}
+				Expect(byID[n1.ID].Phase).To(Equal(gallery.UpgradeNodeRolledBack))
+				Expect(byID[n1.ID].Code).To(Equal(gallery.UpgradeFailureStart))
+				Expect(byID[n1.ID].NodeName).To(Equal("worker-a"))
+				Expect(byID[n2.ID].Phase).To(Equal(gallery.UpgradeNodeUpdated))
+				Expect(byID[n2.ID].Code).To(BeEmpty())
+
+				rows, listErr := registry.ListPendingBackendOps(ctx)
+				Expect(listErr).ToNot(HaveOccurred())
+				Expect(rows).To(BeEmpty(), "a rolled back upgrade is settled: retrying would fail the same way")
+			})
+
+			It("is not rolled back as a whole when another node failed without a restore", func() {
+				n1 := registerHealthyBackend("worker-a", "10.0.0.1:50051")
+				n2 := registerHealthyBackend("worker-b", "10.0.0.2:50051")
+				scriptInstalled("vllm-development", n1.ID, n2.ID)
+				mc.scriptReply(messaging.SubjectNodeBackendUpgrade(n1.ID), rolledBack)
+				mc.scriptReply(messaging.SubjectNodeBackendUpgrade(n2.ID), workerctl.BackendUpgradeReply{Success: false, Error: "checksum mismatch", Code: "verify"})
+
+				err := mgr.UpgradeBackend(ctx, upgradeOp("vllm-development"), nil)
+				Expect(gallery.UpgradeRolledBack(err)).To(BeFalse())
+				Expect(errors.Is(err, gallery.ErrUpgradeStart)).To(BeTrue())
+				Expect(errors.Is(err, gallery.ErrUpgradeVerify)).To(BeTrue())
+				var nodesErr *gallery.UpgradeNodesError
+				Expect(errors.As(err, &nodesErr)).To(BeTrue())
+				phases := map[string]gallery.UpgradeNodePhase{}
+				codes := map[string]gallery.UpgradeFailureCode{}
+				for _, n := range nodesErr.Nodes {
+					phases[n.NodeID], codes[n.NodeID] = n.Phase, n.Code
+				}
+				Expect(phases).To(Equal(map[string]gallery.UpgradeNodePhase{n1.ID: gallery.UpgradeNodeRolledBack, n2.ID: gallery.UpgradeNodeFailed}))
+				Expect(codes[n2.ID]).To(Equal(gallery.UpgradeFailureVerify))
+
+				rows, _ := registry.ListPendingBackendOps(ctx)
+				Expect(rows).To(HaveLen(1), "the failed node keeps its intent for the reconciler")
+				Expect(rows[0].NodeID).To(Equal(n2.ID))
+			})
+
+			It("reads a code it does not know as unknown", func() {
+				n := registerHealthyBackend("worker-a", "10.0.0.1:50051")
+				scriptInstalled("vllm-development", n.ID)
+				mc.scriptReply(messaging.SubjectNodeBackendUpgrade(n.ID), workerctl.BackendUpgradeReply{Success: false, Error: "odd", Code: "from_the_future"})
+
+				err := mgr.UpgradeBackend(ctx, upgradeOp("vllm-development"), nil)
+				Expect(gallery.UpgradeCodeOf(err)).To(Equal(gallery.UpgradeFailureUnknown))
+			})
+
+			It("reports a node whose reply was lost as unconfirmed, never as failed or updated", func() {
+				n1 := registerHealthyBackend("worker-a", "10.0.0.1:50051")
+				n2 := registerHealthyBackend("worker-b", "10.0.0.2:50051")
+				scriptInstalled("vllm-development", n1.ID, n2.ID)
+				mc.scriptReply(messaging.SubjectNodeBackendUpgrade(n1.ID), workerctl.BackendUpgradeReply{Success: true, Verified: true})
+				mc.scriptErr(messaging.SubjectNodeBackendUpgrade(n2.ID), nats.ErrTimeout)
+
+				err := mgr.UpgradeBackend(ctx, upgradeOp("vllm-development"), nil)
+				Expect(errors.Is(err, galleryop.ErrWorkerStillInstalling)).To(BeTrue(), "only unconfirmed: the soft outcome")
+				Expect(gallery.UpgradeCodeOf(err)).To(BeEmpty())
+				Expect(err.Error()).To(ContainSubstring("worker-b"))
+
+				rows, _ := registry.ListPendingBackendOps(ctx)
+				Expect(rows).To(HaveLen(1), "the intent stays until a check confirms the outcome")
+			})
+
+			It("writes the per-node outcome of an upgrade with its code to the operation", func() {
+				sink := &recordingProgressSink{}
+				mgr.progressSink = sink
+				n1 := registerHealthyBackend("worker-a", "10.0.0.1:50051")
+				n2 := registerHealthyBackend("worker-b", "10.0.0.2:50051")
+				scriptInstalled("vllm-development", n1.ID, n2.ID)
+				mc.scriptReply(messaging.SubjectNodeBackendUpgrade(n1.ID), rolledBack)
+				mc.scriptErr(messaging.SubjectNodeBackendUpgrade(n2.ID), nats.ErrTimeout)
+
+				op := upgradeOp("vllm-development")
+				op.ID = "op-upgrade-nodes"
+				_ = mgr.UpgradeBackend(ctx, op, nil)
+
+				a := sink.callsFor(op.ID, n1.ID)
+				Expect(a).ToNot(BeEmpty())
+				Expect(a[len(a)-1].Status).To(Equal(galleryop.NodeStatusRolledBack))
+				Expect(a[len(a)-1].ErrorKey).To(Equal("start"))
+				b := sink.callsFor(op.ID, n2.ID)
+				Expect(b).ToNot(BeEmpty())
+				Expect(b[len(b)-1].Status).To(Equal(galleryop.NodeStatusUnconfirmed))
+				Expect(b[len(b)-1].ErrorKey).To(BeEmpty())
+			})
+
+			It("lists an unconfirmed node next to a rolled back one", func() {
+				n1 := registerHealthyBackend("worker-a", "10.0.0.1:50051")
+				n2 := registerHealthyBackend("worker-b", "10.0.0.2:50051")
+				scriptInstalled("vllm-development", n1.ID, n2.ID)
+				mc.scriptReply(messaging.SubjectNodeBackendUpgrade(n1.ID), rolledBack)
+				mc.scriptErr(messaging.SubjectNodeBackendUpgrade(n2.ID), nats.ErrTimeout)
+
+				err := mgr.UpgradeBackend(ctx, upgradeOp("vllm-development"), nil)
+				var nodesErr *gallery.UpgradeNodesError
+				Expect(errors.As(err, &nodesErr)).To(BeTrue())
+				phases := map[string]gallery.UpgradeNodePhase{}
+				for _, n := range nodesErr.Nodes {
+					phases[n.NodeID] = n.Phase
+				}
+				Expect(phases).To(Equal(map[string]gallery.UpgradeNodePhase{n1.ID: gallery.UpgradeNodeRolledBack, n2.ID: gallery.UpgradeNodeUnconfirmed}))
+				Expect(gallery.UpgradeRolledBack(err)).To(BeTrue(), "the unconfirmed node did not fail")
+			})
+		})
+
+		Context("a worker that does not serve backend.upgrade", func() {
+			It("fails the upgrade and never sends a forced install", func() {
 				n := registerHealthyBackend("worker-old", "10.0.0.1:50051")
 				scriptInstalled("vllm-development", n.ID)
 
 				// Old worker: no subscriber on backend.upgrade.
 				mc.scriptNoResponders(messaging.SubjectNodeBackendUpgrade(n.ID))
-				// Fallback re-fires legacy backend.install with Force=true.
-				mc.scriptReplyMatching(messaging.SubjectNodeBackendInstall(n.ID),
-					func(req messaging.BackendInstallRequest) bool { return req.Force },
-					messaging.BackendInstallReply{Success: true, Address: "10.0.0.1:50100"})
 
-				Expect(mgr.UpgradeBackend(ctx, upgradeOp("vllm-development"), nil)).To(Succeed())
+				err := mgr.UpgradeBackend(ctx, upgradeOp("vllm-development"), nil)
+				Expect(err).To(HaveOccurred())
+				Expect(err.Error()).To(ContainSubstring("no route"), "the no-route stays visible")
+
+				mc.mu.Lock()
+				defer mc.mu.Unlock()
+				for _, call := range mc.calls {
+					Expect(call.Subject).ToNot(Equal(messaging.SubjectNodeBackendInstall(n.ID)), "no legacy install is sent")
+				}
 			})
 
-			It("returns the upgrade error when it is not ErrNoResponders", func() {
+			It("returns the error of the worker when it refuses the upgrade", func() {
 				n := registerHealthyBackend("worker-bad", "10.0.0.1:50051")
 				scriptInstalled("vllm-development", n.ID)
 
 				mc.scriptReply(messaging.SubjectNodeBackendUpgrade(n.ID),
-					messaging.BackendUpgradeReply{Success: false, Error: "disk full"})
+					workerctl.BackendUpgradeReply{Success: false, Error: "disk full"})
 
 				err := mgr.UpgradeBackend(ctx, upgradeOp("vllm-development"), nil)
 				Expect(err).To(HaveOccurred())
@@ -955,9 +1016,9 @@ var _ = Describe("DistributedBackendManager", func() {
 				n2 := registerHealthyBackend("worker-b", "10.0.0.2:50051")
 
 				mc.scriptReply(messaging.SubjectNodeBackendDelete(n1.ID),
-					messaging.BackendDeleteReply{Success: false, Error: "backend not installed"})
+					workerctl.BackendDeleteReply{Success: false, Error: "backend not installed"})
 				mc.scriptReply(messaging.SubjectNodeBackendDelete(n2.ID),
-					messaging.BackendDeleteReply{Success: false, Error: "permission denied"})
+					workerctl.BackendDeleteReply{Success: false, Error: "permission denied"})
 
 				err := mgr.DeleteBackend("vllm-development")
 				Expect(err).To(HaveOccurred())
@@ -972,7 +1033,7 @@ var _ = Describe("DistributedBackendManager", func() {
 			It("returns nil", func() {
 				n1 := registerHealthyBackend("worker-a", "10.0.0.1:50051")
 				mc.scriptReply(messaging.SubjectNodeBackendDelete(n1.ID),
-					messaging.BackendDeleteReply{Success: true})
+					workerctl.BackendDeleteReply{Success: true})
 				Expect(mgr.DeleteBackend("vllm-development")).To(Succeed())
 			})
 		})

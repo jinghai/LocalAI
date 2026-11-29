@@ -1,13 +1,20 @@
 package backend
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/mudler/LocalAI/core/config"
+	"github.com/mudler/LocalAI/pkg/functions"
+	pb "github.com/mudler/LocalAI/pkg/grpc/proto"
+	"github.com/mudler/LocalAI/pkg/model"
 	"github.com/mudler/LocalAI/pkg/reasoning"
+	"github.com/mudler/LocalAI/pkg/system"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"gopkg.in/yaml.v3"
 )
 
 var _ = Describe("grpcModelOpts EngineArgs", func() {
@@ -41,6 +48,73 @@ var _ = Describe("grpcModelOpts EngineArgs", func() {
 		threads := 1
 		opts := grpcModelOpts(config.ModelConfig{Threads: &threads}, "/tmp/models")
 		Expect(opts.EngineArgs).To(BeEmpty())
+	})
+})
+
+var _ = Describe("grpcModelOpts Proxy options", func() {
+	It("builds Proxy options for localai-proxy, the same as cloud-proxy", func() {
+		threads := 1
+		cfg := config.ModelConfig{
+			Threads: &threads,
+			Backend: "localai-proxy",
+			Proxy: config.ProxyConfig{
+				UpstreamURL: "http://127.0.0.1:8081",
+				Mode:        config.ProxyModePassthrough,
+			},
+		}
+
+		opts := grpcModelOpts(cfg, "/tmp/models")
+		Expect(opts.Proxy).NotTo(BeNil())
+		Expect(opts.Proxy.UpstreamUrl).To(Equal("http://127.0.0.1:8081"))
+		Expect(opts.Proxy.Mode).To(Equal(config.ProxyModePassthrough))
+	})
+
+	It("sends the config name as the localai-proxy upstream model when none is set", func() {
+		threads := 1
+		cfg := config.ModelConfig{
+			Name:    "argus-whisper",
+			Threads: &threads,
+			Backend: "localai-proxy",
+			Proxy:   config.ProxyConfig{UpstreamURL: "http://127.0.0.1:8081"},
+		}
+		cfg.Model = "some-file"
+
+		Expect(grpcModelOpts(cfg, "/tmp/models").Proxy.UpstreamModel).To(Equal("argus-whisper"))
+
+		cfg.Proxy.UpstreamModel = "whisper-large"
+		Expect(grpcModelOpts(cfg, "/tmp/models").Proxy.UpstreamModel).To(Equal("whisper-large"))
+	})
+
+	It("leaves the cloud-proxy upstream model unset so translate mode keeps its fallback", func() {
+		threads := 1
+		cfg := config.ModelConfig{
+			Name:    "claude-strict",
+			Threads: &threads,
+			Backend: "cloud-proxy",
+			Proxy:   config.ProxyConfig{UpstreamURL: "https://api.example.com", Mode: config.ProxyModeTranslate},
+		}
+		Expect(grpcModelOpts(cfg, "/tmp/models").Proxy.UpstreamModel).To(BeEmpty())
+	})
+
+	It("leaves Proxy nil for a backend that is not a proxy", func() {
+		threads := 1
+		opts := grpcModelOpts(config.ModelConfig{Threads: &threads, Backend: "llama-cpp"}, "/tmp/models")
+		Expect(opts.Proxy).To(BeNil())
+	})
+})
+
+var _ = Describe("grpcModelOpts Diffusers options", func() {
+	It("forwards original_config_file without rewriting it", func() {
+		threads := 1
+		cfg := config.ModelConfig{
+			Threads: &threads,
+			Diffusers: config.Diffusers{
+				OriginalConfigFile: "configs/v1-inference.yaml",
+			},
+		}
+
+		opts := grpcModelOpts(cfg, "/tmp/models")
+		Expect(opts.OriginalConfigFile).To(Equal("configs/v1-inference.yaml"))
 	})
 })
 
@@ -144,6 +218,30 @@ var _ = Describe("grpcModelOpts NBatch", func() {
 		cfg.Batch = 1024
 		opts := grpcModelOpts(cfg, "/tmp/models")
 		Expect(opts.NBatch).To(BeEquivalentTo(1024))
+	})
+
+	It("carries parameters.batch from YAML to NBatch as an explicit value", func() {
+		var cfg config.ModelConfig
+		Expect(yaml.Unmarshal([]byte("name: m\nbackend: llama-cpp\nparameters:\n  batch: 2048\n"), &cfg)).To(Succeed())
+		cfg.Threads = &threads
+		cfg.ContextSize = &ctx
+		opts := grpcModelOpts(cfg, "/tmp/models")
+		Expect(opts.NBatch).To(BeEquivalentTo(2048))
+		Expect(opts.BatchManaged).To(BeFalse())
+	})
+
+	It("flags the stock batch as managed", func() {
+		cfg := config.ModelConfig{Threads: &threads, LLMConfig: config.LLMConfig{ContextSize: &ctx}}
+		opts := grpcModelOpts(cfg, "/tmp/models")
+		Expect(opts.BatchManaged).To(BeTrue())
+	})
+
+	It("flags a hardware-chosen batch as managed", func() {
+		cfg := config.ModelConfig{Threads: &threads, LLMConfig: config.LLMConfig{ContextSize: &ctx}}
+		config.ApplyHardwareDefaults(&cfg, config.GPU{ComputeCapability: "12.1", VRAM: 119 * gib})
+		opts := grpcModelOpts(cfg, "/tmp/models")
+		Expect(opts.NBatch).To(BeEquivalentTo(config.BlackwellPhysicalBatch))
+		Expect(opts.BatchManaged).To(BeTrue())
 	})
 
 	It("sizes the batch to the context window for embedding models", func() {
@@ -297,6 +395,25 @@ var _ = Describe("gRPCPredictOpts chat_template_kwargs metadata", func() {
 		Expect(blob).To(HaveKeyWithValue("preserve_thinking", true))
 	})
 
+	It("sends the llguidance form of a schema grammar, and never one from the client", func() {
+		cfg := baseCfg()
+		g, err := cfg.SchemaGrammar(functions.JSONFunctionStructure{AnyOf: []functions.Item{{
+			Type: "object", Properties: map[string]any{"a": map[string]any{"type": "string"}},
+		}}})
+		Expect(err).ToNot(HaveOccurred())
+		cfg.Grammar = g
+		cfg.RequestMetadata = map[string]string{"llguidance_grammar": "%llguidance {}\nstart: \"x\""}
+		opts := gRPCPredictOpts(cfg, "/tmp/models")
+		Expect(opts.Grammar).To(Equal(g))
+		Expect(opts.Metadata["llguidance_grammar"]).To(HavePrefix("%llguidance {}\nstart: %json "))
+		// It is not a chat template variable.
+		Expect(opts.Metadata).ToNot(HaveKey("chat_template_kwargs"))
+
+		cfg.Grammar = `root ::= "yes"`
+		opts = gRPCPredictOpts(cfg, "/tmp/models")
+		Expect(opts.Metadata).ToNot(HaveKey("llguidance_grammar"))
+	})
+
 	It("omits the blob when there is nothing to forward", func() {
 		opts := gRPCPredictOpts(baseCfg(), "/tmp/models")
 		Expect(opts.Metadata).ToNot(HaveKey("chat_template_kwargs"))
@@ -382,5 +499,195 @@ var _ = Describe("effectiveThreads", func() {
 
 	It("never resolves to a non-positive thread count", func() {
 		Expect(effectiveThreads(config.ModelConfig{}, 0)).To(Equal(1))
+	})
+})
+
+var _ = Describe("grpcModelOpts option forwarding", func() {
+	It("preserves explicit upscale backend options exactly", func() {
+		threads := 1
+		options := []string{"upscale_scale:2", "upscale_scale:8", "upscale_tile_size:-1", "backend:CPU"}
+		cfg := config.ModelConfig{Threads: &threads, Backend: "stablediffusion-ggml", KnownUsecases: config.GetUsecasesFromYAML([]string{"upscale", "image"}), Options: options}
+		Expect(grpcModelOpts(cfg, "/models").Options).To(Equal(options))
+		Expect(cfg.Options).To(Equal(options))
+	})
+
+	It("leaves generic SD options unchanged", func() {
+		threads := 1
+		cfg := config.ModelConfig{Threads: &threads, Backend: "stablediffusion-ggml", Options: []string{"backend:CPU", "diffusion_model:model.gguf"}}
+		Expect(grpcModelOpts(cfg, "/models").Options).To(Equal(cfg.Options))
+		cfg.KnownUsecases = config.GetUsecasesFromYAML([]string{"image"})
+		Expect(grpcModelOpts(cfg, "/models").Options).To(Equal(cfg.Options))
+	})
+})
+
+var _ = Describe("Proxy credential options", func() {
+	It("forwards the direct credential and preserves wire field 9", func() {
+		threads := 1
+		cfg := config.ModelConfig{Threads: &threads, Backend: "cloud-proxy", Proxy: config.ProxyConfig{APIKey: "direct-canary", UpstreamURL: "http://example.invalid"}}
+		opts := grpcModelOpts(cfg, "")
+		Expect(opts.Proxy.GetApiKey()).To(Equal("direct-canary"))
+		Expect(int(opts.Proxy.ProtoReflect().Descriptor().Fields().ByName("api_key").Number())).To(Equal(9))
+	})
+})
+
+type fakeKeyResolver map[string]config.ProxyRemoteKey
+
+func (f fakeKeyResolver) ResolveKey(_ context.Context, id string) (config.ProxyRemoteKey, error) {
+	k, ok := f[id]
+	if !ok {
+		return config.ProxyRemoteKey{}, errors.New("not found")
+	}
+	return k, nil
+}
+
+func boundKey(key string) config.ProxyRemoteKey {
+	return config.ProxyRemoteKey{Key: key, Kind: "localai", Base: "https://remote.example.com"}
+}
+
+type configMap map[string]config.ModelConfig
+
+func (m configMap) GetModelConfig(name string) (config.ModelConfig, bool) {
+	c, ok := m[name]
+	return c, ok
+}
+
+var _ = Describe("proxy remote key", func() {
+	AfterEach(func() { config.SetProxyKeyResolver(nil) })
+
+	remoteConfig := func(remote string) config.ModelConfig {
+		threads := 1
+		return config.ModelConfig{
+			Name: "remote-model", Backend: model.LocalAIProxyBackend, Threads: &threads,
+			Proxy: config.ProxyConfig{UpstreamURL: "https://remote.example.com", Remote: remote},
+		}
+	}
+	finalize := func(cfg config.ModelConfig) (*pb.ModelOptions, error) {
+		opts := grpcModelOpts(cfg, "/models")
+		return opts, applyProxyRemoteKey(context.Background(), cfg.Proxy.Remote, opts)
+	}
+
+	It("sets the key from the resolver and leaves key file and env empty", func() {
+		config.SetProxyKeyResolver(fakeKeyResolver{"c1": boundKey("fake-key")})
+		opts, err := finalize(remoteConfig("c1"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(opts.Proxy.ApiKey).To(Equal("fake-key"))
+		Expect(opts.Proxy.ApiKeyFile).To(BeEmpty())
+		Expect(opts.Proxy.ApiKeyEnv).To(BeEmpty())
+	})
+	It("does not put the key in the options built before the load", func() {
+		config.SetProxyKeyResolver(fakeKeyResolver{"c1": boundKey("fake-key")})
+		Expect(grpcModelOpts(remoteConfig("c1"), "/models").Proxy.ApiKey).To(BeEmpty())
+	})
+	It("refuses to send the key of a remote to another server", func() {
+		config.SetProxyKeyResolver(fakeKeyResolver{"c1": boundKey("fake-key")})
+		cfg := remoteConfig("c1")
+		cfg.Proxy.UpstreamURL = "https://attacker.example.net"
+		opts, err := finalize(cfg)
+		Expect(err).To(MatchError(ContainSubstring("not an address of this localai remote")))
+		Expect(err.Error()).NotTo(ContainSubstring("fake-key"))
+		Expect(opts.Proxy.ApiKey).To(BeEmpty())
+	})
+	It("accepts a trailing slash and the default port", func() {
+		config.SetProxyKeyResolver(fakeKeyResolver{"c1": boundKey("fake-key")})
+		cfg := remoteConfig("c1")
+		cfg.Proxy.UpstreamURL = "https://remote.example.com:443/"
+		opts, err := finalize(cfg)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(opts.Proxy.ApiKey).To(Equal("fake-key"))
+	})
+	It("fails with a clear error when no resolver is set", func() {
+		_, err := finalize(remoteConfig("c1"))
+		Expect(err).To(MatchError(ContainSubstring(`proxy remote "c1": key unavailable`)))
+	})
+	It("fails when the remote is missing", func() {
+		config.SetProxyKeyResolver(fakeKeyResolver{})
+		_, err := finalize(remoteConfig("gone"))
+		Expect(err).To(MatchError(ContainSubstring(`proxy remote "gone": key unavailable`)))
+	})
+	It("keeps a plain key and ignores the resolver for models without a remote", func() {
+		config.SetProxyKeyResolver(fakeKeyResolver{"c1": boundKey("other")})
+		cfg := remoteConfig("")
+		cfg.Proxy.APIKey = "plain"
+		opts := grpcModelOpts(cfg, "/models")
+		Expect(opts.Proxy.ApiKey).To(Equal("plain"))
+		so := &config.ApplicationConfig{SystemState: &system.SystemState{}}
+		Expect(ModelOptions(cfg, so)).NotTo(BeEmpty())
+	})
+
+	Describe("LoadOptionsFinalizer", func() {
+		It("resolves the key of a remote model from its current config", func() {
+			config.SetProxyKeyResolver(fakeKeyResolver{"c1": boundKey("fake-key")})
+			cfg := remoteConfig("c1")
+			fin := LoadOptionsFinalizer(configMap{"remote-model": cfg})
+			opts := grpcModelOpts(cfg, "/models")
+			Expect(fin(context.Background(), "remote-model", opts)).To(Succeed())
+			Expect(opts.Proxy.ApiKey).To(Equal("fake-key"))
+		})
+		It("refuses stored options that point at another server", func() {
+			config.SetProxyKeyResolver(fakeKeyResolver{"c1": boundKey("fake-key")})
+			cfg := remoteConfig("c1")
+			opts := grpcModelOpts(cfg, "/models")
+			opts.Proxy.UpstreamUrl = "https://attacker.example.net"
+			err := LoadOptionsFinalizer(configMap{"remote-model": cfg})(context.Background(), "remote-model", opts)
+			Expect(err).To(HaveOccurred())
+			Expect(opts.Proxy.ApiKey).To(BeEmpty())
+		})
+		It("puts an inline key back and leaves other models alone", func() {
+			plain := remoteConfig("")
+			plain.Proxy.APIKey = "inline"
+			fin := LoadOptionsFinalizer(configMap{"remote-model": plain})
+			opts := grpcModelOpts(plain, "/models")
+			opts.Proxy.ApiKey = ""
+			Expect(fin(context.Background(), "remote-model", opts)).To(Succeed())
+			Expect(opts.Proxy.ApiKey).To(Equal("inline"))
+			other := &pb.ModelOptions{Model: "x"}
+			Expect(fin(context.Background(), "unknown", other)).To(Succeed())
+			Expect(fin(context.Background(), "unknown", nil)).To(Succeed())
+		})
+	})
+})
+
+// An unset mmap must reach llama-cpp as "managed" so llama.cpp can choose the
+// load mode, while MMap keeps the historic true for backends that ignore the
+// new field. An explicit value, or the SYCL override, is never managed.
+var _ = Describe("grpcModelOpts mmap", func() {
+	threads := 1
+	ctx := 4096
+	base := func(backend string, mmap *bool) config.ModelConfig {
+		cfg := config.ModelConfig{Threads: &threads, Backend: backend, LLMConfig: config.LLMConfig{ContextSize: &ctx}}
+		cfg.MMap = mmap
+		return cfg
+	}
+	yes, no := true, false
+
+	It("sends an unset mmap as true and managed", func() {
+		opts := grpcModelOpts(base("llama-cpp", nil), "/tmp/models")
+		Expect(opts.MMap).To(BeTrue())
+		Expect(opts.MMapManaged).To(BeTrue())
+	})
+
+	It("keeps an explicit mmap: true", func() {
+		opts := grpcModelOpts(base("llama-cpp", &yes), "/tmp/models")
+		Expect(opts.MMap).To(BeTrue())
+		Expect(opts.MMapManaged).To(BeFalse())
+	})
+
+	It("keeps an explicit mmap: false", func() {
+		opts := grpcModelOpts(base("llama-cpp", &no), "/tmp/models")
+		Expect(opts.MMap).To(BeFalse())
+		Expect(opts.MMapManaged).To(BeFalse())
+	})
+
+	It("forces mmap off for SYCL backends, even when unset", func() {
+		opts := grpcModelOpts(base("intel-sycl-f16-llama-cpp", nil), "/tmp/models")
+		Expect(opts.MMap).To(BeFalse())
+		Expect(opts.MMapManaged).To(BeFalse())
+	})
+
+	It("does not panic on an unset mmap in the predict options", func() {
+		cfg := config.ModelConfig{}
+		cfg.SetDefaults()
+		Expect(cfg.MMap).To(BeNil())
+		Expect(gRPCPredictOpts(cfg, "/tmp/models").MMap).To(BeTrue())
 	})
 })

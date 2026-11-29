@@ -3,7 +3,9 @@ package nodes
 import (
 	"context"
 	"errors"
+	"fmt"
 	"runtime"
+	"sync"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -19,6 +21,9 @@ import (
 // ---------------------------------------------------------------------------
 
 type fakeScheduler struct {
+	// mu guards scheduleCalls: the reconciler runs the loads of one
+	// scale-up in parallel.
+	mu            sync.Mutex
 	scheduleNode  *BackendNode
 	scheduleErr   error
 	scheduleCalls []scheduleCall
@@ -29,10 +34,22 @@ type scheduleCall struct {
 	candidateIDs []string
 }
 
-func (f *fakeScheduler) ScheduleAndLoadModel(_ context.Context, modelName string, candidateNodeIDs []string) (*BackendNode, error) {
+// PrepareReplica records the call. The prepared replica's Load answers with
+// scheduleNode and scheduleErr, so a failure counts as a failed load.
+func (f *fakeScheduler) PrepareReplica(_ context.Context, modelName string, candidateNodeIDs []string) (PreparedReplica, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.scheduleCalls = append(f.scheduleCalls, scheduleCall{modelName, candidateNodeIDs})
-	return f.scheduleNode, f.scheduleErr
+	return fakePrepared{node: f.scheduleNode, err: f.scheduleErr}, nil
 }
+
+type fakePrepared struct {
+	node *BackendNode
+	err  error
+}
+
+func (p fakePrepared) Node() *BackendNode                         { return p.node }
+func (p fakePrepared) Load(context.Context) (*BackendNode, error) { return p.node, p.err }
 
 func mustGetSched(r *NodeRegistry, model string) ModelSchedulingConfig {
 	cfg, err := r.GetModelScheduling(context.Background(), model)
@@ -232,6 +249,50 @@ var _ = Describe("ReplicaReconciler", func() {
 
 			// Should scale down 2 replicas (3 - floor of 1)
 			Expect(unloader.unloadCalls).To(HaveLen(2))
+		})
+	})
+
+	Context("busy guard on idle scale-down", func() {
+		// loadReplicas loads one replica per entry on its own node. inFlight
+		// is the request count of that replica. All are past ScaleDownDelay.
+		loadReplicas := func(model string, inFlight []int) *fakeUnloader {
+			setSchedulingConfig(model, 1, 4, "")
+			past := time.Now().Add(-10 * time.Minute)
+			for i, f := range inFlight {
+				n := registerNode(fmt.Sprintf("%s-node-%d", model, i), fmt.Sprintf("10.1.%d.%d:50051", model[len(model)-1], i))
+				Expect(registry.SetNodeModel(context.Background(), n.ID, model, 0, "loaded", "", f)).To(Succeed())
+				Expect(db.Model(&NodeModel{}).Where("node_id = ? AND model_name = ?", n.ID, model).
+					Update("last_used", past).Error).To(Succeed())
+			}
+			return &fakeUnloader{}
+		}
+		reconcileWith := func(u *fakeUnloader) {
+			NewReplicaReconciler(ReplicaReconcilerOptions{
+				Registry: registry, Unloader: u, DB: db, ScaleDownDelay: 1 * time.Minute,
+			}).reconcile(context.Background())
+		}
+
+		It("keeps the only idle replica while another replica is busy", func() {
+			u := loadReplicas("model-busy-a", []int{1, 0})
+			reconcileWith(u)
+			Expect(u.unloadCalls).To(BeEmpty())
+		})
+
+		It("removes one of two idle replicas down to the floor", func() {
+			u := loadReplicas("model-busy-b", []int{0, 0})
+			reconcileWith(u)
+			Expect(u.unloadCalls).To(HaveLen(1))
+		})
+
+		It("removes one of two idle replicas when a third is busy", func() {
+			u := loadReplicas("model-busy-c", []int{1, 0, 0})
+			reconcileWith(u)
+			Expect(u.unloadCalls).To(HaveLen(1))
+			var busy, idle int64
+			Expect(db.Model(&NodeModel{}).Where("model_name = ? AND in_flight > 0", "model-busy-c").Count(&busy).Error).To(Succeed())
+			Expect(db.Model(&NodeModel{}).Where("model_name = ? AND in_flight = 0", "model-busy-c").Count(&idle).Error).To(Succeed())
+			Expect(busy).To(BeNumerically("==", 1))
+			Expect(idle).To(BeNumerically("==", 1))
 		})
 	})
 
@@ -734,14 +795,17 @@ var _ = Describe("ReplicaReconciler", func() {
 })
 
 // fakeProber lets tests control how a model's gRPC address "responds".
-// Addresses with no entry default to ProbeUnreachable.
+// Addresses with no entry default to ProbeUnreachable. It records the node id
+// of every probe so specs can check the reconciler names the node it dials.
 type fakeProber struct {
 	outcomes map[string]ProbeOutcome
 	calls    int
+	nodeIDs  []string
 }
 
-func (f *fakeProber) Probe(_ context.Context, address string) ProbeOutcome {
+func (f *fakeProber) Probe(_ context.Context, nodeID, address string) ProbeOutcome {
 	f.calls++
+	f.nodeIDs = append(f.nodeIDs, nodeID)
 	if f.outcomes == nil {
 		return ProbeUnreachable
 	}
@@ -837,6 +901,31 @@ var _ = Describe("ReplicaReconciler — state reconciliation", func() {
 			var after NodeModel
 			Expect(db.First(&after, "id = ?", "stale-2").Error).To(Succeed())
 			Expect(after.UpdatedAt).To(BeTemporally("~", time.Now(), time.Second))
+		})
+
+		It("probes each replica under the node id of its row", func() {
+			node := &BackendNode{Name: "n1", NodeType: NodeTypeBackend, Address: "10.0.0.1:50051"}
+			Expect(registry.Register(context.Background(), node, true)).To(Succeed())
+			Expect(db.Create(&NodeModel{
+				ID:        "stale-3",
+				NodeID:    node.ID,
+				ModelName: "probed-model",
+				Address:   "10.0.0.1:12345",
+				State:     "loaded",
+				UpdatedAt: time.Now().Add(-5 * time.Minute),
+			}).Error).To(Succeed())
+
+			prober := &fakeProber{outcomes: map[string]ProbeOutcome{"10.0.0.1:12345": ProbeAlive}}
+			rc := NewReplicaReconciler(ReplicaReconcilerOptions{
+				Registry:        registry,
+				DB:              db,
+				Prober:          prober,
+				ProbeStaleAfter: 2 * time.Minute,
+			})
+
+			rc.probeLoadedModels(context.Background())
+
+			Expect(prober.nodeIDs).To(Equal([]string{node.ID}))
 		})
 	})
 

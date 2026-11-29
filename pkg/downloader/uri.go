@@ -16,12 +16,14 @@ import (
 	"sync"
 	"time"
 
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 
 	"github.com/mudler/xlog"
 
 	"github.com/mudler/LocalAI/internal"
+	"github.com/mudler/LocalAI/pkg/credentials"
 	"github.com/mudler/LocalAI/pkg/httpclient"
 	"github.com/mudler/LocalAI/pkg/oci"
 	"github.com/mudler/LocalAI/pkg/utils"
@@ -70,6 +72,9 @@ type downloadOptions struct {
 	verifier         ImageVerifier
 	bearerToken      string
 	transferProgress TransferProgressSink
+	stagingDir       string
+	maxBytes         int64
+	stage            StageReporter
 }
 
 // DownloadOption configures DownloadFileWithContext / DownloadFile.
@@ -90,6 +95,42 @@ func WithImageVerifier(v ImageVerifier) DownloadOption {
 // The token is stripped if a request redirects to a different origin.
 func WithBearerToken(token string) DownloadOption {
 	return func(o *downloadOptions) { o.bearerToken = token }
+}
+
+// WithMaxBytes refuses an OCI image whose compressed layers add up to more
+// than n bytes. The check reads the manifest and runs after signature
+// verification and before any layer is fetched. It does nothing for other
+// download kinds, and n <= 0 sets no limit.
+func WithMaxBytes(n int64) DownloadOption {
+	return func(o *downloadOptions) { o.maxBytes = n }
+}
+
+// The stages of an OCI download, in the order the downloader enters them. A
+// stage is reported only when it runs: verifying needs an ImageVerifier and
+// size needs WithMaxBytes.
+const (
+	StageVerifying = "verifying"
+	StageSize      = "size"
+	StageFetching  = "fetching"
+)
+
+// StageReporter receives the name of each stage as the download enters it.
+type StageReporter func(stage string)
+
+// WithStageReporter reports the stages of an OCI download. It does nothing for
+// other download kinds.
+func WithStageReporter(r StageReporter) DownloadOption {
+	return func(o *downloadOptions) { o.stage = r }
+}
+
+func (o *downloadOptions) enter(stage string) {
+	if o.stage != nil {
+		o.stage(stage)
+	}
+}
+
+func WithStagingDir(dir string) DownloadOption {
+	return func(o *downloadOptions) { o.stagingDir = dir }
 }
 
 // WithTransferProgress attaches a sink for raw HTTP download byte progress.
@@ -217,7 +258,16 @@ func (uri URI) ReadWithAuthorizationAndCallback(ctx context.Context, basePath st
 	// source was down. DownloadFile has always checked the status; this path
 	// never did.
 	if response.StatusCode >= 400 {
-		return fmt.Errorf("failed to read url %q, invalid status code %d", url, response.StatusCode)
+		err := fmt.Errorf("failed to read url %q, invalid status code %d", url, response.StatusCode)
+		if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+			// The credentials transport leaves a caller-set Authorization
+			// alone, so a rejection here is about that header, not the store.
+			if authorization != "" {
+				return credentials.HTTPProvidedCredentialError(response.Request.URL, response.StatusCode, err)
+			}
+			return credentials.HTTPAuthError(response.Request.URL, response.StatusCode, err)
+		}
+		return err
 	}
 
 	// Read the response body
@@ -231,6 +281,11 @@ func (uri URI) ReadWithAuthorizationAndCallback(ctx context.Context, basePath st
 }
 
 func (u URI) FilenameFromUrl() (string, error) {
+	if u.LooksLikeMagnet() || u.LooksLikePirateFace() {
+		if f := torrentFilename(u); f != "" {
+			return f, nil
+		}
+	}
 	if f := filenameFromUrl(string(u)); f != "" {
 		return f, nil
 	}
@@ -269,7 +324,9 @@ func (u URI) LooksLikeURL() bool {
 		strings.HasPrefix(string(u), GithubURI) ||
 		strings.HasPrefix(string(u), OllamaPrefix) ||
 		strings.HasPrefix(string(u), OCIPrefix) ||
-		strings.HasPrefix(string(u), GithubURI2)
+		strings.HasPrefix(string(u), GithubURI2) ||
+		u.LooksLikeMagnet() ||
+		u.LooksLikePirateFace()
 }
 
 // hasLocalSource reports whether the URI names a local file to copy from
@@ -303,6 +360,30 @@ func (s URI) LooksLikeOCI() bool {
 		strings.HasPrefix(string(s), OCIFilePrefix) ||
 		strings.HasPrefix(string(s), "ghcr.io") ||
 		strings.HasPrefix(string(s), "docker.io")
+}
+
+// LooksLikeRegistryOCI reports whether the URI names an image in a registry.
+//
+// LooksLikeOCI also accepts ollama:// and ocifile://, which the downloader
+// pulls through its OCI path but which name no registry image: a caller about
+// to ask a registry about the URI must check this instead, or it sends
+// "ollama://..." or "ocifile:///path" to a registry client that can only fail.
+func (s URI) LooksLikeRegistryOCI() bool {
+	return s.LooksLikeOCI() &&
+		!strings.HasPrefix(string(s), OllamaPrefix) &&
+		!strings.HasPrefix(string(s), OCIFilePrefix)
+}
+
+// OCIReference returns the registry reference an OCI URI names, without the
+// oci:// scheme. The scheme is LocalAI's own marker for "this is an image":
+// registry clients do not know it and read "oci" as the registry host, so
+// every consumer that hands a URI to a registry client goes through here.
+//
+// It is only meaningful for a URI that LooksLikeRegistryOCI: ollama:// and
+// ocifile:// URIs come back unchanged, and no registry client can resolve
+// them.
+func (s URI) OCIReference() string {
+	return strings.TrimPrefix(string(s), OCIPrefix)
 }
 
 func (s URI) LooksLikeOCIFile() bool {
@@ -352,23 +433,27 @@ func (s URI) ResolveURL() string {
 		// e.g. TheBloke/Mixtral-8x7B-v0.1-GGUF/mixtral-8x7b-v0.1.Q2_K.gguf@main -> https://huggingface.co/TheBloke/Mixtral-8x7B-v0.1-GGUF/resolve/main/mixtral-8x7b-v0.1.Q2_K.gguf
 
 		repoPieces := strings.Split(repository, "/")
-		repoID := strings.Split(repository, "@")
 		if len(repoPieces) < 3 {
 			return string(s)
 		}
 
 		owner := repoPieces[0]
 		repo := repoPieces[1]
-
-		branch := "main"
 		filepath := strings.Join(repoPieces[2:], "/")
 
-		if len(repoID) > 1 {
-			if strings.Contains(repo, "@") {
-				branch = repoID[1]
-			}
-			if strings.Contains(filepath, "@") {
-				filepath = repoID[2]
+		// The revision is the last "@" suffix on the whole reference, so a
+		// repository or directory name that itself contains "@" stays intact.
+		// Splitting the repository on "@" instead left the branch in the file
+		// path — producing a URL that resolves to nothing — and indexed past
+		// the two fields it produced whenever the suffix was present, which
+		// panicked the importer and preload paths.
+		branch := "main"
+		if at := strings.LastIndex(filepath, "@"); at != -1 {
+			branch = filepath[at+1:]
+			filepath = filepath[:at]
+			if filepath == "" {
+				// "owner/repo@branch" names no file in the repository.
+				return string(s)
 			}
 		}
 
@@ -437,11 +522,16 @@ func downloadHTTPClient() *http.Client {
 	defer downloadClientMu.Unlock()
 	if downloadClientCached == nil || downloadClientTimeout != DownloadResponseHeaderTimeout {
 		downloadClientTimeout = DownloadResponseHeaderTimeout
-		opts := []httpclient.Option{httpclient.WithFollowRedirects()}
+		base := httpclient.HardenedTransport()
+		// httpclient only applies the header timeout to a bare *http.Transport,
+		// and the credential wrapper hides it, so set it on the base directly.
 		if downloadClientTimeout > 0 {
-			opts = append(opts, httpclient.WithResponseHeaderTimeout(downloadClientTimeout))
+			base.ResponseHeaderTimeout = downloadClientTimeout
 		}
-		downloadClientCached = httpclient.New(opts...)
+		downloadClientCached = httpclient.New(
+			httpclient.WithFollowRedirects(),
+			httpclient.WithTransport(credentials.Transport(base)),
+		)
 	}
 	return downloadClientCached
 }
@@ -588,10 +678,10 @@ func (uri URI) DownloadFileWithContext(ctx context.Context, filePath, sha string
 				return fmt.Errorf("failed to open tarball: %s", err.Error())
 			}
 
-			return oci.ExtractOCIImage(ctx, img, url, filePath, downloadStatus)
+			return oci.ExtractOCIImage(ctx, img, url, filePath, dopts.stagingDir, downloadStatus)
 		}
 
-		url = strings.TrimPrefix(url, OCIPrefix)
+		url = URI(url).OCIReference()
 		img, err := oci.GetImage(url, "", nil, nil)
 		if err != nil {
 			return fmt.Errorf("failed to get image %q: %v", url, err)
@@ -603,18 +693,27 @@ func (uri URI) DownloadFileWithContext(ctx context.Context, filePath, sha string
 		// TOCTOU window in which a registry could swap the underlying
 		// manifest between the two HEADs.
 		if dopts.verifier != nil {
+			dopts.enter(StageVerifying)
 			digest, derr := img.Digest()
 			if derr != nil {
 				return fmt.Errorf("resolving digest for verification of %q: %v", url, derr)
 			}
 			pinned := pinnedImageRef(url, digest.String())
 			if verr := dopts.verifier.VerifyImage(ctx, pinned); verr != nil {
-				return fmt.Errorf("image verification failed for %q: %w", url, verr)
+				return asIntegrity(fmt.Errorf("image verification failed for %q: %w", url, verr))
 			}
 			xlog.Info("Image signature verified", "ref", pinned)
 		}
 
-		return oci.ExtractOCIImage(ctx, img, url, filePath, downloadStatus)
+		if dopts.maxBytes > 0 {
+			dopts.enter(StageSize)
+			if cerr := checkImageSize(img, dopts.maxBytes); cerr != nil {
+				return fmt.Errorf("image %q: %w", url, cerr)
+			}
+		}
+
+		dopts.enter(StageFetching)
+		return oci.ExtractOCIImage(ctx, img, url, filePath, dopts.stagingDir, downloadStatus)
 	}
 
 	// Check for cancellation before starting
@@ -645,21 +744,27 @@ func (uri URI) DownloadFileWithContext(ctx context.Context, filePath, sha string
 					xlog.Debug("File already exists and matches the SHA. Skipping download", "file", filePath)
 					return nil
 				}
-				// SHA doesn't match, delete the file and download again
-				err = os.Remove(filePath)
-				if err != nil {
-					return fmt.Errorf("failed to remove existing file %q: %v", filePath, err)
-				}
-				xlog.Debug("Removed file (SHA doesn't match)", "file", filePath)
+				// SHA doesn't match: download again, but keep the old file. It
+				// is replaced by the atomic rename below only after the new
+				// content is complete and verified, so a failed or interrupted
+				// download never leaves the model without weights.
+				xlog.Debug("File exists but SHA doesn't match, downloading a new copy", "file", filePath)
 			} else {
 				// SHA is missing, skip downloading
 				xlog.Debug("File already exists. Skipping download", "file", filePath)
 				return nil
 			}
 		}
-	} else if !os.IsNotExist(err) || !(URI(url).LooksLikeHTTPURL() || uri.hasLocalSource()) {
+	} else if !os.IsNotExist(err) || !(URI(url).LooksLikeHTTPURL() || uri.hasLocalSource() || uri.LooksLikeTorrent()) {
 		// Error occurred while checking file existence
-		return fmt.Errorf("could not fetch %q: local file does not exist (%v) and %q is not a recognized downloadable URL (supported schemes: %s)", filePath, err, url, strings.Join([]string{HTTPPrefix, HTTPSPrefix, LocalPrefix, HuggingFacePrefix, HuggingFacePrefix1, OllamaPrefix, OCIPrefix, OCIFilePrefix, GithubURI2}, ", "))
+		return fmt.Errorf("could not fetch %q: local file does not exist (%v) and %q is not a recognized downloadable URL (supported schemes: %s)", filePath, err, url, strings.Join([]string{HTTPPrefix, HTTPSPrefix, LocalPrefix, HuggingFacePrefix, HuggingFacePrefix1, OllamaPrefix, OCIPrefix, OCIFilePrefix, GithubURI2, MagnetPrefix, PirateFacePrefix, TorrentFileSuffix}, ", "))
+	}
+
+	// Magnet links, pirateface:// shorthands and .torrent sources go through the
+	// BitTorrent engine. It writes the same .partial and renames it only after
+	// the checks pass, so the rest of this function does not apply.
+	if uri.LooksLikeTorrent() {
+		return uri.downloadTorrentFile(ctx, filePath, sha, fileN, total, downloadStatus, dopts, opts)
 	}
 
 	xlog.Info("Downloading", "url", url)
@@ -685,6 +790,9 @@ func (uri URI) DownloadFileWithContext(ctx context.Context, filePath, sha string
 		resumable := false
 		if uri.LooksLikeHTTPURL() {
 			support, err := uri.checkServerSupportsRangeHeader(ctx, dopts.bearerToken)
+			if errors.Is(err, credentials.ErrUnresolvedSecret) {
+				return fmt.Errorf("failed to check if uri server supports range header: %w", err)
+			}
 			if err != nil {
 				// The probe only ever fails on transport trouble (the status is
 				// not consulted), so it says nothing permanent about the URL. It
@@ -761,6 +869,11 @@ func (uri URI) DownloadFileWithContext(ctx context.Context, filePath, sha string
 				}
 				return ctx.Err()
 			}
+			// An unreadable secret is a configuration problem that a retry
+			// cannot fix.
+			if errors.Is(err, credentials.ErrUnresolvedSecret) {
+				return fmt.Errorf("failed to download file %q: %w", filePath, err)
+			}
 			// The transport failed before the response was established (reset
 			// connection, refused dial, TLS hiccup). Nothing about it is
 			// specific to this URL, so another attempt may well succeed.
@@ -770,6 +883,10 @@ func (uri URI) DownloadFileWithContext(ctx context.Context, filePath, sha string
 
 		if startPos > 0 && resp.StatusCode != http.StatusPartialContent {
 			_ = resp.Body.Close()
+			// The origin ignored the resume range, so the partial is garbage;
+			// a retry must start clean. Drop the write handle first — Windows
+			// cannot delete a file that is still open (no FILE_SHARE_DELETE).
+			_ = outFile.Close()
 			_ = removePartialFile(tmpFilePath)
 			// The partial has just been discarded, so a further attempt starts
 			// clean and no longer needs the server to honour the range.
@@ -781,6 +898,15 @@ func (uri URI) DownloadFileWithContext(ctx context.Context, filePath, sha string
 		}
 		if resp.StatusCode >= 400 {
 			err := fmt.Errorf("failed to download url %q, invalid status code %d", url, resp.StatusCode)
+			if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+				_ = resp.Body.Close()
+				// The credentials transport leaves a WithBearerToken header
+				// alone, so a rejection here is about that token, not the store.
+				if dopts.bearerToken != "" {
+					return credentials.HTTPProvidedCredentialError(resp.Request.URL, resp.StatusCode, err)
+				}
+				return credentials.HTTPAuthError(resp.Request.URL, resp.StatusCode, err)
+			}
 			// 5xx and 429 describe the server's current state, not the request;
 			// every other 4xx (missing file, bad auth) is settled and retrying
 			// it only delays the real error.
@@ -819,6 +945,13 @@ func (uri URI) DownloadFileWithContext(ctx context.Context, filePath, sha string
 	// after filesystem permissions while the disk was perfectly healthy.
 	tracked := &readErrorRecorder{r: source}
 	_, err = xio.Copy(ctx, io.MultiWriter(outFile, progress), tracked)
+	// Windows cannot rename or remove a file that still has an open handle:
+	// Go opens files without FILE_SHARE_DELETE, so MoveFileEx / DeleteFile fail
+	// with a sharing violation while outFile is live. The copy is the last use
+	// of the handle, so close it before any of the removal/rename paths below —
+	// the error paths (non-206 resume, user cancel, SHA mismatch) remove the
+	// partial too, and POSIX unlink works on open files while Windows does not.
+	_ = outFile.Close()
 	if err != nil {
 		// Detect cancellation via the context (a cause-cancelled read surfaces
 		// the cause, not context.Canceled). Keep the .partial for resume,
@@ -864,7 +997,7 @@ func (uri URI) DownloadFileWithContext(ctx context.Context, filePath, sha string
 		if calculatedSHA != sha {
 			xlog.Debug("SHA mismatch for file", "file", filePath, "calculated", calculatedSHA, "metadata", sha)
 			_ = removePartialFile(tmpFilePath)
-			return asTransient(fmt.Errorf("SHA mismatch for file %q ( calculated: %s != metadata: %s )", filePath, calculatedSHA, sha))
+			return asTransient(asIntegrity(fmt.Errorf("SHA mismatch for file %q ( calculated: %s != metadata: %s )", filePath, calculatedSHA, sha)))
 		}
 	} else {
 		// Visible at the default log level so missing-digest configs are
@@ -919,4 +1052,27 @@ func CalculateSHA(filePath string) (string, error) {
 	}
 
 	return fmt.Sprintf("%x", hash.Sum(nil)), nil
+}
+
+// ErrImageTooLarge is returned when an image is over the limit of WithMaxBytes.
+var ErrImageTooLarge = errors.New("image is larger than the size limit")
+
+// checkImageSize sums the compressed layer sizes the manifest declares.
+func checkImageSize(img v1.Image, limit int64) error {
+	layers, err := img.Layers()
+	if err != nil {
+		return fmt.Errorf("reading layers: %w", err)
+	}
+	var total int64
+	for _, l := range layers {
+		size, err := l.Size()
+		if err != nil || size < 0 {
+			return fmt.Errorf("reading layer size: %w", err)
+		}
+		if size > limit-total {
+			return fmt.Errorf("%w (limit %d bytes)", ErrImageTooLarge, limit)
+		}
+		total += size
+	}
+	return nil
 }

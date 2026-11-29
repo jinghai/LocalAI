@@ -1,616 +1,444 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
-import { useNavigate, useOutletContext, useLocation } from 'react-router-dom'
-import { agentJobsApi, modelsApi } from '../utils/api'
-import { fromState } from '../utils/editorNav'
-import { useModels } from '../hooks/useModels'
-import { useAuth } from '../context/AuthContext'
-import { useUserMap } from '../hooks/useUserMap'
-import LoadingSpinner from '../components/LoadingSpinner'
-import PageHeader from '../components/PageHeader'
-import { fileToBase64 } from '../utils/api'
-import Modal from '../components/Modal'
-import UserGroupSection from '../components/UserGroupSection'
-import ConfirmDialog from '../components/ConfirmDialog'
+/* eslint-disable no-unused-vars -- components used only inside JSX look unused to this config, which has no eslint-plugin-react */
+import { Fragment, useState, useCallback, useMemo } from 'react'
+import { keepIfSame } from '../utils/sameData'
+import { usePolling } from '../hooks/usePolling'
+import { Link, useNavigate, useOutletContext } from 'react-router-dom'
+import { useTranslation } from 'react-i18next'
+import { chatTriggersApi } from '../utils/api'
+import { useAgentProjects } from '../hooks/useAgentProjects'
+import { ProjectChip } from '../components/projects/ProjectChip'
+import { filterByProject, projectOfTrigger, projectsWithTriggers } from '../utils/triggerProjects'
+import { browserZone } from '../utils/chatTrigger'
+import {
+  failingTasks, groupByDay, jobDurationMs, jobOfRun, jobsOf, statusCounts, weekSummary,
+} from '../utils/agentJobs'
+import { formatDuration } from '../utils/agentRuns'
+import ChatDeleteConfirm from '../components/ChatDeleteConfirm'
+import ActionMenu from '../components/ActionMenu'
+import { JobMark, JobStrip } from '../components/agents/JobBits'
+import { jobSentence } from '../utils/agentJobText'
+import { AgentViews, StatusMark } from '../components/agents/AgentBits'
+import { ClockTime, OutputBlock, RelTime, RunItem } from '../components/agents/RunBits'
+import { ReadOnlyTag } from '../components/TriggerActs'
+// eslint-disable-next-line no-unused-vars -- used in JSX; this config has no eslint-plugin-react
+import ReportsTo from '../components/agents/ReportsTo'
+import { EventSentence } from '../components/chat/EventHook'
+import { useAddonIcons } from '../hooks/useAddonIcons'
+import Icon from '../components/Icon'
+import { Button, EmptyState, LoadError, Page, PageHeader, Segmented, SkeletonRows, Switch } from '../components/ui'
+import './agents.css'
+import './agent-jobs.css'
+
+const STATUS_ORDER = ['done', 'failed', 'running', 'queued', 'skipped']
+const PAGE = 30
+
+// One sentence about the week, built from the jobs the server returned.
+function WeekSentence({ jobs, tasks }) {
+  const { t } = useTranslation('agents')
+  if (jobs.length === 0) return <p className="aj-sum" data-testid="jobs-summary">{t('jobs.summary.none')}</p>
+  const w = weekSummary(jobs)
+  if (w.total === 0) return <p className="aj-sum" data-testid="jobs-summary">{t('jobs.summary.quiet')}</p>
+  const parts = []
+  if (w.finished) parts.push(t('jobs.summary.finished', { count: w.finished }))
+  if (w.failed) parts.push(t('jobs.summary.failed', { count: w.failed }))
+  if (w.stopped) parts.push(t('jobs.summary.stopped', { count: w.stopped }))
+  if (w.active) parts.push(t('jobs.summary.running', { count: w.active }))
+  const failing = failingTasks(tasks, jobs).map(x => x.name || x.id)
+  const names = failing.length > 3
+    ? t('jobs.summary.andMore', { names: failing.slice(0, 3).join(', '), count: failing.length - 3 })
+    : failing.join(', ')
+  return (
+    <p className="aj-sum" data-testid="jobs-summary">
+      <strong>{t('jobs.summary.lead', { count: w.total })}</strong>{' '}
+      {parts.join(', ')}.
+      {failing.length > 0 && <> {t('jobs.summary.lastFailed', { count: failing.length, names })}</>}
+    </p>
+  )
+}
 
 export default function AgentJobs() {
   const { addToast } = useOutletContext()
+  const { t } = useTranslation(['agents', 'chats'])
   const navigate = useNavigate()
-  const location = useLocation()
-  const { models } = useModels()
-  const { isAdmin, authEnabled, user } = useAuth()
-  const userMap = useUserMap()
-  const [activeTab, setActiveTab] = useState('tasks')
   const [tasks, setTasks] = useState([])
   const [jobs, setJobs] = useState([])
+  const [proposals, setProposals] = useState([])
+  const { agents, projects } = useAgentProjects()
+  const icons = useAddonIcons()
   const [loading, setLoading] = useState(true)
-  const [jobFilter, setJobFilter] = useState('all')
-  const [hasMCPModels, setHasMCPModels] = useState(false)
-  const [confirmDialog, setConfirmDialog] = useState(null)
-  const [taskUserGroups, setTaskUserGroups] = useState(null)
-  const [jobUserGroups, setJobUserGroups] = useState(null)
-
-  // Execute modal state
-  const [executeModal, setExecuteModal] = useState(null)
-  const [executeTab, setExecuteTab] = useState('parameters')
-  const [executeParams, setExecuteParams] = useState('')
-  const [executeMultimedia, setExecuteMultimedia] = useState({ images: [], videos: [], audios: [], files: [] })
-  const [executing, setExecuting] = useState(false)
-  const fileInputRef = useRef(null)
-  const fileTypeRef = useRef('images')
+  const [error, setError] = useState(null)
+  const [off, setOff] = useState('')
+  const [statusFilter, setStatusFilter] = useState('all')
+  const [taskFilter, setTaskFilter] = useState('all')
+  const [projectFilter, setProjectFilter] = useState('all')
+  const [expanded, setExpanded] = useState(() => new Set())
+  const [limit, setLimit] = useState(PAGE)
+  const [toDelete, setToDelete] = useState(null)
 
   const fetchData = useCallback(async () => {
-    const allUsers = isAdmin && authEnabled
     try {
-      const [t, j] = await Promise.allSettled([
-        agentJobsApi.listTasks(allUsers),
-        agentJobsApi.listJobs(allUsers),
-      ])
-      if (t.status === 'fulfilled') {
-        const tv = t.value
-        // Handle wrapped response (admin) or flat array
-        if (Array.isArray(tv)) {
-          setTasks(tv)
-          setTaskUserGroups(null)
-        } else if (tv && tv.tasks) {
-          setTasks(Array.isArray(tv.tasks) ? tv.tasks : [])
-          setTaskUserGroups(tv.user_groups || null)
-        } else {
-          setTasks(Array.isArray(tv) ? tv : [])
-          setTaskUserGroups(null)
-        }
-      }
-      if (j.status === 'fulfilled') {
-        const jv = j.value
-        if (Array.isArray(jv)) {
-          setJobs(jv)
-          setJobUserGroups(null)
-        } else if (jv && jv.jobs) {
-          setJobs(Array.isArray(jv.jobs) ? jv.jobs : [])
-          setJobUserGroups(jv.user_groups || null)
-        } else {
-          setJobs(Array.isArray(jv) ? jv : [])
-          setJobUserGroups(null)
-        }
-      }
+      const [list, props] = await Promise.all([chatTriggersApi.list(), chatTriggersApi.proposals().catch(() => ({ triggers: [] }))])
+      const triggers = list.triggers || []
+      setTasks(prev => keepIfSame(prev, triggers))
+      setProposals(prev => keepIfSame(prev, props.triggers || []))
+      setOff('')
+      // The runs of every trigger make the history: the server keeps them per trigger.
+      // A failed read of one trigger's runs fails the poll (said in the page,
+      // rows kept) instead of showing that trigger as having no runs.
+      const runs = await Promise.all(triggers.map(x => chatTriggersApi.runs(x.id).then(r => (r.runs || []).map(run => jobOfRun(run, x.id)))))
+      setJobs(prev => keepIfSame(prev, runs.flat()))
+      setError(null)
     } catch (err) {
-      addToast(`Failed to load: ${err.message}`, 'error')
+      // Said in the page; a failed poll keeps the rows already on screen.
+      if (err?.status === 409 && err.body?.error?.type === 'triggers_off') setOff(err.body.error.message)
+      else setError(err)
     } finally {
       setLoading(false)
     }
-  }, [addToast, isAdmin, authEnabled])
+  }, [])
 
-  useEffect(() => {
-    fetchData()
-    const interval = setInterval(fetchData, 5000)
-    return () => clearInterval(interval)
-  }, [fetchData])
+  // Pauses while the tab is hidden.
+  usePolling(fetchData, 5000)
 
-  // Check for MCP-enabled models
-  useEffect(() => {
-    if (models.length === 0) { setHasMCPModels(false); return }
-    let cancelled = false
-    Promise.all(
-      models.map(m => modelsApi.getConfigJson(m.id).catch(() => null))
-    ).then(configs => {
-      if (cancelled) return
-      const hasMcp = configs.some(cfg => cfg && (cfg.mcp?.remote || cfg.mcp?.stdio))
-      setHasMCPModels(hasMcp)
-    })
-    return () => { cancelled = true }
-  }, [models])
+  // Names of the agents, for the line under a trigger. Best effort.
+  const agentName = (id) => agents.find(a => a.id === id)?.name || ''
 
-  const handleDeleteTask = async (id) => {
-    setConfirmDialog({
-      title: 'Delete Task',
-      message: 'Delete this task?',
-      confirmLabel: 'Delete',
-      danger: true,
-      onConfirm: async () => {
-        setConfirmDialog(null)
-        try {
-          await agentJobsApi.deleteTask(id)
-          addToast('Task deleted', 'success')
-          fetchData()
-        } catch (err) {
-          addToast(`Failed to delete: ${err.message}`, 'error')
-        }
-      },
-    })
-  }
+  const taskById = useMemo(() => new Map(tasks.map(x => [x.id, x])), [tasks])
 
-  const handleCancelJob = async (id) => {
+  const nameOf = useMemo(() => {
+    const map = new Map()
+    for (const task of tasks) map.set(task.id, task.name || task.id)
+    return (job) => map.get(job.task_id) || job.task_id || t('jobs.history.unknownTask')
+  }, [tasks, t])
+
+  const act = async (fn, done) => {
     try {
-      await agentJobsApi.cancelJob(id)
-      addToast('Job cancelled', 'success')
+      await fn()
+      if (done) addToast(done, 'success')
       fetchData()
     } catch (err) {
-      addToast(`Failed to cancel: ${err.message}`, 'error')
+      addToast(t('jobs.actionFailed', { message: err.message }), 'error')
     }
   }
 
-  const handleClearHistory = async () => {
-    setConfirmDialog({
-      title: 'Clear Job History',
-      message: 'Clear all job history?',
-      confirmLabel: 'Clear',
-      danger: true,
-      onConfirm: async () => {
-        setConfirmDialog(null)
-        try {
-          // Cancel all running jobs first, then refetch
-          const running = jobs.filter(j => j.status === 'running' || j.status === 'pending')
-          await Promise.all(running.map(j => agentJobsApi.cancelJob(j.id).catch(() => {})))
-          addToast('Job history cleared', 'success')
-          fetchData()
-        } catch (err) {
-          addToast(`Failed to clear: ${err.message}`, 'error')
-        }
-      },
-    })
-  }
-
-  const openExecuteModal = (task) => {
-    setExecuteModal(task)
-    setExecuteTab('parameters')
-    setExecuteParams('')
-    setExecuteMultimedia({ images: [], videos: [], audios: [], files: [] })
-  }
-
-  const handleExecute = async () => {
-    if (!executeModal) return
-    setExecuting(true)
+  const toggleEnabled = async (task) => {
+    const enabled = !task.enabled
+    setTasks(prev => prev.map(x => (x.id === task.id ? { ...x, enabled } : x)))
     try {
-      // Parse parameters from key=value lines into a flat map
-      const params = {}
-      if (executeParams.trim()) {
-        executeParams.split('\n').forEach(line => {
-          const [key, ...rest] = line.split('=')
-          if (key?.trim() && rest.length > 0) {
-            params[key.trim()] = rest.join('=').trim()
-          }
-        })
-      }
-
-      await agentJobsApi.executeTask(executeModal.name || executeModal.id, params)
-      addToast(`Task "${executeModal.name}" started`, 'success')
-      setExecuteModal(null)
-      fetchData()
+      await (enabled ? chatTriggersApi.enable(task.id) : chatTriggersApi.disable(task.id))
+      addToast(t(enabled ? 'jobs.tasks.turnedOn' : 'jobs.tasks.turnedOff', { name: task.name }), 'success')
     } catch (err) {
-      addToast(`Failed to execute: ${err.message}`, 'error')
-    } finally {
-      setExecuting(false)
+      setTasks(prev => prev.map(x => (x.id === task.id ? { ...x, enabled: !enabled } : x)))
+      addToast(t('jobs.tasks.toggleFailed', { message: err.message }), 'error')
     }
   }
 
-  const handleFileUpload = async (e, type) => {
-    for (const file of e.target.files) {
-      const base64 = await fileToBase64(file)
-      const url = `data:${file.type};base64,${base64}`
-      setExecuteMultimedia(prev => ({
-        ...prev,
-        [type]: [...prev[type], { url, name: file.name }]
-      }))
-    }
-    e.target.value = ''
+  const remove = async (task) => {
+    setToDelete(null)
+    await act(() => chatTriggersApi.remove(task.id), t('jobs.tasks.deleted'))
   }
 
-  const removeMultimedia = (type, index) => {
-    setExecuteMultimedia(prev => ({
-      ...prev,
-      [type]: prev[type].filter((_, i) => i !== index)
-    }))
-  }
+  const toggleRow = (id) => setExpanded(prev => {
+    const next = new Set(prev)
+    if (next.has(id)) next.delete(id)
+    else next.add(id)
+    return next
+  })
 
-  const filteredJobs = jobFilter === 'all' ? jobs : jobs.filter(j => j.status === jobFilter)
+  // The project filter narrows the triggers and, with them, the history.
+  const projectOptions = useMemo(() => projectsWithTriggers(tasks, agents, projects), [tasks, agents, projects])
+  const shownTasks = useMemo(() => filterByProject(tasks, agents, projectFilter), [tasks, agents, projectFilter])
+  const shownIds = useMemo(() => new Set(shownTasks.map(x => x.id)), [shownTasks])
+  // A filter that names a project with no trigger now (the last one was deleted) must not hide everything.
+  const projectFiltered = projectFilter !== 'all'
+  const byProject = projectFiltered ? jobs.filter(j => shownIds.has(j.task_id)) : jobs
 
-  const statusBadge = (status) => {
-    const cls = status === 'completed' ? 'badge-success' : status === 'failed' ? 'badge-error' : status === 'running' ? 'badge-info' : status === 'cancelled' ? '' : 'badge-warning'
-    return <span className={`badge ${cls}`}>{status || 'unknown'}</span>
-  }
+  // History: by trigger first, so the status counts follow the trigger chosen.
+  const byTask = taskFilter === 'all' ? byProject : byProject.filter(j => j.task_id === taskFilter)
+  const counts = statusCounts(byTask)
+  const shown = statusFilter === 'all' ? byTask : byTask.filter(j => j.status === statusFilter)
+  const visibleGroups = groupByDay(shown.slice(0, limit))
+  const filtered = statusFilter !== 'all' || taskFilter !== 'all' || projectFiltered
 
-  const formatDate = (d) => {
-    if (!d) return '-'
-    return new Date(d).toLocaleString()
-  }
+  const emptyTasks = !loading && !error && tasks.length === 0 && proposals.length === 0
+  // On an empty page the empty state carries the primary action.
+  const header = (
+    <>
+      <PageHeader
+        title={t('jobs.title')}
+        supporting={t('jobs.subtitle')}
+        actions={!off && !emptyTasks && (
+          <>
+            <Button variant="secondary" icon="clock" onClick={() => navigate('/app/triggers/new?watch=1')} data-testid="new-watch">{t('chats:watch.new')}</Button>
+            <Button variant="primary" icon="plus" onClick={() => navigate('/app/triggers/new')}>{t('jobs.newTask')}</Button>
+          </>
+        )}
+      />
+      <AgentViews />
+    </>
+  )
 
-  // Wizard: no models installed
-  if (!loading && models.length === 0) {
+  if (off) {
     return (
-      <div className="page page--wide">
-        <PageHeader title="Agent Jobs" supporting="Manage agent tasks and automated workflows" />
-        <div className="card" style={{ textAlign: 'center', padding: 'var(--spacing-xl)' }}>
-          <i className="fas fa-exclamation-triangle" style={{ fontSize: '3rem', color: 'var(--color-warning)', marginBottom: 'var(--spacing-md)' }} />
-          <h2 className="mb-sm">No Models Installed</h2>
-          <p style={{ color: 'var(--color-text-secondary)', marginBottom: 'var(--spacing-md)', maxWidth: 500, margin: '0 auto var(--spacing-md)' }}>
-            Agent Jobs require at least one model with MCP (Model Context Protocol) support. Install a model first, then configure MCP in the model settings.
-          </p>
-          <div className="hstack hstack--center">
-            <button className="btn btn-primary" onClick={() => navigate('/app/models')}>
-              <i className="fas fa-store" /> Browse Models
-            </button>
-            <a className="btn btn-secondary" href="https://localai.io/features/agents/" target="_blank" rel="noopener noreferrer">
-              <i className="fas fa-book" /> Documentation
-            </a>
-          </div>
-        </div>
-      </div>
-    )
-  }
-
-  // Wizard: models but no MCP
-  if (!loading && models.length > 0 && !hasMCPModels && tasks.length === 0) {
-    return (
-      <div className="page page--wide">
-        <PageHeader title="Agent Jobs" supporting="Manage agent tasks and automated workflows" />
-        <div className="card" style={{ textAlign: 'center', padding: 'var(--spacing-xl)' }}>
-          <i className="fas fa-plug" style={{ fontSize: '3rem', color: 'var(--color-primary)', marginBottom: 'var(--spacing-md)' }} />
-          <h2 className="mb-sm">MCP Not Configured</h2>
-          <p style={{ color: 'var(--color-text-secondary)', marginBottom: 'var(--spacing-md)', maxWidth: 600, margin: '0 auto var(--spacing-md)' }}>
-            You have models installed, but none have MCP (Model Context Protocol) enabled. Agent Jobs require MCP to interact with tools and external services. Edit a model configuration to add MCP servers.
-          </p>
-          <div style={{ background: 'var(--color-bg-primary)', borderRadius: 'var(--radius-md)', padding: 'var(--spacing-md)', maxWidth: 500, margin: '0 auto var(--spacing-md)', textAlign: 'left' }}>
-            <p className="text-sm fw-semibold mb-xs">Example MCP configuration (YAML):</p>
-            <pre style={{ fontSize: '0.75rem', fontFamily: 'var(--font-mono)', color: 'var(--color-text-secondary)', whiteSpace: 'pre-wrap' }}>{`mcp:
-  stdio:
-    - name: my-tool
-      command: /path/to/tool
-      args: ["--flag"]`}</pre>
-          </div>
-          <div className="hstack hstack--center">
-            <button className="btn btn-primary" onClick={() => navigate('/app/models?view=installed')}>
-              <i className="fas fa-cog" /> Manage Models
-            </button>
-            <a className="btn btn-secondary" href="https://localai.io/features/agents/" target="_blank" rel="noopener noreferrer">
-              <i className="fas fa-book" /> Documentation
-            </a>
-          </div>
-        </div>
-      </div>
+      <Page className="ag-page aj-page" data-testid="jobs-page">
+        {header}
+        <div role="note"><EmptyState variant="unavailable" title={off} /></div>
+      </Page>
     )
   }
 
   return (
-    <div className="page page--wide">
-      <PageHeader
-        title="Agent Jobs"
-        supporting="Manage agent tasks and automated workflows"
-        actions={
-          <button className="btn btn-primary" onClick={() => navigate('/app/agent-jobs/tasks/new')}>
-            <i className="fas fa-plus" aria-hidden="true" /> New Task
-          </button>
-        }
-      />
-
-      <div className="tabs">
-        <button className={`tab ${activeTab === 'tasks' ? 'tab-active' : ''}`} onClick={() => setActiveTab('tasks')}>
-          <i className="fas fa-list-check" /> Tasks ({tasks.length})
-        </button>
-        <button className={`tab ${activeTab === 'jobs' ? 'tab-active' : ''}`} onClick={() => setActiveTab('jobs')}>
-          <i className="fas fa-clock-rotate-left" /> Job History ({jobs.length})
-        </button>
-      </div>
+    <Page width="full" className="ag-page aj-page" data-testid="jobs-page">
+      {header}
 
       {loading ? (
-        <div className="loading-center"><LoadingSpinner size="lg" /></div>
-      ) : activeTab === 'tasks' ? (
-        tasks.length === 0 && !taskUserGroups ? (
-          <div className="empty-state">
-            <div className="empty-state-icon"><i className="fas fa-robot" /></div>
-            <h2 className="empty-state-title">No tasks defined</h2>
-            <p className="empty-state-text">Create a task to get started with agent workflows.</p>
-            <button className="btn btn-primary" onClick={() => navigate('/app/agent-jobs/tasks/new')}>
-              <i className="fas fa-plus" /> Create Task
-            </button>
-          </div>
-        ) : (
-          <>
-            {taskUserGroups && <h2 className="text-lg fw-semibold mb-md">Your Tasks</h2>}
-            {tasks.length === 0 ? (
-              <p style={{ color: 'var(--color-text-secondary)', marginBottom: 'var(--spacing-md)' }}>You have no tasks yet.</p>
-            ) : (
-            <div className="table-container">
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>Name</th>
-                    <th>Description</th>
-                    <th>Model</th>
-                    <th>Cron</th>
-                    <th>Status</th>
-                    <th className="text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {tasks.map(task => (
-                    <tr key={task.id || task.name}>
-                      <td>
-                        <a onClick={() => navigate(`/app/agent-jobs/tasks/${task.id || task.name}`)} style={{ cursor: 'pointer', color: 'var(--color-primary)', fontWeight: 500 }}>
-                          {task.name || task.id}
-                        </a>
-                      </td>
-                      <td>
-                        <span style={{ fontSize: '0.8125rem', color: 'var(--color-text-secondary)', maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'inline-block' }}>
-                          {task.description || '-'}
-                        </span>
-                      </td>
-                      <td>
-                        {task.model ? (
-                          <a onClick={() => navigate(`/app/model-editor/${encodeURIComponent(task.model)}`, { state: fromState(location, 'Agent Jobs') })} style={{ cursor: 'pointer', color: 'var(--color-primary)', fontSize: '0.8125rem' }}>
-                            {task.model}
-                          </a>
-                        ) : '-'}
-                      </td>
-                      <td>
-                        {task.cron ? (
-                          <span className="badge badge-info text-mono text-xs">
-                            {task.cron}
-                          </span>
-                        ) : '-'}
-                      </td>
-                      <td>
-                        {task.enabled === false ? (
-                          <span className="badge chip-neutral">Disabled</span>
-                        ) : (
-                          <span className="badge badge-success">Enabled</span>
-                        )}
-                      </td>
-                      <td>
-                        <div className="hstack hstack--xs hstack--end">
-                          <button className="btn btn-primary btn-sm" onClick={() => openExecuteModal(task)} title="Execute">
-                            <i className="fas fa-play" />
-                          </button>
-                          <button className="btn btn-secondary btn-sm" onClick={() => navigate(`/app/agent-jobs/tasks/${task.id || task.name}/edit`)} title="Edit">
-                            <i className="fas fa-edit" />
-                          </button>
-                          <button className="btn btn-danger btn-sm" onClick={() => handleDeleteTask(task.id || task.name)} title="Delete">
-                            <i className="fas fa-trash" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            )}
-
-          </>
-        )
+        <div aria-label={t('jobs.loading')}><SkeletonRows count={3} /></div>
+      ) : error && tasks.length === 0 ? (
+        <LoadError title={t('load.triggers')} error={error} onRetry={fetchData} />
       ) : (
         <>
-          {jobUserGroups && <h2 className="text-lg fw-semibold mb-md">Your Jobs</h2>}
-          {/* Job History Controls */}
-          <div className="hstack hstack--between mb-md">
-            <div className="hstack">
-              <select className="input" value={jobFilter} onChange={(e) => setJobFilter(e.target.value)} style={{ width: 'auto', minWidth: 140 }}>
-                <option value="all">All Status</option>
-                <option value="pending">Pending</option>
-                <option value="running">Running</option>
-                <option value="completed">Completed</option>
-                <option value="failed">Failed</option>
-                <option value="cancelled">Cancelled</option>
-              </select>
-              <span className="text-note">
-                {filteredJobs.length} job{filteredJobs.length !== 1 ? 's' : ''}
-              </span>
-            </div>
-            {jobs.length > 0 && (
-              <button className="btn btn-secondary btn-sm" onClick={handleClearHistory}>
-                <i className="fas fa-broom" /> Clear History
-              </button>
-            )}
-          </div>
-
-          {filteredJobs.length === 0 ? (
-            <div className="empty-state">
-              <div className="empty-state-icon"><i className="fas fa-list-check" /></div>
-              <h2 className="empty-state-title">No jobs {jobFilter !== 'all' ? `with status "${jobFilter}"` : ''}</h2>
-              <p className="empty-state-text">Execute a task to create a job.</p>
-            </div>
-          ) : (
-            <div className="table-container">
-              <table className="table">
-                <thead>
-                  <tr>
-                    <th>Job ID</th>
-                    <th>Task</th>
-                    <th>Status</th>
-                    <th>Created</th>
-                    <th className="text-right">Actions</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {filteredJobs.map(job => (
-                    <tr key={job.id}>
-                      <td>
-                        <a onClick={() => navigate(`/app/agent-jobs/jobs/${job.id}`)} style={{ cursor: 'pointer', color: 'var(--color-primary)', fontFamily: 'var(--font-mono)', fontSize: '0.8125rem' }}>
-                          {job.id?.slice(0, 12)}...
-                        </a>
-                      </td>
-                      <td>{job.task_id || '-'}</td>
-                      <td>{statusBadge(job.status)}</td>
-                      <td className="text-sub">
-                        {formatDate(job.created_at)}
-                      </td>
-                      <td>
-                        <div className="hstack hstack--xs hstack--end">
-                          <button className="btn btn-secondary btn-sm" onClick={() => navigate(`/app/agent-jobs/jobs/${job.id}`)} title="View">
-                            <i className="fas fa-eye" />
-                          </button>
-                          {(job.status === 'running' || job.status === 'pending') && (
-                            <button className="btn btn-danger btn-sm" onClick={() => handleCancelJob(job.id)} title="Cancel">
-                              <i className="fas fa-stop" />
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-        </>
-      )}
-
-      {activeTab === 'tasks' && taskUserGroups && (
-        <UserGroupSection
-          title="Other Users' Tasks"
-          userGroups={taskUserGroups}
-          userMap={userMap}
-          currentUserId={user?.id}
-          itemKey="tasks"
-          renderGroup={(items) => (
-            <div className="table-container table fw-medium text-sub text-sm">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Name</th>
-                    <th>Description</th>
-                    <th>Model</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(items || []).map(task => (
-                    <tr key={task.id || task.name}>
-                      <td>{task.name || task.id}</td>
-                      <td>{task.description || '-'}</td>
-                      <td>{task.model || '-'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        />
-      )}
-
-      {activeTab === 'jobs' && jobUserGroups && (
-        <UserGroupSection
-          title="Other Users' Jobs"
-          userGroups={jobUserGroups}
-          userMap={userMap}
-          currentUserId={user?.id}
-          itemKey="jobs"
-          renderGroup={(items) => (
-            <div className="table-container table text-mono text-sm text-sub">
-              <table>
-                <thead>
-                  <tr>
-                    <th>Job ID</th>
-                    <th>Task</th>
-                    <th>Status</th>
-                    <th>Created</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {(items || []).map(job => (
-                    <tr key={job.id}>
-                      <td>{job.id?.slice(0, 12)}...</td>
-                      <td>{job.task_id || '-'}</td>
-                      <td>{statusBadge(job.status)}</td>
-                      <td>{formatDate(job.created_at)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        />
-      )}
-
-      <ConfirmDialog
-        open={!!confirmDialog}
-        title={confirmDialog?.title}
-        message={confirmDialog?.message}
-        confirmLabel={confirmDialog?.confirmLabel}
-        danger={confirmDialog?.danger}
-        onConfirm={confirmDialog?.onConfirm}
-        onCancel={() => setConfirmDialog(null)}
-      />
-
-      {/* Execute Task Modal */}
-      {executeModal && (
-        <Modal onClose={() => setExecuteModal(null)}>
-          <div className="pad-md">
-            <div className="hstack hstack--between mb-md">
-              <h3 className="fw-semibold">
-                <i className="fas fa-play text-primary icon-before" />
-                Execute: {executeModal.name}
-              </h3>
-              <button className="btn btn-secondary btn-sm" onClick={() => setExecuteModal(null)}>
-                <i className="fas fa-xmark" />
-              </button>
-            </div>
-
-            {/* Tabs */}
-            <div className="tabs mb-md">
-              <button className={`tab ${executeTab === 'parameters' ? 'tab-active' : ''}`} onClick={() => setExecuteTab('parameters')}>
-                <i className="fas fa-sliders-h" /> Parameters
-              </button>
-              <button className={`tab ${executeTab === 'multimedia' ? 'tab-active' : ''}`} onClick={() => setExecuteTab('multimedia')}>
-                <i className="fas fa-photo-film" /> Multimedia
-              </button>
-            </div>
-
-            {executeTab === 'parameters' ? (
-              <div>
-                <label className="form-label">Parameters (key=value, one per line)</label>
-                <textarea
-                  className="textarea text-mono text-sm"
-                  value={executeParams}
-                  onChange={(e) => setExecuteParams(e.target.value)}
-                  rows={5}
-                  placeholder={`topic=AI trends\nformat=markdown`}
-                />
-                <p className="text-meta mt-xs">
-                  These will be available as {'{{.parameter_name}}'} in the prompt template.
-                </p>
-              </div>
-            ) : (
-              <div>
-                {['images', 'videos', 'audios', 'files'].map(type => (
-                  <div key={type} className="mb-md">
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 'var(--spacing-xs)' }}>
-                      <label className="form-label" style={{ marginBottom: 0, textTransform: 'capitalize' }}>
-                        <i className={`fas ${type === 'images' ? 'fa-image' : type === 'videos' ? 'fa-video' : type === 'audios' ? 'fa-headphones' : 'fa-file'} icon-before`} />
-                        {type} ({executeMultimedia[type].length})
-                      </label>
-                      <button className="btn btn-secondary btn-sm" onClick={() => { fileTypeRef.current = type; fileInputRef.current?.click() }}>
-                        <i className="fas fa-plus" /> Add
-                      </button>
+          {error && <LoadError title={t('load.triggersStale')} error={error} onRetry={fetchData} />}
+          {proposals.length > 0 && (
+            <section className="aj-sec" aria-labelledby="aj-prop-h" data-testid="proposals">
+              <div className="aj-sec__head"><h2 className="ag-label" id="aj-prop-h">{t('chats:triggersPage.proposals')}</h2></div>
+              <p className="ag-note">{t('chats:triggersPage.proposalsNote')}</p>
+              <div className="ag-runs">
+                {proposals.map(p => (
+                  <div key={p.id} className="aj-proposal" data-testid="proposal-row">
+                    <div className="aj-proposal__text">
+                      <span className="aj-name">{p.name}</span>
+                      <span className="aj-sub__text">{p.summary}</span>
+                      <span className="ag-muted ag-small">{p.prompt}</span>
                     </div>
-                    {executeMultimedia[type].length > 0 && (
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                        {executeMultimedia[type].map((item, i) => (
-                          <div key={i} style={{
-                            display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-                            background: 'var(--color-bg-primary)', borderRadius: 'var(--radius-sm)', padding: 'var(--spacing-xs) var(--spacing-sm)', fontSize: '0.75rem',
-                          }}>
-                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.name || item.url?.slice(0, 40)}</span>
-                            <button onClick={() => removeMultimedia(type, i)} style={{ background: 'none', border: 'none', color: 'var(--color-error)', cursor: 'pointer', padding: '2px 4px' }}>
-                              <i className="fas fa-xmark" />
-                            </button>
-                          </div>
-                        ))}
+                    <div className="aj-acts">
+                      <Button variant="primary" size="sm" onClick={() => act(() => chatTriggersApi.confirm(p.id, browserZone()))}>{t('chats:triggersPage.confirm')}</Button>
+                      <Button variant="ghost" size="sm" onClick={() => act(() => chatTriggersApi.dismiss(p.id))}>{t('chats:triggersPage.dismiss')}</Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {emptyTasks ? (
+            <EmptyState
+              testId="jobs-empty"
+              title={t('jobs.empty.title')}
+              body={t('jobs.empty.text')}
+              steps={[t('jobs.empty.step1'), t('jobs.empty.step2'), t('jobs.empty.step3')]}
+              actions={<Button variant="primary" icon="plus" onClick={() => navigate('/app/triggers/new')}>{t('jobs.createTask')}</Button>}
+            />
+          ) : (
+            <>
+              <section className="aj-sec" aria-labelledby="aj-tasks-h">
+                <h2 className="dk-sr-only" id="aj-tasks-h">{t('jobs.tasks.title', { count: tasks.length })}</h2>
+                {tasks.length === 0 ? (
+                  <p className="ag-note">{t('jobs.tasks.noneYet')}</p>
+                ) : (
+                  <>
+                  {(projectOptions.length > 0 || projectFiltered) && (
+                    <div className="aj-toolbar aj-toolbar--projects">
+                      <span className="dk-select-wrap aj-taskfilter">
+                        <select className="dk-select" value={projectFilter} onChange={(e) => { setProjectFilter(e.target.value); setTaskFilter('all') }} aria-label={t('jobs.projectFilter.label')} data-testid="jobs-project-filter">
+                          <option value="all">{t('jobs.projectFilter.all')}</option>
+                          {projectOptions.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+                          <option value="none">{t('jobs.projectFilter.none')}</option>
+                        </select>
+                      </span>
+                    </div>
+                  )}
+                  {shownTasks.length === 0 && (
+                    <EmptyState
+                      testId="jobs-project-empty"
+                      level={3}
+                      variant="no-results"
+                      title={t('jobs.projectFilter.empty')}
+                      actions={<Button variant="ghost" size="sm" onClick={() => setProjectFilter('all')}>{t('jobs.history.clearFilters')}</Button>}
+                    />
+                  )}
+                  <ul className="ag-list aj-tasks" data-testid="jobs-tasks" aria-label={t('jobs.tasks.caption')}>
+                    {shownTasks.map(task => (
+                      <TriggerRow
+                        key={task.id}
+                        task={task}
+                        project={projectOfTrigger(task, agents, projects)}
+                        jobs={jobsOf(jobs, task.id)}
+                        agent={agentName(task.agent_id)}
+                        icons={icons}
+                        onToggle={() => toggleEnabled(task)}
+                        onRun={() => act(() => chatTriggersApi.run(task.id), t('jobs.tasks.started', { name: task.name || task.id }))}
+                        onOpen={() => navigate(`/app/triggers/${encodeURIComponent(task.id)}`)}
+                        onEdit={() => navigate(`/app/triggers/${encodeURIComponent(task.id)}/edit`)}
+                        onDelete={() => setToDelete(task)}
+                      />
+                    ))}
+                  </ul>
+                  </>
+                )}
+              </section>
+
+              <section className="aj-sec" aria-labelledby="aj-hist-h">
+                <div className="aj-sec__head aj-sec__head--stack">
+                  <h2 className="ag-h2" id="aj-hist-h">{t('jobs.history.title')}</h2>
+                  <WeekSentence jobs={byProject} tasks={shownTasks} />
+                </div>
+                <div className="aj-toolbar">
+                  <Segmented
+                    label={t('jobs.history.filterStatus')}
+                    value={statusFilter}
+                    onChange={(s) => setStatusFilter(s)}
+                    options={[{ id: 'all', label: t('jobs.history.all'), count: counts.all }, ...STATUS_ORDER.filter(s => counts[s] || statusFilter === s).map(s => ({ id: s, label: t(`jobs.status.${s}`), count: counts[s] || 0 }))]}
+                  />
+                  <span className="dk-select-wrap aj-taskfilter">
+                    <select className="dk-select" value={taskFilter} onChange={(e) => setTaskFilter(e.target.value)} aria-label={t('jobs.history.filterTask')}>
+                      <option value="all">{t('jobs.history.allTasks')}</option>
+                      {shownTasks.map(task => <option key={task.id} value={task.id}>{task.name || task.id}</option>)}
+                    </select>
+                  </span>
+                </div>
+
+                {shown.length === 0 ? (
+                  <EmptyState
+                    testId="jobs-history-empty"
+                    level={3}
+                    variant={filtered ? 'no-results' : 'first-run'}
+                    title={filtered ? t('jobs.history.emptyFiltered') : t('jobs.history.emptyTitle')}
+                    body={filtered ? undefined : t('jobs.history.emptyText')}
+                    actions={filtered && (
+                      <Button variant="ghost" size="sm" onClick={() => { setStatusFilter('all'); setTaskFilter('all'); setProjectFilter('all') }}>
+                        {t('jobs.history.clearFilters')}
+                      </Button>
+                    )}
+                  />
+                ) : (
+                  <div className="aj-runs" data-testid="jobs-history" aria-label={t('jobs.history.caption')}>
+                    {visibleGroups.map(g => (
+                      <Fragment key={g.key}>
+                        <h3 className="aj-day-head" data-day={g.key}>
+                          {g.day ? t(`jobs.history.${g.day}`) : (g.date ? new Date(g.date).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric', year: new Date(g.date).getFullYear() === new Date().getFullYear() ? undefined : 'numeric' }) : '')}
+                        </h3>
+                        <ul className="aj-runs__list">
+                          {g.jobs.map(job => {
+                            const name = nameOf(job)
+                            const took = jobDurationMs(job)
+                            return (
+                              <RunItem
+                                key={job.id}
+                                open={expanded.has(job.id)}
+                                onToggle={() => toggleRow(job.id)}
+                                toggleLabel={t('jobs.history.details', { name })}
+                                error={job.status === 'failed'}
+                                data={{ 'data-job': job.id, 'data-status': job.status }}
+                                status={<JobMark status={job.status} />}
+                                title={<Link to={`/app/triggers/${encodeURIComponent(job.task_id)}`}>{name}</Link>}
+                                line={jobSentence(job, t)}
+                                when={<ClockTime iso={job.started_at || job.created_at} />}
+                                took={took != null ? formatDuration(took) : ''}
+                              >
+                                <JobDetail job={job} t={t} task={taskById.get(job.task_id)} icons={icons} />
+                              </RunItem>
+                            )
+                          })}
+                        </ul>
+                      </Fragment>
+                    ))}
+                    {shown.length > limit && (
+                      <div className="aj-more">
+                        <Button variant="ghost" size="sm" icon="chevron-down" onClick={() => setLimit(l => l + PAGE)}>
+                          {t('tasks.history.more', { count: Math.min(PAGE, shown.length - limit) })}
+                        </Button>
                       </div>
                     )}
                   </div>
-                ))}
-                <input ref={fileInputRef} type="file" multiple className="hidden" onChange={(e) => handleFileUpload(e, fileTypeRef.current)} />
-              </div>
-            )}
+                )}
+              </section>
+            </>
+          )}
+        </>
+      )}
 
-            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 'var(--spacing-sm)', marginTop: 'var(--spacing-md)' }}>
-              <button className="btn btn-secondary" onClick={() => setExecuteModal(null)}>Cancel</button>
-              <button className="btn btn-primary" onClick={handleExecute} disabled={executing}>
-                {executing ? <><i className="fas fa-spinner fa-spin" /> Running...</> : <><i className="fas fa-play" /> Execute</>}
-              </button>
-            </div>
-          </div>
-        </Modal>
+      <ChatDeleteConfirm item={toDelete} kind="trigger" onConfirm={remove} onCancel={() => setToDelete(null)} />
+    </Page>
+  )
+}
+
+// The open row of the history: why it failed or was skipped, the file that
+// started it, and the way into the chat it started.
+function JobDetail({ job, t, task, icons }) {
+  const failed = job.status === 'failed'
+  const why = job.reason || job.error
+  return (
+    <div className={`aj-detail${failed ? ' aj-detail--failed' : ''}`} data-testid="job-detail">
+      {why ? (
+        <OutputBlock label={failed ? t('jobs.history.error') : t('jobs.history.reason')} text={why} tone={failed ? 'error' : undefined} testId="job-excerpt" />
+      ) : (
+        <p className="ag-note">{jobSentence(job, t)}</p>
+      )}
+      {job.file && <p className="ag-note">{t('jobs.history.file', { file: job.file })}</p>}
+      {task && <p className="ag-note"><ReportsTo trigger={task} icons={icons} compact /></p>}
+      {job.chat_id && (
+        <div className="aj-detail__acts">
+          <Link className="ag-link" to={`/app/chats/${encodeURIComponent(job.chat_id)}`}>{t('jobs.history.openRun')}</Link>
+        </div>
       )}
     </div>
+  )
+}
+
+// One trigger: a tile for its kind, its name, the agent or model that runs
+// it and when it runs in words, how its last runs went, and on/off, Run now
+// and a menu. The words of the schedule are the server's ("Every weekday at
+// 08:00").
+function TriggerRow({ task, project, jobs, agent, icons, onToggle, onRun, onOpen, onEdit, onDelete }) {
+  const { t } = useTranslation('agents')
+  const last = jobs[0]
+  const off = !task.enabled
+  const label = task.name || task.id
+  const file = task.kind === 'file'
+  return (
+    <li className="ag-row aj-task" data-row data-task={label} data-off={off || undefined}>
+      <span className="ag-tile" aria-hidden="true"><Icon name={file ? 'folder' : task.kind === 'event' ? 'bolt' : 'clock'} /></span>
+      <div className="ag-row__main">
+        <Link className="ag-row__name" to={`/app/triggers/${encodeURIComponent(task.id)}`}>{label}</Link>
+        <span className="aj-task__desc aj-task__when">{task.kind === 'event' ? <EventSentence trigger={task} /> : (task.summary || t('jobs.tasks.noSchedule'))}</span>
+        <span className="ag-meta">
+          {agent
+            ? <Link to={`/app/agents/${encodeURIComponent(task.agent_id)}`}><Icon name="robot" />{agent}</Link>
+            : <span className="ag-mono"><Icon name="cube" />{task.model || t('jobs.tasks.noAgent')}</span>}
+          {!off && Date.parse(task.next_run || '') > Date.now() && <span><Icon name="calendar" />{t('jobs.tasks.next')} <RelTime iso={task.next_run} /></span>}
+          {off && <span>{t('jobs.task.disabled')}</span>}
+          {project && <ProjectChip project={project} testId="trigger-project" />}
+          <ReadOnlyTag trigger={task} />
+          <ReportsTo trigger={task} icons={icons} compact />
+        </span>
+      </div>
+      <div className="ag-row__record">
+        {last ? (
+          <>
+            <span className="aj-last">
+              {last.status === 'failed'
+                ? <StatusMark status="failed" label={t('jobs.tasks.lastRunFailedSentence')} />
+                : <JobMark status={last.status} />}
+              <RelTime className="ag-muted" iso={last.started_at || last.created_at} />
+            </span>
+            <JobStrip jobs={jobs} />
+          </>
+        ) : <span className="ag-muted">{t('jobs.tasks.neverRun')}</span>}
+      </div>
+      <div className="ag-row__end">
+        <Switch checked={!off} onChange={onToggle} label={t('jobs.tasks.toggleLabel', { name: label })} />
+        <Button size="sm" icon="play" className="aj-task__run" onClick={onRun} aria-label={t('jobs.tasks.runNow')}><span className="aj-acts__word">{t('jobs.tasks.runNow')}</span></Button>
+        <ActionMenu
+          ariaLabel={t('jobs.tasks.moreFor', { name: label })}
+          items={[
+            { key: 'run', icon: 'play', label: t('jobs.tasks.runNow'), onClick: onRun },
+            { key: 'open', icon: 'eye', label: t('jobs.tasks.open'), onClick: onOpen },
+            { key: 'edit', icon: 'edit', label: t('jobs.tasks.edit'), onClick: onEdit },
+            { divider: true },
+            { key: 'delete', icon: 'trash', label: t('jobs.tasks.delete'), danger: true, onClick: onDelete },
+          ]}
+        />
+      </div>
+    </li>
   )
 }

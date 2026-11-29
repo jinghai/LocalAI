@@ -1,6 +1,11 @@
 import { test, expect } from './coverage-fixtures.js'
+import { adminItem, adminGroup, ADMIN_NAV } from './admin-nav.js'
+import { mockReadModel, mockOperate } from './operate-fixtures.js'
+import { addonRecord, galleryItem, mockUpdates, snapshotOf, updateAvailable } from './updates-fixtures.js'
 
-// Operate overview (src/pages/OperateOverview.jsx).
+// Administration overview (src/pages/AdminOverview.jsx): the sidebar counts
+// and the items of "Needs you". The cards and the row actions are in
+// admin-overview.spec.js.
 //
 // The page exists to answer "is anything wrong" without visiting four other
 // pages, so the tests are written against that behaviour rather than against
@@ -22,19 +27,19 @@ const ONE_UPGRADE = {
 
 // A quiet installation: nothing running, nothing stale, every node healthy.
 async function mockQuiet(page, { upgrades = NO_UPGRADES, operations = [] } = {}) {
-  await page.route('**/api/backends/upgrades', route =>
-    route.fulfill({ json: upgrades }))
+  // The shell reads the update read model; the Status page names its items.
+  await mockReadModel(page, upgrades)
   await page.route('**/api/operations', route =>
     route.fulfill({ json: operations }))
   await page.route('**/api/nodes', route =>
     route.fulfill({ json: [{ id: 'node-a', status: 'healthy', healthy: true }] }))
 }
 
-test.describe('Operate overview', () => {
-  test('Operate opens the overview, not whichever page happens to be first', async ({ page }) => {
+test.describe('Administration overview', () => {
+  test('Administration opens the overview, not whichever page happens to be first', async ({ page }) => {
     await mockQuiet(page)
     await page.goto('/app')
-    await page.locator('.sidebar-nav a.nav-item', { hasText: 'Operate' }).click()
+    await page.locator('.sidebar-nav a.nav-item', { hasText: 'Administration' }).click()
     // Today this lands on /app/backends purely because Backends is the first
     // entry in operateConsole.groups — an ordering accident, not a decision.
     await expect(page).toHaveURL(/\/app\/operate$/)
@@ -49,14 +54,38 @@ test.describe('Operate overview', () => {
     await expect(page.locator(ITEM)).toHaveCount(0)
   })
 
-  test('a stale backend becomes an attention item naming the version jump', async ({ page }) => {
-    await mockQuiet(page, { upgrades: ONE_UPGRADE })
+  test('the backends with an update are one attention item that opens the Updates page', async ({ page }) => {
+    await mockQuiet(page, { upgrades: { ...ONE_UPGRADE, whisper: { backend_name: 'whisper', installed_version: '1.7.2', available_version: '1.8.0' } } })
+    let started = 0
+    await page.route('**/api/backends/upgrade/*', route => { started += 1; return route.fulfill({ json: {} }) })
     await page.goto('/app/operate')
-    const item = page.locator(ITEM, { hasText: 'llama-cpp' })
-    await expect(item).toBeVisible()
-    await expect(item).toContainText('0.9.4')
-    await expect(item).toContainText('0.9.7')
+    const items = page.locator(ITEM)
+    await expect(items).toHaveCount(1)
+    const item = items.first()
+    await expect(item).toContainText('2 updates available')
+    await expect(item).toContainText('llama-cpp, whisper')
     await expect(page.locator(CLEAR)).toHaveCount(0)
+    // It is a link: nothing starts here.
+    await item.getByTestId('operate-review-updates').click()
+    await expect(page).toHaveURL(/\/app\/updates\?filter=ready/)
+    expect(started).toBe(0)
+  })
+
+  test('the update item counts and names add-ons with the backends, as the Updates page lists them', async ({ page }) => {
+    await mockOperate(page)
+    await mockUpdates(page, {
+      snapshot: snapshotOf([galleryItem('llama-cpp', '0.9.4', '0.9.7')]),
+      addons: [addonRecord('notes', 'Notes sync', updateAvailable('0.8.2'), { version: '0.8.1' })],
+    })
+    await page.goto('/app/operate')
+    const item = page.locator(ITEM, { hasText: 'updates available' })
+    await expect(item).toContainText('2 updates available')
+    await expect(item).toContainText('llama-cpp')
+    await expect(item).toContainText('Notes sync')
+    await item.getByTestId('operate-review-updates').click()
+    await expect(page).toHaveURL(/\/app\/updates\?filter=ready/)
+    await expect(page.locator('[data-group="ready"] [data-kind="addon"]')).toHaveCount(1)
+    await expect(page.locator('[data-group="ready"] [data-kind="gallery"]')).toHaveCount(1)
   })
 
   test('a failed operation becomes an attention item', async ({ page }) => {
@@ -67,25 +96,29 @@ test.describe('Operate overview', () => {
     await expect(page.locator(ITEM, { hasText: 'qwen3-8b' })).toBeVisible()
   })
 
-  test('the rail reports backend updates alongside the label', async ({ page }) => {
+  test('the Updates item reports the updates that need a person, and Backends no longer does', async ({ page }) => {
     await mockQuiet(page, { upgrades: ONE_UPGRADE })
     await page.goto('/app/operate')
-    const backends = page.locator('.console-rail a.nav-item[href="/app/backends"]')
-    await expect(backends).toBeVisible()
-    await expect(backends.locator('.nav-signal')).toContainText('1')
+    const updates = adminItem(page, '/app/updates')
+    await expect(updates).toBeVisible()
+    await expect(updates.getByTestId('admin-signal-updates')).toContainText('1')
+    await expect(adminItem(page, '/app/backends').locator('.nav-badge')).toHaveCount(0)
   })
 
-  test('the rail groups Runtime, Cluster, Observability and Administration', async ({ page }) => {
+  test('the Overview item carries the attention count and nothing else claims one', async ({ page }) => {
+    await mockQuiet(page, { upgrades: ONE_UPGRADE })
+    await page.goto('/app/operate')
+    await expect(adminItem(page, '/app/operate').getByTestId('admin-signal-attention')).toContainText('1')
+    await expect(adminItem(page, '/app/settings').locator('.nav-badge')).toHaveCount(0)
+  })
+
+  test('the sidebar offers the groups and their pages', async ({ page }) => {
     await mockQuiet(page)
     await page.goto('/app/operate')
-    const rail = page.locator('.console-rail')
-    for (const group of ['Runtime', 'Cluster', 'Observability', 'Administration']) {
-      await expect(rail.locator('.console-group-title', { hasText: group })).toBeVisible()
+    for (const path of ['/app/operate', '/app/nodes', '/app/backends', '/app/activity', '/app/updates', '/app/failover', '/app/settings']) {
+      await expect(adminItem(page, path)).toBeVisible()
     }
-    // Six headings for thirteen items was the defect; the old pairs are gone.
-    for (const gone of ['Inference', 'Access']) {
-      await expect(rail.locator('.console-group-title', { hasText: new RegExp(`^${gone}$`) })).toHaveCount(0)
-    }
+    await expect(adminGroup(page, 'traffic').getByRole('button', { name: /Traffic/ })).toBeVisible()
   })
 
   test('regrouping does not change what a non-distributed host can see', async ({ page }) => {
@@ -93,11 +126,15 @@ test.describe('Operate overview', () => {
       route.fulfill({ json: { distributed: false, agents: true, mcp: true } }))
     await mockQuiet(page)
     await page.goto('/app/operate')
-    const rail = page.locator('.console-rail')
-    await expect(rail.locator('a.nav-item[href="/app/backends"]')).toBeVisible()
-    // Gating is the thing most likely to break silently when items move group.
-    await expect(rail.locator('a.nav-item[href="/app/nodes"]')).toHaveCount(0)
-    await expect(rail.locator('a.nav-item[href="/app/scheduling"]')).toHaveCount(0)
+    const bar = page.locator(ADMIN_NAV)
+    await expect(bar.locator('a[href="/app/backends"]')).toBeVisible()
+    // Gating is the thing most likely to break silently when items move.
+    // The Nodes route stays reachable, but as "This machine": a single host is
+    // not a cluster. The Cluster group only exists in distributed mode.
+    await expect(bar.locator('a[href="/app/nodes"]')).toHaveCount(1)
+    await expect(bar.locator('a[href="/app/nodes"]')).toContainText('This machine')
+    await expect(adminGroup(page, 'cluster')).toHaveCount(0)
+    await expect(bar.locator('a[href="/app/scheduling"]')).toHaveCount(0)
   })
 
   test('the sidebar keeps its operations badge', async ({ page }) => {
@@ -112,104 +149,17 @@ test.describe('Operate overview', () => {
   })
 
   test('does not poll the summary away from Operate', async ({ page }) => {
-    let upgradeCalls = 0
-    await page.route('**/api/backends/upgrades', route => {
-      upgradeCalls += 1
-      route.fulfill({ json: NO_UPGRADES })
+    let summaryCalls = 0
+    await page.route('**/api/traces/summary', route => {
+      summaryCalls += 1
+      route.fulfill({ json: {} })
     })
     await page.route('**/api/operations', route => route.fulfill({ json: [] }))
-    await page.goto('/app/chat')
+    await page.goto('/app/chats')
     await expect(page.locator('.sidebar')).toBeVisible()
     await page.waitForTimeout(1500)
     // Nobody asked for this data outside Operate; a dashboard-shaped poll on
     // every page is exactly what OperationsContext exists to avoid.
-    expect(upgradeCalls).toBe(0)
-  })
-})
-
-test.describe('Operate overview headline', () => {
-  const SUMMARY = {
-    total: 18402, errors: 37, p95_ms: 842, window_hours: 24,
-    buckets: Array.from({ length: 12 }, (_, i) => ({ count: 100 + i * 10, errors: i })),
-  }
-
-  test('reports counted totals rather than fetching the trace list', async ({ page }) => {
-    let listCalls = 0
-    await page.route('**/api/traces?**', route => { listCalls += 1; route.fulfill({ json: [] }) })
-    await page.route('**/api/traces/summary', route => route.fulfill({ json: SUMMARY }))
-    await mockQuiet(page)
-    await page.goto('/app/operate')
-    const headline = page.locator('.operate-headline')
-    await expect(headline).toBeVisible()
-    await expect(headline).toContainText('18,402')
-    await expect(headline).toContainText('37')
-    await expect(headline).toContainText('842')
-    // The whole point of the endpoint: three numbers, not the buffer.
-    expect(listCalls).toBe(0)
-  })
-
-  test('a quiet installation keeps the grid and says why it is empty', async ({ page }) => {
-    // Hiding the grid removed the page's structure exactly when someone was
-    // most likely to be looking at it, and "0 failed" is information.
-    await page.route('**/api/traces/summary', route =>
-      route.fulfill({ json: { total: 0, errors: 0, p95_ms: 0, window_hours: 24, buckets: [] } }))
-    await mockQuiet(page)
-    await page.goto('/app/operate')
-    await expect(page.locator('.operate-headline')).toBeVisible()
-    await expect(page.locator('.operate-headline__cell')).toHaveCount(4)
-    await expect(page.locator('.operate-headline__note')).toBeVisible()
-  })
-
-  test('the sections state counts rather than listing their destinations', async ({ page }) => {
-    await page.route('**/api/traces/summary', route =>
-      route.fulfill({ json: { total: 18402, errors: 37, p95_ms: 842, window_hours: 24, buckets: [] } }))
-    await mockQuiet(page)
-    await page.goto('/app/operate')
-    const runtime = page.locator('.lanes--sections .lane').first()
-    await expect(runtime).toContainText('backends')
-    await expect(runtime).toContainText('running')
-  })
-
-  test('shows host capacity from the shared Operate summary', async ({ page }) => {
-    await page.route('**/api/resources', route => route.fulfill({
-      json: {
-        type: 'gpu',
-        gpus: [{ name: 'NVIDIA L40S', vendor: 'NVIDIA', usage_percent: 42, used_vram: 10_000, total_vram: 24_000 }],
-        aggregate: { gpu_count: 1 },
-        storage_size: 12_000,
-      },
-    }))
-    await mockQuiet(page)
-
-    await page.goto('/app/operate')
-
-    const capacity = page.locator('[data-testid="operate-capacity"]')
-    await expect(capacity).toBeVisible()
-    await expect(capacity).toContainText('Host capacity')
-    await expect(capacity).toContainText('NVIDIA L40S')
-    await expect(capacity).toContainText('42%')
-  })
-
-  test('states when host capacity is unavailable', async ({ page }) => {
-    await page.route('**/api/resources', route => route.fulfill({
-      status: 503,
-      json: { error: 'resource monitor disabled' },
-    }))
-    await mockQuiet(page)
-
-    await page.goto('/app/operate')
-
-    const capacity = page.locator('[data-testid="operate-capacity"]')
-    await expect(capacity).toContainText('Host capacity unavailable')
-  })
-
-  test('states when the host reports no capacity fields', async ({ page }) => {
-    await page.route('**/api/resources', route => route.fulfill({ json: {} }))
-    await mockQuiet(page)
-
-    await page.goto('/app/operate')
-
-    const capacity = page.locator('[data-testid="operate-capacity"]')
-    await expect(capacity).toContainText('No capacity data reported')
+    expect(summaryCalls).toBe(0)
   })
 })

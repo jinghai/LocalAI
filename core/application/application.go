@@ -3,35 +3,89 @@ package application
 import (
 	"cmp"
 	"context"
+	"errors"
+	"github.com/mudler/LocalAI/core/services/collections"
+	"github.com/mudler/LocalAI/core/services/messaging"
+	"github.com/mudler/LocalAI/core/services/promptcachesvc"
+	"github.com/mudler/LocalAI/core/services/remotes"
+	"github.com/mudler/LocalAI/pkg/modelsearch"
+	"io"
 	"math/rand/v2"
+	"net/http"
+	"net/netip"
+	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	corebackend "github.com/mudler/LocalAI/core/backend"
 	"github.com/mudler/LocalAI/core/config"
+	"github.com/mudler/LocalAI/core/gallery"
 	"github.com/mudler/LocalAI/core/http/auth"
+	addonendpoints "github.com/mudler/LocalAI/core/http/endpoints/addons"
 	mcpTools "github.com/mudler/LocalAI/core/http/endpoints/mcp"
-	"github.com/mudler/LocalAI/core/services/agentpool"
+	"github.com/mudler/LocalAI/core/library"
+	"github.com/mudler/LocalAI/core/services/addons"
+	"github.com/mudler/LocalAI/core/services/addons/backendlib"
+	"github.com/mudler/LocalAI/core/services/addons/catalog"
+	"github.com/mudler/LocalAI/core/services/addons/gateway"
+	"github.com/mudler/LocalAI/core/services/addons/hostops"
+	"github.com/mudler/LocalAI/core/services/addons/hostsettings"
+	"github.com/mudler/LocalAI/core/services/addons/packages"
+	"github.com/mudler/LocalAI/core/services/addons/pins"
+	"github.com/mudler/LocalAI/core/services/addons/policy"
+	"github.com/mudler/LocalAI/core/services/addons/recovery"
+	addonruntime "github.com/mudler/LocalAI/core/services/addons/runtime"
+	"github.com/mudler/LocalAI/core/services/addons/updates"
+	"github.com/mudler/LocalAI/core/services/addons/uploads"
+	"github.com/mudler/LocalAI/core/services/addons/usersettings"
+	"github.com/mudler/LocalAI/core/services/advisorylock"
+	"github.com/mudler/LocalAI/core/services/backendupdates"
 	"github.com/mudler/LocalAI/core/services/cloudproxy/mitm"
+	"github.com/mudler/LocalAI/core/services/clustersettings"
 	"github.com/mudler/LocalAI/core/services/facerecognition"
+	"github.com/mudler/LocalAI/core/services/failover"
+	"github.com/mudler/LocalAI/core/services/failover/distsync"
 	"github.com/mudler/LocalAI/core/services/galleryop"
+	localaitools "github.com/mudler/LocalAI/core/services/localaitools"
+	localaiInproc "github.com/mudler/LocalAI/core/services/localaitools/inproc"
+	"github.com/mudler/LocalAI/core/services/modelupdates"
 	"github.com/mudler/LocalAI/core/services/monitoring"
 	"github.com/mudler/LocalAI/core/services/nodes"
+	"github.com/mudler/LocalAI/core/services/notify"
+	"github.com/mudler/LocalAI/core/services/plugins"
 	"github.com/mudler/LocalAI/core/services/routing/admission"
 	"github.com/mudler/LocalAI/core/services/routing/billing"
 	"github.com/mudler/LocalAI/core/services/routing/corpus"
 	"github.com/mudler/LocalAI/core/services/routing/pii"
 	"github.com/mudler/LocalAI/core/services/routing/piidetector"
 	"github.com/mudler/LocalAI/core/services/routing/router"
+	"github.com/mudler/LocalAI/core/services/studio"
+	"github.com/mudler/LocalAI/core/services/studio/agents"
+	"github.com/mudler/LocalAI/core/services/studio/connectors"
+	"github.com/mudler/LocalAI/core/services/studio/convert"
+	"github.com/mudler/LocalAI/core/services/studio/egress"
+	"github.com/mudler/LocalAI/core/services/studio/files"
+	"github.com/mudler/LocalAI/core/services/studio/hostexec"
+	"github.com/mudler/LocalAI/core/services/studio/jobs"
+	"github.com/mudler/LocalAI/core/services/studio/loops"
+	"github.com/mudler/LocalAI/core/services/studio/mcpconns"
+	"github.com/mudler/LocalAI/core/services/studio/projects"
+	"github.com/mudler/LocalAI/core/services/studio/provider"
+	"github.com/mudler/LocalAI/core/services/studio/sharedfolders"
+	"github.com/mudler/LocalAI/core/services/studio/store"
+	"github.com/mudler/LocalAI/core/services/studio/textindex"
+	"github.com/mudler/LocalAI/core/services/studio/triggers"
+	"github.com/mudler/LocalAI/core/services/upgraderun"
 	"github.com/mudler/LocalAI/core/services/voiceprofile"
 	"github.com/mudler/LocalAI/core/services/voicerecognition"
 	"github.com/mudler/LocalAI/core/templates"
 	"github.com/mudler/LocalAI/core/trace"
+	"github.com/mudler/LocalAI/core/trace/tracepersist"
+	"github.com/mudler/LocalAI/pkg/addons/contract"
 	pkggrpc "github.com/mudler/LocalAI/pkg/grpc"
-	localaitools "github.com/mudler/LocalAI/pkg/mcp/localaitools"
-	localaiInproc "github.com/mudler/LocalAI/pkg/mcp/localaitools/inproc"
 	"github.com/mudler/LocalAI/pkg/model"
 	"github.com/mudler/LocalAI/pkg/signals"
 	"github.com/mudler/xlog"
@@ -53,26 +107,162 @@ const faceEmbeddingDim = 0
 const voiceEmbeddingDim = 0
 
 type Application struct {
-	backendLoader      *config.ModelConfigLoader
-	modelLoader        *model.ModelLoader
-	applicationConfig  *config.ApplicationConfig
-	startupConfig      *config.ApplicationConfig // Stores original config from env vars (before file loading)
-	templatesEvaluator *templates.Evaluator
-	galleryService     *galleryop.GalleryService
-	agentJobService    *agentpool.AgentJobService
-	agentPoolService   atomic.Pointer[agentpool.AgentPoolService]
-	faceRegistry       facerecognition.Registry
-	voiceRegistry      voicerecognition.Registry
-	voiceProfileStore  *voiceprofile.Store
-	authDB             *gorm.DB
-	metricsService     *monitoring.LocalAIMetricsService
-	statsRecorder      *billing.Recorder
-	fallbackUser       *auth.User
-	piiRedactor        *pii.Redactor
-	piiEvents          pii.EventStore
-	mitmCA             atomic.Pointer[mitm.CA]
-	mitmServer         atomic.Pointer[mitm.Server]
-	mitmMutex          sync.Mutex // serializes Stop+Start; readers use atomic loads
+	// promptCache is the disk tier of the prompt cache of this node and
+	// promptCacheNodes the seam purges and usage go through (see
+	// prompt_cache.go). Guarded by promptCacheMu.
+	promptCacheMu    sync.RWMutex
+	promptCache      *promptcachesvc.Node
+	promptCacheNodes promptcachesvc.Nodes
+	// promptCacheDist is the worker sync of distributed mode, nil otherwise.
+	promptCacheDist *promptcachesvc.Distributed
+
+	// shareKinds are the services whose resource kinds are shared through
+	// the policy; shareKindsPolicy is the policy they were registered with
+	// once the owner opened it. See RegisterShareKinds.
+	shareKindsMu     sync.Mutex
+	shareKinds       []policy.KindProvider
+	shareKindsPolicy *policy.Policy
+	// hostKindsOnce registers the host's own kinds (connection, collection).
+	hostKindsOnce sync.Once
+
+	addonPolicy         *policy.Policy
+	addonStore          *policy.Store
+	addonResourceExists func(context.Context, policy.ResourceKey) (bool, error)
+	// addonReconcileTick drives the pending-registration retry; nil is a real
+	// 30 second ticker. addonReconcile is that loop once the owner started it.
+	addonReconcileTick     <-chan time.Time
+	addonReconcile         *policy.ReconcileLoop
+	addonHostSettings      *hostsettings.Store
+	addonHostSettingsClose func()
+	addonHostSettingsDone  <-chan struct{}
+	// addonHostSettingsOnClose observes closure while owner storage is still guarded.
+	addonHostSettingsOnClose func()
+	addonGateway             *gateway.Gateway
+	addonServer              *http.Server
+	addonSources             *catalog.Sources
+	// addonAdminCheck is the owner's administrator check, the one the manager gets.
+	addonAdminCheck func(context.Context, contract.Actor) error
+	librarySnap     librarySnapshot
+	backendLibrary  *backendlib.Installer
+	// libraryJobs runs every library install of this node under one guard;
+	// see LibraryJobs.
+	libraryJobsMu  sync.Mutex
+	libraryJobs    *backendlib.JobRunner
+	libraryJobsFor *backendlib.Installer
+	addonManager   *addons.Manager
+	addonHostOps   *addonruntime.HostOps
+	// hostAuthority answers what each add-on may call; see addonAuthority.
+	hostAuthority      hostops.Authority
+	addonAuthorityOnce sync.Once
+	addonGrantStore    addons.GrantStore
+	// addonGrants is the owner's host grants document and its glue; nil elsewhere.
+	addonGrants *addonHostGrants
+	// addonTransfers holds the handles of connector file transfers; see transfers.
+	addonTransfers     *hostops.Transfers
+	addonTransfersOnce sync.Once
+	addonDataRoot      string // parent of the private data directory of each add-on; empty when none runs here
+	addonsProbe        addonsProbeState
+	modelsProbe        modelsProbeState
+
+	// addonHostDataDir gives the data directory of an add-on that is not
+	// under addonDataRoot (an add-on in WSL 2); nil or "" means the default.
+	addonHostDataDir func(id string) string
+
+	// libraryStore is the library sources file when no add-on owner runs here.
+	libraryStore   *catalog.Sources
+	libraryStoreMu sync.Mutex
+
+	// The per-person add-on settings are built once: the routes and the chats
+	// read the same store.
+	addonUserSettingsOnce sync.Once
+	modelSearchOnce       sync.Once
+	modelSearchHost       *modelsearch.Host
+	addonUserSettings     usersettings.Store
+	addonUserSettingsErr  error
+
+	// The pin store is built once so the routes and the retention sweep share it.
+	addonPinStoreOnce    sync.Once
+	addonPinStore        pins.Store
+	addonPinStoreErr     error
+	webSocketTicketsOnce sync.Once
+	webSocketTickets     *auth.WebSocketTickets
+	backendLoader        *config.ModelConfigLoader
+	modelLoader          *model.ModelLoader
+	applicationConfig    *config.ApplicationConfig
+	startupConfig        *config.ApplicationConfig // Stores original config from env vars (before file loading)
+	templatesEvaluator   *templates.Evaluator
+	galleryService       *galleryop.GalleryService
+	collectionsService   atomic.Pointer[collections.Service]
+	faceRegistry         facerecognition.Registry
+	voiceRegistry        voicerecognition.Registry
+	voiceProfileStore    *voiceprofile.Store
+	studioStore          store.Store  // the studio loop's chats; see initStudioStore
+	studioStoreKind      string       // "gorm", "json" or "memory"
+	studioAgents         agents.Store // saved agents; same kind as the chats store
+	// notifier is the notification center. It starts with the application
+	// and does not depend on the chats; see initNotifications.
+	notifier *notify.Service
+	// studioWeb serves the built-in web tools of the chats.
+	studioWeb *studioWeb
+	// studioSelf lists the addresses of this server that a model's request
+	// never reaches: web_fetch refuses them, and the Sandbox proxy gets them
+	// with each allow of egress.check. One list, built once; see serverSelf.
+	studioSelfOnce sync.Once
+	studioSelf     func() []netip.Prefix
+	// The list settings of the Sandbox network, each with its last valid
+	// value; see studioEgressSettings.
+	studioEgressListsOnce sync.Once
+	studioAuditOnce       sync.Once
+	studioAudit           hostexec.AuditStore // the audit of the commands, see studioHostExecAudit
+	studioEgressPorts     *lastGood[[]int]
+	studioEgressExtra     *lastGood[[]string]
+	studioEgressAllowed   *lastGood[[]egress.AllowedHost]
+	studioMarks           convert.Marks // what the conversion of the old data did
+	studioConvertMu       sync.Mutex    // one conversion at a time in this process
+	studioTriggers        *studio.Triggers
+	studioTriggerStore    triggers.Store
+	studioJobStore        jobs.Store
+	studioJobs            *studio.Jobs
+	studioJobsStop        context.CancelFunc
+	studioTriggersStop    context.CancelFunc
+	studioLoopStore       loops.Store
+	studioLoops           *studio.Loops
+	studioLoopsStop       context.CancelFunc
+	studioConnStore       connectors.Store
+	studioMCPStore        mcpconns.Store
+	studioProjectStore    projects.Store
+	studioMCPConns        *mcpconns.Service
+	studioConnectors      *studio.Connectors
+	studioConnectorsHook  atomic.Pointer[studio.Connectors] // the same manager, for the inbox hook that runs on other goroutines
+	notifyPusher          *notify.Pusher                    // browser push of the notifier; nil when there is nowhere to keep subscriptions
+	studioLocks           []*advisorylock.HeldLock          // leader locks of the chat hosts, closed by Shutdown
+	studioConnectorsStop  context.CancelFunc
+	bindingCapsStop       context.CancelFunc // stops the one-time permissions migration of the connector bindings
+	bindingCapsDone       chan struct{}      // closed when that migration returned
+	pluginsStop           context.CancelFunc // stops the refresh loop of the Plugins service
+	pluginsDone           chan struct{}      // closed when that loop returned
+	studioProvider        *provider.Provider
+	studioService         *studio.Service
+	studioWorkerSub       messaging.Subscription // the chat start subscription of a chat worker; nil otherwise
+	studioWorkerNode      *chatWorkerNode        // the chat worker's row in the node list; nil otherwise
+	studioTempDir         string                 // removed at shutdown; set only in memory-only mode
+	studioHostExec        *hostexec.Runner       // the chats' built-in bash on this machine
+	studioFiles           *files.Service
+	pluginsService        atomic.Pointer[plugins.Service] // set at startup after the chats service; turns read it
+	pluginsReason         string
+	studioFilesIndex      io.Closer          // closes the workspace index: ends pending blob removals, frees the JSON folder
+	studioFilesTemp       string             // blob cache folder of a cluster with no data path; removed at shutdown
+	studioTextIndex       *textindex.Indexer // the text of the documents in the files; nil when files are off
+	studioTextIndexStop   func()             // stops the indexer's loop and waits for it; nil when it does not run
+	authDB                *gorm.DB
+	metricsService        *monitoring.LocalAIMetricsService
+	statsRecorder         *billing.Recorder
+	fallbackUser          *auth.User
+	piiRedactor           *pii.Redactor
+	piiEvents             pii.EventStore
+	mitmCA                atomic.Pointer[mitm.CA]
+	mitmServer            atomic.Pointer[mitm.Server]
+	mitmMutex             sync.Mutex // serializes Stop+Start; readers use atomic loads
 	// mitmHostConflicts records duplicate-host claims across model configs.
 	// Non-empty disables the MITM listener until resolved — the strict
 	// 1-to-1 host↔model invariant the dispatcher relies on. Read by
@@ -82,22 +272,72 @@ type Application struct {
 	routerRegistry    *router.Registry
 	routerCorpus      *corpus.Manager
 	admissionLimiter  *admission.Limiter
+	failoverManager   *failover.Manager
+	remotes           remotes.Service
+	federation        remotes.Federation
 	watchdogMutex     sync.Mutex
 	watchdogStop      chan bool
-	p2pMutex          sync.Mutex
-	p2pCtx            context.Context
-	p2pCancel         context.CancelFunc
-	agentJobMutex     sync.Mutex
+
+	// p2pNet is the P2P layer (p2pnet); see p2pnet.go.
+	p2pNetOnce sync.Once
+	p2pNet     *p2pNet
+
+	// remotesStop cancels the startup refresh of the remotes and waits for it.
+	remotesStop func()
 
 	// Distributed mode services (nil when not in distributed mode)
 	distributed *DistributedServices
 
+	// failoverSync shares failover state between frontends; nil in
+	// standalone mode or when it could not start.
+	failoverSync *distsync.Sync
+	// failoverLock is the probe-leader lock this frontend holds or tries
+	// for; nil when failoverSync is nil.
+	failoverLock *advisorylock.HeldLock
+
+	// clusterSettings holds the memory settings every frontend shares in
+	// distributed mode; nil in standalone mode.
+	clusterSettings *clustersettings.Service
+	// watchdogReady is set once the boot watchdog exists, so a cluster
+	// settings change before it only updates the config.
+	watchdogReady atomic.Bool
+
 	// Upgrade checker (background service for detecting backend upgrades)
 	upgradeChecker *UpgradeChecker
+	// modelUpdates is the update check of gallery models; nil without model
+	// galleries.
+	modelUpdates *modelupdates.Service
+	// modelUpgrader runs model upgrades; nil without model galleries.
+	modelUpgrader *modelupdates.Upgrader
 
-	// LocalAI Assistant in-process MCP server. nil when DisableLocalAIAssistant
-	// is set; otherwise initialised in start() after galleryService.
+	// upgradeRuns owns the server-owned upgrade runs; nil when they could not
+	// start. upgradeRunsStop stops its sweep and runners and closes a
+	// database opened for it. See upgrade_runs.go.
+	upgradeRuns      atomic.Pointer[upgraderun.Service]
+	upgradeRunsStop  func()
+	addonRunUpgrader *addonendpoints.QueuedUpgrader
+	// upgradeRunTweak changes the options of the service before it starts;
+	// tests set it to hand in fake checks and job paths.
+	upgradeRunTweak func(*upgraderun.Options)
+
+	// autoRuns starts the upgrade runs of the automatic update passes; made
+	// on first use (autoRunner).
+	autoRuns       *autoRunner
+	autoRunnerOnce sync.Once
+	// opCache is the cache of /api/operations the HTTP layer built; see
+	// SetOperationCache.
+	opCache atomic.Pointer[galleryop.OpCache]
+
+	// LocalAI Assistant in-process MCP server. nil until initialised in start() after galleryService, and
+	// when that initialisation fails.
 	localAIAssistant *mcpTools.LocalAIAssistantHolder
+
+	// assistantClient is the concrete inproc client backing localAIAssistant.
+	// start() constructs it before failoverManager exists (see New() in
+	// startup.go), so New() sets assistantClient.Failover once the manager
+	// is built, using this field to reach back into the already-registered
+	// MCP tool set. nil until start() builds it.
+	assistantClient *localaiInproc.Client
 
 	// startupComplete flips to true once New() has finished its whole startup
 	// sequence. It backs the /readyz probe.
@@ -110,13 +350,59 @@ type Application struct {
 	// load balancer's rotation.
 	startupComplete atomic.Bool
 
+	// collectionsPending is true from AwaitCollections until StartCollections
+	// returns. The collections start after the server listens, so for a few
+	// seconds /api/collections answers 503; /readyz waits for them.
+	collectionsPending atomic.Bool
+
+	// draining is set when shutdown starts; see BeginDrain.
+	draining atomic.Bool
+
 	shutdownOnce sync.Once
+}
+
+// WebSocketTickets returns this frontend's short-lived upgrade ticket store.
+func (a *Application) WebSocketTickets() *auth.WebSocketTickets {
+	a.webSocketTicketsOnce.Do(func() { a.webSocketTickets = auth.NewWebSocketTickets() })
+	return a.webSocketTickets
 }
 
 // Ready reports whether the application has finished starting up and can serve
 // traffic. It backs the /readyz probe and is safe to call from any goroutine,
 // including while startup is still running.
-func (a *Application) Ready() bool { return a.startupComplete.Load() }
+func (a *Application) Ready() bool {
+	return a.startupComplete.Load() && !a.collectionsPending.Load() && !a.draining.Load()
+}
+
+// Unavailable returns why this process must not take traffic although it has
+// started, or "" when it may. In distributed mode a frontend or a chat worker
+// that has a NATS server configured and does not reach it is unavailable: it
+// keeps listening and publishing on PostgreSQL, but it does not hear the
+// broadcasts that the others publish on NATS, so /readyz drains it until NATS
+// is back.
+func (a *Application) Unavailable() string {
+	if err := a.Distributed().Unready(); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+// BeginDrain makes Ready report false for good. The process calls it when
+// shutdown starts, so /readyz tells a load balancer to stop sending new
+// requests while in-flight ones finish.
+func (a *Application) BeginDrain() { a.draining.Store(true) }
+
+// Draining reports whether shutdown has started.
+func (a *Application) Draining() bool { return a.draining.Load() }
+
+// AwaitCollections makes Ready wait until StartCollections has returned,
+// whether it started the service or failed. The process calls it before the
+// server listens, and only when it will start the collections.
+func (a *Application) AwaitCollections() {
+	if a.applicationConfig.Collections.Enabled {
+		a.collectionsPending.Store(true)
+	}
+}
 
 // markStartupComplete flips the application to ready. Called once, at the very
 // end of New(), so every startup step — model preload included — has finished
@@ -147,6 +433,7 @@ func newApplication(appConfig *config.ApplicationConfig) *Application {
 		backendLoader: config.NewModelConfigLoader(
 			appConfig.SystemState.Model.ModelsPath,
 			config.WithArtifactMaterializer(appConfig.ModelArtifactMaterializer),
+			config.WithReloadDiagnostics(appConfig.DiagnosticsRecorder),
 			config.WithPreloadDisplay(appConfig.ModelPreloadRenderMode, appConfig.DisableModelPreloadColor),
 		),
 		modelLoader:        ml,
@@ -183,6 +470,8 @@ func newApplication(appConfig *config.ApplicationConfig) *Application {
 	// Voice (speaker) recognition registry — same plumbing, separate
 	// namespace so embedding spaces stay isolated (a face vector and a
 	// speaker vector are not comparable and differ in dimensionality).
+	// The registry also splits its store per embedding dimension, so speaker
+	// encoders of different sizes can coexist.
 	voiceStoreResolver := func(_ context.Context, storeName string) (pkggrpc.Backend, error) {
 		return corebackend.StoreBackend(ml, appConfig, app.backendLoader, storeName, "")
 	}
@@ -211,8 +500,10 @@ func (a *Application) GalleryService() *galleryop.GalleryService {
 	return a.galleryService
 }
 
-func (a *Application) AgentJobService() *agentpool.AgentJobService {
-	return a.agentJobService
+// ModelUpdates returns the update check of gallery models, or nil when no
+// model gallery is configured.
+func (a *Application) ModelUpdates() *modelupdates.Service {
+	return a.modelUpdates
 }
 
 func (a *Application) UpgradeChecker() *UpgradeChecker {
@@ -233,10 +524,6 @@ func (a *Application) distributedDB() *gorm.DB {
 		return a.authDB
 	}
 	return nil
-}
-
-func (a *Application) AgentPoolService() *agentpool.AgentPoolService {
-	return a.agentPoolService.Load()
 }
 
 // FaceRegistry returns the face-recognition registry used for 1:N
@@ -289,10 +576,18 @@ func (a *Application) StatsRecorder() *billing.Recorder {
 	return a.statsRecorder
 }
 
-// FallbackUser is the synthetic "local" user that UsageMiddleware uses
-// to attribute requests when no authenticated user is on the context
-// (i.e., --auth is off). nil when auth is on, since real users are
-// always available there.
+// AuthActive says whether the server authenticates its users: an auth
+// database or API keys. When it is false, every request is the one local user.
+func (a *Application) AuthActive() bool {
+	return a.authDB != nil || len(a.applicationConfig.ApiKeys) > 0
+}
+
+// FallbackUser is the synthetic "local" user (role admin) that
+// UsageMiddleware uses to attribute requests when no authenticated user is on
+// the context. It is set whenever stats are on, also when authentication is on
+// (internal callers such as cron flushers have no user), and nil with
+// --disable-stats. It is an attribution identity only: code that acts for a
+// person must not use it when authentication is on (see AuthActive).
 func (a *Application) FallbackUser() *auth.User {
 	return a.fallbackUser
 }
@@ -346,13 +641,18 @@ func (a *Application) PIINERResolver() pii.NERDetectorResolver {
 		}
 
 		det := piidetector.New(a.ModelLoader(), cfg, a.ApplicationConfig())
-		return pii.NERConfigFromRaw(
+		nc := pii.NERConfigFromRaw(
 			det,
 			cfg.PIIDetectionMinScore(),
 			cfg.PIIDetectionDefaultAction(),
 			cfg.PIIDetectionEntityActions(),
 			pii.SourceNER,
-		), true
+		)
+		nc.ExtendToNextWord = cfg.PIIDetectionExtendToNextWord()
+		nc.ExtendToPreviousWord = cfg.PIIDetectionExtendToPreviousWord()
+		terms, files := cfg.PIIDetectionProtectedTerms()
+		nc.ProtectedTerms = pii.LoadProtectedTerms(terms, files, a.ApplicationConfig().SystemState.Model.ModelsPath)
+		return nc, true
 	}
 }
 
@@ -456,8 +756,8 @@ func (a *Application) MITMHostOwners() map[string]string {
 }
 
 // RouterDecisions returns the routing decision store. nil when stats
-// are disabled (--disable-stats); the RouteModel middleware skips the
-// log write in that case but still rewrites requests.
+// are disabled (--disable-stats), unless WithRouterDecisionLog explicitly
+// retains the log. A nil store skips logging but still rewrites requests.
 func (a *Application) RouterDecisions() router.DecisionStore {
 	return a.routerDecisions
 }
@@ -477,6 +777,9 @@ func (a *Application) RouterClassifierRegistry() *router.Registry {
 func (a *Application) AdmissionLimiter() *admission.Limiter {
 	return a.admissionLimiter
 }
+
+// FailoverManager serves failover chains. Never nil after New.
+func (a *Application) FailoverManager() *failover.Manager { return a.failoverManager }
 
 // StartupConfig returns the original startup configuration (from env vars, before file loading)
 func (a *Application) StartupConfig() *config.ApplicationConfig {
@@ -503,14 +806,118 @@ func (a *Application) IsDistributed() bool {
 func (a *Application) Shutdown() error {
 	var err error
 	a.shutdownOnce.Do(func() {
+		if a.remotesStop != nil {
+			a.remotesStop()
+		}
+		a.StopP2PNet()
+		// A chat worker stops taking starts first: a start that arrived now
+		// would meet a closing service. Its running turns end as interrupted.
+		a.stopChatWorker()
+		if a.studioMCPConns != nil {
+			a.studioMCPConns.Close()
+		}
+		if a.studioConnectorsStop != nil {
+			a.studioConnectorsStop()
+		}
+		// The migration writes the connector store under DataPath: it ends
+		// before Shutdown returns, so whoever removes the directory next does
+		// not race its last write.
+		if a.bindingCapsStop != nil {
+			a.bindingCapsStop()
+			<-a.bindingCapsDone
+		}
+		// The refresh loop of the plugins fetches into DataPath and writes
+		// the package files: it ends before Shutdown returns, for the same
+		// reason.
+		if a.pluginsStop != nil {
+			a.pluginsStop()
+			<-a.pluginsDone
+		}
+		if a.studioConnectors != nil {
+			a.studioConnectors.Close()
+		}
+		if a.studioJobsStop != nil {
+			a.studioJobsStop()
+		}
+		if a.studioJobs != nil {
+			a.studioJobs.Close()
+		}
+		if a.studioTriggersStop != nil {
+			a.studioTriggersStop()
+		}
+		if a.studioTriggers != nil {
+			a.studioTriggers.Close()
+		}
+		if a.studioLoopsStop != nil {
+			a.studioLoopsStop()
+		}
+		if a.studioLoops != nil {
+			a.studioLoops.Close()
+		}
+		if a.notifyPusher != nil {
+			a.notifyPusher.Close()
+		}
+		a.closeStudioLocks() // after both hosts: a running host would take a released lock back
+		if a.studioHostExec != nil {
+			_ = a.studioHostExec.Close(context.Background())
+		}
+		if a.studioService != nil {
+			_ = a.studioService.Close(context.Background())
+		}
+		if svc := a.collectionsService.Load(); svc != nil {
+			svc.Close()
+		}
+		if a.studioTempDir != "" {
+			_ = os.RemoveAll(a.studioTempDir)
+		}
+		// Before the folders go: a pass in flight would write into them.
+		if a.studioTextIndexStop != nil {
+			a.studioTextIndexStop()
+		}
+		if c, ok := a.studioStore.(io.Closer); ok {
+			_ = c.Close() // ends the background indexing of earlier chats
+		}
+		if a.studioFilesIndex != nil {
+			_ = a.studioFilesIndex.Close()
+		}
+		if a.studioFilesTemp != "" {
+			_ = os.RemoveAll(a.studioFilesTemp)
+		}
+		if a.addonServer != nil {
+			_ = a.addonServer.Close()
+		}
+		if a.addonStore != nil {
+			_ = a.addonStore.Close()
+		}
+		if a.addonHostSettingsClose != nil {
+			a.addonHostSettingsClose()
+		}
+		if a.addonManager != nil {
+			err = a.addonManager.Close()
+		}
+		a.closeAddonHostGrants()
+		// Before distributed shutdown: the sync's subscriptions live on the
+		// NATS connection that closes there.
+		a.stopFailoverDistributed()
+		a.stopClusterSettings()
+		a.stopUpgradeRuns()
 		a.distributed.Shutdown()
 		if a.modelLoader != nil {
-			err = a.modelLoader.StopAllGRPC()
+			err = errors.Join(err, a.modelLoader.StopAllGRPC())
 		}
 		if a.voiceProfileStore != nil {
 			if closeErr := a.voiceProfileStore.Close(); err == nil {
 				err = closeErr
 			}
+		}
+		// Last, so traces of work that ended during shutdown still persist.
+		// The trace consumers are process-wide and write after the request
+		// returns; without this a write lands in DataPath after Shutdown and
+		// races whoever removes the directory next. Release before closing,
+		// so no store is reopened under DataPath in between.
+		if a.applicationConfig != nil && a.applicationConfig.DataPath != "" {
+			trace.ReleaseBackendTracePersistence(a.applicationConfig.DataPath)
+			tracepersist.CloseUnder(a.applicationConfig.DataPath)
 		}
 	})
 	return err
@@ -536,6 +943,7 @@ func (a *Application) waitForHealthyWorker() {
 			}
 		}
 		// Add 0-1s jitter to prevent thundering-herd on the node registry
+		// #nosec G404 -- jitter only spreads retries, it is not security sensitive.
 		jitter := time.Duration(rand.Int64N(int64(time.Second)))
 		select {
 		case <-a.applicationConfig.Context.Done():
@@ -551,7 +959,16 @@ func (a *Application) InstanceID() string {
 	return a.applicationConfig.Distributed.InstanceID
 }
 
-func (a *Application) start() error {
+func (a *Application) start() (startErr error) {
+	if err := a.startAddons(); err != nil {
+		return err
+	}
+	defer func() {
+		if startErr != nil && a.addonManager != nil {
+			_ = a.addonManager.Close()
+		}
+	}()
+
 	galleryService := galleryop.NewGalleryService(a.ApplicationConfig(), a.ModelLoader())
 	err := galleryService.Start(a.ApplicationConfig().Context, a.ModelConfigLoader(), a.ApplicationConfig().SystemState)
 	if err != nil {
@@ -562,127 +979,436 @@ func (a *Application) start() error {
 
 	// LocalAI Assistant: in-process MCP server exposing admin tools. Initialised
 	// once at startup and reused across chat sessions that opt in via metadata.
-	if !a.applicationConfig.DisableLocalAIAssistant {
-		holder := mcpTools.NewLocalAIAssistantHolder()
-		var nodeRegistry *nodes.NodeRegistry
-		if a.distributed != nil {
-			nodeRegistry = a.distributed.Registry
+	holder := mcpTools.NewLocalAIAssistantHolder()
+	var nodeRegistry *nodes.NodeRegistry
+	if a.distributed != nil {
+		nodeRegistry = a.distributed.Registry
+	}
+	assistantClient := localaiInproc.New(
+		a.applicationConfig,
+		a.applicationConfig.SystemState,
+		a.backendLoader,
+		a.modelLoader,
+		a.galleryService,
+		nodeRegistry,
+	)
+	// Wire usage tracking so the assistant's get_usage_stats tool
+	// returns real data; nil values keep the tool returning a clear
+	// "unavailable" error if startup ran with --disable-stats.
+	assistantClient.StatsRecorder = a.statsRecorder
+	assistantClient.FallbackUser = a.fallbackUser
+	// Only a server without authentication has a single local user. With
+	// authentication on, a client tool call without a user fails.
+	assistantClient.SingleUser = !a.AuthActive()
+	// The chats start after the assistant, so the shared folder tools
+	// look the service up at each call.
+	assistantClient.ModelSearch = a.ModelSearch
+	assistantClient.SharedFolders = func() *sharedfolders.Service {
+		if svc := a.StudioService(); svc != nil {
+			return svc.SharedFolders()
 		}
-		assistantClient := localaiInproc.New(
-			a.applicationConfig,
-			a.applicationConfig.SystemState,
-			a.backendLoader,
-			a.modelLoader,
-			a.galleryService,
-			nodeRegistry,
-		)
-		// Wire usage tracking so the assistant's get_usage_stats tool
-		// returns real data; nil values keep the tool returning a clear
-		// "unavailable" error if startup ran with --disable-stats.
-		assistantClient.StatsRecorder = a.statsRecorder
-		assistantClient.FallbackUser = a.fallbackUser
-		assistantClient.VoiceProfiles = a.voiceProfileStore
-		// PII filter — same nil-or-real wiring.
-		assistantClient.PIIRedactor = a.piiRedactor
-		assistantClient.PIIEvents = a.piiEvents
-		assistantClient.RouterDecisions = a.routerDecisions
-		// Router corpus tools — same factories the RouteModel middleware
-		// uses, so the assistant and the request path agree on store
-		// namespaces and model resolution.
-		assistantClient.RouterCorpus = a.RouterCorpus()
-		assistantClient.RouterEmbedder = a.Embedder
-		assistantClient.RouterEmbedderFingerprint = a.EmbedderFingerprint
-		assistantClient.RouterVectorStore = a.VectorStore
-		if err := holder.Initialize(a.applicationConfig.Context, assistantClient, localaitools.Options{}); err != nil {
-			// Why log+continue instead of fail: the assistant is an optional
-			// feature; a failure here must not take down the whole server.
-			xlog.Warn("LocalAI Assistant initialisation failed; feature unavailable", "error", err)
-		} else {
-			a.localAIAssistant = holder
-			// Tear the in-memory transport pair down on SIGINT/SIGTERM so the
-			// goroutine ends cleanly. Mirrors how core/http/endpoints/mcp/tools.go
-			// closes its per-model MCP sessions on graceful termination.
-			signals.RegisterGracefulTerminationHandler(func() {
-				_ = holder.Close()
-			})
+		return nil
+	}
+	assistantClient.Chats = a.StudioService
+	// The Plugins service starts after the assistant; the tool reads it at
+	// each call. An install it queues shows in /api/operations like one
+	// from the REST API.
+	assistantClient.Plugins = a.Plugins
+	assistantClient.PluginJobs = func(pluginID, jobID string) {
+		if c := a.operationCache(); c != nil && jobID != "" {
+			c.Set(galleryop.PluginOpKey(pluginID), jobID)
 		}
 	}
-
-	// Initialize agent job service (Start() is deferred to after distributed wiring)
-	agentJobService := agentpool.NewAgentJobService(
-		a.ApplicationConfig(),
-		a.ModelLoader(),
-		a.ModelConfigLoader(),
-		a.TemplatesEvaluator(),
-	)
-
-	a.agentJobService = agentJobService
+	// The client tools reach the API in memory, as the acting user, with
+	// the transport the chats use. The provider is built before the
+	// assistant but is read at each call.
+	assistantClient.Transport = func() *provider.Transport {
+		if a.studioProvider == nil {
+			return nil
+		}
+		return a.studioProvider.Transport()
+	}
+	assistantClient.VisionModel = func(context.Context) (string, bool) {
+		return a.studioVisionModel("")
+	}
+	if a.backendLibrary != nil {
+		assistantClient.BackendLibrary = libraryInstallNoProgress{in: a.backendLibrary, jobs: a.LibraryJobs}
+	}
+	assistantClient.UpdatesChecker = func() localaiInproc.BackendUpdatesSource {
+		if a.upgradeChecker == nil {
+			return nil
+		}
+		return a.upgradeChecker
+	}
+	assistantClient.ModelUpdatesService = a.ModelUpdates
+	assistantClient.ModelUpgrader = a.ModelUpgrader
+	assistantClient.UpgradeRunService = a.UpgradeRuns
+	// The same early refusal as the backend upgrade routes.
+	assistantClient.BackendUpgradeGuard = func() *backendupdates.UpgradeGuard {
+		if a.galleryService == nil {
+			return nil
+		}
+		var src backendupdates.UpgradeInfoSource
+		if a.upgradeChecker != nil {
+			src = a.upgradeChecker
+		}
+		return backendupdates.NewUpgradeGuard(func() (gallery.SystemBackends, error) {
+			manager := a.galleryService.BackendManager()
+			if manager == nil {
+				return nil, backendupdates.ErrNoBackendManager
+			}
+			return manager.ListBackends()
+		}, src)
+	}
+	if a.distributed != nil && a.distributed.Unloader != nil {
+		assistantClient.LoadStopper = a.distributed.Unloader
+	}
+	if a.distributed != nil && a.distributed.Settings != nil {
+		assistantClient.CarrierWeights = a.distributed.Settings
+	}
+	// PII filter — same nil-or-real wiring.
+	assistantClient.PIIRedactor = a.piiRedactor
+	assistantClient.PIIEvents = a.piiEvents
+	assistantClient.RouterDecisions = a.routerDecisions
+	// The prompt cache goes through the same seam as the REST routes.
+	assistantClient.PromptCache = a
+	// Router corpus tools — same factories the RouteModel middleware
+	// uses, so the assistant and the request path agree on store
+	// namespaces and model resolution.
+	assistantClient.RouterCorpus = a.RouterCorpus()
+	assistantClient.RouterEmbedder = a.Embedder
+	assistantClient.RouterEmbedderFingerprint = a.EmbedderFingerprint
+	assistantClient.RouterVectorStore = a.VectorStore
+	// The memory settings go where POST /api/settings sends them.
+	assistantClient.MemorySettings = a.UpdateMemorySettings
+	// Failover chains: failoverManager does not exist yet at this point
+	// in startup (New() in startup.go builds it after start() returns),
+	// so it can't be wired here like the fields above. New() sets
+	// assistantClient.Failover directly once the manager is built;
+	// stash the client so it can reach back into it.
+	a.assistantClient = assistantClient
+	if err := holder.Initialize(a.applicationConfig.Context, assistantClient, localaitools.Options{}); err != nil {
+		// Why log+continue instead of fail: the assistant is an optional
+		// feature; a failure here must not take down the whole server.
+		xlog.Warn("LocalAI Assistant initialisation failed; feature unavailable", "error", err)
+	} else {
+		a.localAIAssistant = holder
+		// Tear the in-memory transport pair down on SIGINT/SIGTERM so the
+		// goroutine ends cleanly. Mirrors how core/http/endpoints/mcp/tools.go
+		// closes its per-model MCP sessions on graceful termination.
+		signals.RegisterGracefulTerminationHandler(func() {
+			_ = holder.Close()
+		})
+	}
 
 	return nil
 }
 
-// StartAgentPool initializes and starts the agent pool service (LocalAGI integration).
-// This must be called after the HTTP server is listening, because backends like
-// PostgreSQL need to call the embeddings API during collection initialization.
-func (a *Application) StartAgentPool() {
-	if !a.applicationConfig.AgentPool.Enabled {
+// CollectionsService returns the knowledge-base collections of the server, or
+// nil while they start or when the feature is off.
+func (a *Application) CollectionsService() *collections.Service { return a.collectionsService.Load() }
+
+// StartCollections starts the collections service. Like the agent pool it runs
+// after the HTTP server is listening, because the vector engines call the
+// embeddings API while they open a collection.
+func (a *Application) StartCollections() {
+	defer a.collectionsPending.Store(false)
+	if !a.applicationConfig.Collections.Enabled {
 		return
 	}
-	// Build options struct from available dependencies
-	opts := agentpool.AgentPoolOptions{
-		AuthDB: a.authDB,
-	}
+	var bus messaging.Broadcaster
 	if d := a.Distributed(); d != nil {
-		if d.DistStores != nil && d.DistStores.Skills != nil {
-			opts.SkillStore = d.DistStores.Skills
-		}
-		opts.NATSClient = d.Nats
-		opts.EventBridge = d.AgentBridge
-		opts.AgentStore = d.AgentStore
-	}
-
-	aps, err := agentpool.NewAgentPoolService(a.applicationConfig, opts)
-	if err != nil {
-		xlog.Error("Failed to create agent pool service", "error", err)
-		return
-	}
-
-	// Wire distributed mode components
-	if d := a.Distributed(); d != nil {
-		// Wait for at least one healthy backend worker before starting the agent pool.
-		// Collections initialization calls embeddings which require a worker.
 		if d.Registry != nil {
 			a.waitForHealthyWorker()
 		}
+		if d.Broadcaster != nil {
+			bus = d.Broadcaster
+		}
 	}
-
-	if err := aps.Start(a.applicationConfig.Context); err != nil {
-		xlog.Error("Failed to start agent pool", "error", err)
+	svc, err := collections.New(a.applicationConfig, bus, a.collectionsOptions()...)
+	if err != nil {
+		xlog.Error("Failed to start the collections service", "error", err)
 		return
 	}
+	a.collectionsService.Store(svc)
+}
 
-	// Wire per-user scoped services so collections, skills, and jobs are isolated per user
-	usm := agentpool.NewUserServicesManager(
-		aps.UserStorage(),
-		a.applicationConfig,
-		a.modelLoader,
-		a.backendLoader,
-		a.templatesEvaluator,
-	)
-	// Wire distributed backends to per-user job services
-	if a.agentJobService != nil {
-		if d := a.agentJobService.Dispatcher(); d != nil {
-			usm.SetJobDispatcher(d)
-		}
-		if s := a.agentJobService.DBStore(); s != nil {
-			usm.SetJobDBStore(s)
+// collectionsOptions makes the collections reach the embeddings route inside the
+// process, as a service user, so they work with user accounts and no static API
+// key. Without the studio provider the service calls the API over the network.
+func (a *Application) collectionsOptions() []collections.Option {
+	sp := a.StudioProvider()
+	if sp == nil {
+		return nil
+	}
+	svcUser := &auth.User{ID: "collections-service", Name: "Collections", Role: auth.RoleAdmin, Status: auth.StatusActive}
+	return []collections.Option{collections.WithHTTPClient(sp.Transport().Client(svcUser))}
+}
+
+// AddonManager is nil unless the deployment explicitly enables addons.
+func (a *Application) AddonManager() *addons.Manager { return a.addonManager }
+
+// BackendLibrary installs backends from the library entries of kind backend.
+// It is nil unless this instance owns the add-on libraries.
+func (a *Application) BackendLibrary() *backendlib.Installer { return a.backendLibrary }
+
+// LibraryJobs runs the library installs of this node: the install route, the
+// library items of upgrade runs and the Assistant's install all go through it,
+// so one install of a backend name runs at a time. nil without a backend
+// library.
+func (a *Application) LibraryJobs() *backendlib.JobRunner {
+	lib := a.BackendLibrary()
+	if lib == nil {
+		return nil
+	}
+	a.libraryJobsMu.Lock()
+	defer a.libraryJobsMu.Unlock()
+	if a.libraryJobs == nil || a.libraryJobsFor != lib {
+		a.libraryJobs, a.libraryJobsFor = &backendlib.JobRunner{Install: lib.Install}, lib
+	}
+	return a.libraryJobs
+}
+
+// AddonSources exposes owner-only source administration and explicit live refresh.
+// Forwarders never load source configuration or perform catalog I/O.
+func (a *Application) AddonSources() *catalog.Sources { return a.addonSources }
+
+func (a *Application) startAddons() error {
+	c := a.applicationConfig.Addons
+	if !c.Enabled {
+		return nil
+	}
+	if a.addonManager != nil {
+		return addons.ErrConflict
+	}
+	mode := a.AddonOwnershipMode()
+	if mode != auth.AddonModeNamedUser && mode != auth.AddonModeLocalOwner {
+		return addons.ErrConfiguration
+	}
+	if c.Transport != nil {
+		switch mode {
+		case auth.AddonModeLocalOwner:
+			// The HTTP layer checked the caller's role when an account database
+			// exists; here the only principal is the local owner.
+			c.AdminCheck = func(_ context.Context, actor contract.Actor) error { return auth.ValidateLocalOwnerActor(actor) }
+		default:
+			if a.authDB == nil {
+				return addons.ErrForbidden
+			}
+			c.AdminCheck = func(ctx context.Context, actor contract.Actor) error {
+				return auth.ValidateAddonActor(ctx, a.authDB, actor, true)
+			}
 		}
 	}
-	// Keep per-user agent tasks consistent across replicas (nil in standalone).
-	if d := a.Distributed(); d != nil {
-		usm.SetJobSyncNATS(d.Nats)
+	a.addonAdminCheck = c.AdminCheck
+	owner := addons.OwnerConfig{InstanceID: c.InstanceID, OwnerID: c.OwnerID, OwnerAddress: c.OwnerAddress, StorageID: c.StorageID, Root: c.Root, SharedStorage: c.SharedStorage}
+	var cat catalog.Catalog
+	var installer *packages.Installer
+	// Replicas must not load even source metadata from the owner's volume.
+	if c.InstanceID == c.OwnerID && c.OwnerID != "" {
+		if err := validateAddonSettingsRoot(c.Root); err != nil {
+			return err
+		}
+		if c.AdminCheck == nil {
+			return addons.ErrForbidden
+		}
+		sources, err := catalog.NewSources(filepath.Join(c.Root, "sources.json"), c.AdminCheck, catalog.CredentialResolver{})
+		if err != nil {
+			return err
+		}
+		var defaults []catalog.Source
+		if c.OfficialLibrary {
+			defaults = append(defaults, catalog.OfficialLibrary())
+		}
+		if c.OfficialBackendLibrary {
+			defaults = append(defaults, library.DefaultBackendLibrary())
+		}
+		sources.SetOfficial(a.applicationConfig.OfficialLibraries)
+		if len(defaults) > 0 {
+			if _, err = sources.SeedDefaults(defaults...); err != nil {
+				return err
+			}
+		}
+		host := c.Host
+		if host == (contract.HostCompatibility{}) {
+			host = contract.HostCompatibility{Host: contract.HostVersion, API: contract.HostAPIVersion, Protocol: contract.HostProtocolVersion, SDK: contract.HostSDKVersion, DataFormat: contract.HostDataFormatVersion, FeatureLevel: contract.HostFeatureLevel, OS: runtime.GOOS, Arch: runtime.GOARCH}
+		}
+		cat = catalog.Catalog{Sources: sources, TargetOS: host.OS, TargetArch: host.Arch}
+		installer = &packages.Installer{Root: filepath.Join(c.Root, "packages"), Catalog: cat, Host: host}
 	}
-	aps.SetUserServicesManager(usm)
+	m, err := addons.NewManager(a.applicationConfig.Context, owner, cat, installer, c.AdminCheck)
+	if err != nil {
+		return err
+	}
+	started := false
+	defer func() {
+		if !started {
+			// The policy must stop accepting transactions before the manager
+			// releases the owner's storage guard, on every startup failure.
+			if a.addonHostSettingsClose != nil {
+				a.addonHostSettingsClose()
+			}
+			_ = m.Close()
+			a.closeAddonHostGrants()
+		}
+	}()
+	if c.InstanceID == c.OwnerID && c.Transport != nil {
+		if err = a.openAddonHostSettings(); err != nil {
+			return err
+		}
+	}
+	if c.InstanceID == c.OwnerID && c.Root != "" {
+		a.openAddonHostGrants(c.Root)
+		a.addonGrants.bind(m)
+	}
+	m.SetHostOps(a.applicationConfig.AddonHostOps)
+	m.SetAuthority(a.addonAuthority())
+	m.SetGrantStore(a.addonGrantStore)
+	if c.InstanceID == c.OwnerID {
+		// Data recovery sits beside the manager: an upgrade of an add-on that
+		// has data goes through it, and its journals are settled before any
+		// process starts. It gets the owner's policy once that exists.
+		account := func(context.Context, string) error { return gateway.ErrForbidden }
+		if a.AddonOwnershipMode() != auth.AddonModeLocalOwner && a.authDB != nil {
+			users := auth.NewAddonUsers(a.authDB)
+			account = users.Active
+		}
+		rec, rerr := recovery.New(recovery.Config{
+			Root: c.Root, Host: m.RecoveryHost(), Admin: c.AdminCheck, Account: account,
+			SelectionsDir: filepath.Join(c.Root, "selections"),
+			Retention:     recovery.Retention{Keep: c.BackupKeep, MaxAge: c.BackupMaxAge},
+		})
+		if rerr != nil {
+			return rerr
+		}
+		m.SetRecovery(rec)
+		// The update check reads the libraries and the journal the owner
+		// holds; it applies nothing, and its cache is bounded.
+		m.EnableUpdates(updates.Config{TTL: c.UpdateCacheTTL, MinRefresh: c.UpdateRefreshInterval})
+		startUpdateRefresh(a.applicationConfig.Context, m.RefreshUpdates, addonUpdateRefreshEvery)
+		// The staging area of zip files waits empty at start: a file that was
+		// uploaded before a restart has to be uploaded again.
+		files := &uploads.Store{Root: filepath.Join(c.Root, "uploads")}
+		files.Purge()
+		m.SetUploads(files)
+		if err = m.Reconcile(a.applicationConfig.Context); err != nil {
+			return err
+		}
+	}
+	if cat.Sources != nil {
+		startLibraryRefresh(a.applicationConfig.Context, cat.Sources.RefreshEnabled)
+	}
+	if c.InstanceID == c.OwnerID {
+		limits := contract.DefaultLimits()
+		a.writeModelsProbe()
+		a.addonHostOps = a.newAddonHostOps(m, limits)
+		a.addonDataRoot = filepath.Join(c.Root, "data")
+		supervisor, err := addonruntime.NewSupervisor(addonruntime.Config{StateRoot: filepath.Join(c.Root, "runtime"), DataRoot: filepath.Join(c.Root, "data"), Limits: limits, ReadyTimeout: limits.ReadTimeout, StableHealth: limits.BackoffMax, HostOps: a.addonHostOps, WSL: addonWSL(c.WSLDistro)})
+		if err != nil {
+			return err
+		}
+		a.addonHostDataDir = supervisor.HostDataDir
+		if err = m.AttachRuntime(a.applicationConfig.Context, supervisor); err != nil {
+			_ = supervisor.Close(context.Background())
+			return err
+		}
+	}
+	a.addonSources = cat.Sources
+	if cat.Sources != nil {
+		a.backendLibrary = &backendlib.Installer{
+			Catalog: cat, SystemState: a.applicationConfig.SystemState, ModelLoader: a.modelLoader,
+			MaxBytes: c.BackendMaxBytes, RequireIntegrity: a.applicationConfig.RequireBackendIntegrity,
+		}
+	}
+	a.addonManager = m
+	if c.InstanceID == c.OwnerID {
+		go a.runAddonAutoUpgrade(a.applicationConfig.Context, upgradeInitialDelay, upgradeCheckInterval)
+	}
+	if err := a.registerHostShareKinds(); err != nil {
+		return err
+	}
+	if err := a.startAddonGateway(); err != nil {
+		return err
+	}
+	started = true
+	if closeSettings := a.addonHostSettingsClose; closeSettings != nil {
+		go func() {
+			select {
+			case <-a.applicationConfig.Context.Done():
+				closeSettings()
+			case <-a.addonHostSettingsDone:
+			}
+		}()
+	}
+	return nil
+}
 
-	a.agentPoolService.Store(aps)
+// startLibraryRefresh fills the owner's library cache in the background. The
+// refresh asks every enabled library over the network, up to 30 seconds in all,
+// and an unreachable library must not keep LocalAI or the installed add-ons
+// down. Until it ends the cache is empty, as it is after any failed refresh;
+// an explicit refresh does the same work again.
+// addonUpdateRefreshEvery is how often the owner asks the libraries about the
+// installed add-ons in the background. The check is an observation; an upgrade
+// decides again when it runs.
+const addonUpdateRefreshEvery = 30 * time.Minute
+
+// startUpdateRefresh checks the installed add-ons shortly after start and then
+// on every interval, until ctx ends. Without it the answer of the update check
+// is empty after each restart and the page shows "not known" until an
+// administrator asks.
+func startUpdateRefresh(ctx context.Context, refresh func(context.Context) int, every time.Duration) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	go func() {
+		// Let the startup read of the libraries finish first.
+		timer := time.NewTimer(10 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+			}
+			refresh(ctx)
+			timer.Reset(every)
+		}
+	}()
+}
+
+func startLibraryRefresh(ctx context.Context, refresh func(context.Context) error) {
+	go func() {
+		if err := refresh(ctx); err != nil && ctx.Err() == nil {
+			xlog.Warn("Could not refresh the add-on libraries at startup", "error", err)
+		}
+	}()
+}
+
+// libraryInstallNoProgress adapts the library installer to the assistant's
+// installer interface, which does not report progress.
+// The install runs under the guard of every library install of this node.
+type libraryInstallNoProgress struct {
+	in   *backendlib.Installer
+	jobs func() *backendlib.JobRunner
+}
+
+func (l libraryInstallNoProgress) Install(ctx context.Context, sourceID, backend, version string) error {
+	return l.jobs().Run(ctx, backendlib.Job{SourceID: sourceID, Backend: backend, Version: version})
+}
+
+func (l libraryInstallNoProgress) Updates(ctx context.Context) ([]localaitools.BackendLibraryUpdate, error) {
+	found, err := l.in.Updates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]localaitools.BackendLibraryUpdate, 0, len(found))
+	for _, u := range found {
+		out = append(out, localaitools.BackendLibraryUpdate{
+			Name: u.Name, SourceID: u.SourceID,
+			InstalledVersion: u.InstalledVersion, InstalledDigest: u.InstalledDigest,
+			Version: u.Version, Digest: u.Digest, Signed: u.Signed,
+		})
+	}
+	return out, nil
 }

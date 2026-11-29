@@ -39,13 +39,17 @@ var _ = Describe("API Instructions Endpoints", func() {
 
 			instructions, ok := resp["instructions"].([]any)
 			Expect(ok).To(BeTrue())
-			Expect(instructions).To(HaveLen(19))
+			Expect(instructions).To(HaveLen(37))
 
 			// Verify each instruction has required fields and correct URL format
+			seen := map[string]bool{}
 			for _, s := range instructions {
 				inst, ok := s.(map[string]any)
 				Expect(ok).To(BeTrue())
 				Expect(inst["name"]).NotTo(BeEmpty())
+				// Two entries of one name hide each other from GET /api/instructions/:name.
+				Expect(seen).NotTo(HaveKey(inst["name"]), "instruction %v is listed twice", inst["name"])
+				seen[inst["name"].(string)] = true
 				Expect(inst["description"]).NotTo(BeEmpty())
 				Expect(inst["tags"]).NotTo(BeNil())
 				Expect(inst["url"]).To(HavePrefix("/api/instructions/"))
@@ -68,19 +72,35 @@ var _ = Describe("API Instructions Endpoints", func() {
 			}
 
 			Expect(names).To(ContainElements(
+				"addons",
+				"plugins",
+				"prompt-cache",
+				"chats",
+				"notifications",
+				"workspace",
+				"pages",
+				"library-sources",
 				"chat-inference",
 				"moderation",
 				"config-management",
 				"model-management",
 				"monitoring",
-				"agents",
 				"face-recognition",
+				"forecast",
 				"usage-and-billing",
 				"pii-filtering",
 				"middleware-admin",
 				"intelligent-routing",
 				"voice-library",
 				"3d",
+				"failover",
+				"remotes",
+				"p2p",
+				"decisions",
+				"motion",
+				"agent-jobs",
+				"collections",
+				"sharing",
 			))
 		})
 	})
@@ -115,6 +135,34 @@ var _ = Describe("API Instructions Endpoints", func() {
 			Expect(md).To(MatchRegexp(`## (GET|POST|PUT|PATCH|DELETE) /`))
 		})
 
+		It("describes sharing a saved agent in the sharing and the chats instructions", func() {
+			for _, name := range []string{"sharing", "chats"} {
+				req := httptest.NewRequest(http.MethodGet, "/api/instructions/"+name, nil)
+				rec := httptest.NewRecorder()
+				app.ServeHTTP(rec, req)
+				Expect(rec.Code).To(Equal(http.StatusOK))
+				body, _ := io.ReadAll(rec.Body)
+				for _, want := range []string{"POST /api/chats/agents/{id}/share", "GET /api/chats/agents/{id}/references", "GET /api/chats/agents/{id}/needs"} {
+					Expect(string(body)).To(ContainSubstring(want), name)
+				}
+			}
+			req := httptest.NewRequest(http.MethodGet, "/api/instructions/sharing", nil)
+			rec := httptest.NewRecorder()
+			app.ServeHTTP(rec, req)
+			body, _ := io.ReadAll(rec.Body)
+			Expect(string(body)).To(ContainSubstring("agent, a saved agent"))
+		})
+
+		It("describes the background jobs of a chat and their stop route", func() {
+			req := httptest.NewRequest(http.MethodGet, "/api/instructions/chats", nil)
+			rec := httptest.NewRecorder()
+			app.ServeHTTP(rec, req)
+			Expect(rec.Code).To(Equal(http.StatusOK))
+			body, _ := io.ReadAll(rec.Body)
+			Expect(string(body)).To(ContainSubstring("GET .../{id}/loops and GET /api/chats/{id} also give jobs"))
+			Expect(string(body)).To(ContainSubstring("POST /api/chats/{id}/jobs/{job}/kill"))
+		})
+
 		It("should include intro text for instructions that have one", func() {
 			req := httptest.NewRequest(http.MethodGet, "/api/instructions/chat-inference", nil)
 			rec := httptest.NewRecorder()
@@ -133,6 +181,17 @@ var _ = Describe("API Instructions Endpoints", func() {
 			body, _ := io.ReadAll(rec.Body)
 			Expect(string(body)).To(ContainSubstring("POST /3d/generations"))
 			Expect(string(body)).NotTo(ContainSubstring("/v1/3d/generations"))
+		})
+
+		It("should advertise the Decisions API", func() {
+			req := httptest.NewRequest(http.MethodGet, "/api/instructions/decisions", nil)
+			rec := httptest.NewRecorder()
+			app.ServeHTTP(rec, req)
+
+			Expect(rec.Code).To(Equal(http.StatusOK))
+			body, _ := io.ReadAll(rec.Body)
+			Expect(string(body)).To(ContainSubstring("POST /v1/systemone"))
+			Expect(string(body)).To(ContainSubstring("known_usecases: [decisions]"))
 		})
 
 		It("should return JSON fragment when format=json", func() {

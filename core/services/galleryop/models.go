@@ -29,6 +29,9 @@ const (
 )
 
 func (g *GalleryService) modelHandler(op *ManagementOp[gallery.GalleryModel, gallery.ModelConfig], cl *config.ModelConfigLoader, systemState *system.SystemState) error {
+	if op.Upgrade && !op.Delete {
+		return g.modelUpgradeHandler(op)
+	}
 	if op.Delete && cl != nil {
 		return cl.WithModelConfigMutation(func() error {
 			return g.modelHandlerLocked(op, cl, systemState)
@@ -136,12 +139,27 @@ func (g *GalleryService) modelHandlerLocked(op *ManagementOp[gallery.GalleryMode
 	}
 
 	var err error
+	var incompleteDelete error
 	configRevision := ""
 	if op.Delete {
 		configRevision = fmt.Sprintf("%x", sha256.Sum256([]byte("deleted\x00"+op.GalleryElementName)))
 		deleteStarted = true
 		err = g.modelManager.DeleteModel(op.GalleryElementName)
+		// The configuration is gone, so the model is no longer installed. Files
+		// that could not be removed are reported at the end; rolling back here
+		// would restore a configuration whose weights are already deleted.
+		var incomplete *gallery.IncompleteDeleteError
+		if errors.As(err, &incomplete) {
+			incompleteDelete = err
+			err = nil
+		}
 	} else {
+		if op.BackendAvailability == nil {
+			op.BackendAvailability = g.backendManager.BackendAvailable
+		}
+		if op.ModelLock == nil {
+			op.ModelLock = g.getModelLock()
+		}
 		err = g.modelManager.InstallModel(operationCtx, op, progressCallback)
 	}
 	if err != nil {
@@ -183,15 +201,11 @@ func (g *GalleryService) modelHandlerLocked(op *ManagementOp[gallery.GalleryMode
 	if err != nil {
 		return err
 	}
-	cl.ReplaceModelConfigs(authoritative.GetAllModelsConfigs())
-	err = cl.PreloadWithContext(operationCtx, systemState.Model.ModelsPath)
-	if err != nil {
-		return err
-	}
+	cl.ReplaceModelConfigs(config.MergeDirectorySnapshot(cl.GetAllModelsConfigs(), authoritative.GetAllModelsConfigs(), systemState.Model.ModelsPath))
 
 	// Lifecycle publication is the irreversible boundary. File mutation,
-	// authoritative parsing, loader replacement, and preload have all completed,
-	// so no later failure can roll local configuration back behind an accepted
+	// authoritative parsing and loader replacement have all completed, so no
+	// later failure can roll local configuration back behind an accepted
 	// registry revision.
 	if op.Delete && g.modelRevisionLifecycle != nil {
 		pending, lifecycleErr := g.modelRevisionLifecycle.ApplyConfigRevisions(operationCtx, []config.ModelConfigRevisionTransition{{
@@ -210,6 +224,12 @@ func (g *GalleryService) modelHandlerLocked(op *ManagementOp[gallery.GalleryMode
 	// authoritative replacement above already covered THIS replica; without
 	// this broadcast a chat completion routed by the load balancer to a peer
 	// would fail to find a model just installed.
+	//
+	// Publish before the preload below. This replica already lists the new
+	// set, and the preload walks every installed model (remote HEAD requests,
+	// checksums of existing files), which can take minutes on a large models
+	// directory. Publishing after it left peers behind for that long, and a
+	// failed or cancelled preload never published at all.
 	op2 := "install"
 	if op.Delete {
 		op2 = "delete"
@@ -220,16 +240,63 @@ func (g *GalleryService) modelHandlerLocked(op *ManagementOp[gallery.GalleryMode
 		ConfigRevision: configRevision,
 	})
 
+	// The configuration change is committed and announced, so a preload
+	// failure no longer rolls it back: it is reported on the operation as an
+	// error, and the model stays listed on every replica, as it does on this one.
+	if err := cl.PreloadWithContext(operationCtx, systemState.Model.ModelsPath); err != nil {
+		return fmt.Errorf("model configuration applied, but preloading model files failed: %w", err)
+	}
+
 	legacyCoalescer.Close()
 	g.UpdateStatus(op.ID,
 		&OpStatus{
 			Deletion:           op.Delete,
 			Processed:          true,
 			GalleryElementName: op.GalleryElementName,
-			Message:            "completed",
+			Message:            MessageCompleted,
 			Progress:           100,
 			Cancellable:        false})
 
+	return incompleteDelete
+}
+
+// modelUpgradeHandler runs a model upgrade operation through the
+// ModelUpgrader. The upgrade reads and writes the model config itself, and
+// tells the frontends to read it again, so this handler does not reload.
+// The operation can be cancelled while it checks and downloads; once the
+// model is stopped it runs to the end (confirmed or rolled back).
+func (g *GalleryService) modelUpgradeHandler(op *ManagementOp[gallery.GalleryModel, gallery.ModelConfig]) error {
+	upgrader := g.getModelUpgrader()
+	if upgrader == nil {
+		return errors.New("model upgrades are not available on this server")
+	}
+	// No duplicate check on the operation records here: their 30-minute
+	// window let a second upgrade start beside a long download. The upgrader
+	// takes the per-model lock (an advisory lock in a cluster) and refuses a
+	// second upgrade of the model with ErrBusy, for as long as the first runs.
+	ctx := op.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	opts := ModelUpgradeOptions{}
+	if op.ModelUpgrade != nil {
+		opts = *op.ModelUpgrade
+	}
+	g.UpdateStatus(op.ID, &OpStatus{Message: fmt.Sprintf("upgrading model: %s", op.GalleryElementName), Upgrade: true,
+		GalleryElementName: op.GalleryElementName, Cancellable: true})
+	err := upgrader.UpgradeModel(ctx, op.ID, op.GalleryElementName, opts, func(s *OpStatus) {
+		s.Upgrade = true
+		s.GalleryElementName = op.GalleryElementName
+		g.UpdateStatus(op.ID, s)
+	})
+	if err != nil {
+		if op.Context != nil && errors.Is(err, op.Context.Err()) {
+			g.UpdateStatus(op.ID, &OpStatus{Cancelled: true, Processed: true, Upgrade: true, Message: "cancelled", GalleryElementName: op.GalleryElementName})
+		}
+		return err
+	}
+	g.UpdateStatus(op.ID, &OpStatus{Processed: true, Upgrade: true, GalleryElementName: op.GalleryElementName,
+		Message: MessageCompleted, Progress: 100})
 	return nil
 }
 

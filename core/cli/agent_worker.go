@@ -7,50 +7,53 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"strings"
-	"syscall"
+	"slices"
 	"time"
 
 	cliContext "github.com/mudler/LocalAI/core/cli/context"
 	"github.com/mudler/LocalAI/core/cli/workerregistry"
 	"github.com/mudler/LocalAI/core/config"
 	mcpTools "github.com/mudler/LocalAI/core/http/endpoints/mcp"
-	"github.com/mudler/LocalAI/core/services/agents"
-	"github.com/mudler/LocalAI/core/services/jobs"
+	"github.com/mudler/LocalAI/core/services/agentworker"
 	mcpRemote "github.com/mudler/LocalAI/core/services/mcp"
 	"github.com/mudler/LocalAI/core/services/messaging"
+	"github.com/mudler/LocalAI/core/services/worker"
+	"github.com/mudler/LocalAI/core/services/workerctl"
+	"github.com/mudler/LocalAI/internal"
 	"github.com/mudler/LocalAI/pkg/sanitize"
-	"github.com/mudler/cogito"
-	"github.com/mudler/cogito/clients"
+	"github.com/mudler/LocalAI/pkg/signals"
 	"github.com/mudler/xlog"
 )
 
-// AgentWorkerCMD starts a dedicated agent worker process for distributed mode.
-// It registers with the frontend, subscribes to the NATS agent execution queue,
-// and executes agent chats using cogito. The worker is a pure executor — it
-// receives the full agent config and skills in the NATS job payload, so it
-// does not need direct database access.
+// AgentWorkerCMD starts a dedicated worker process for distributed mode. It
+// registers with the frontend, holds the routes its operator gave it, and serves
+// the MCP tool calls and discovery requests of the frontend, because the
+// frontend cannot start the stdio MCP servers of a model (for example, ones that
+// need docker). On NATS it subscribes to the MCP subjects. On the tunnel it holds
+// one outbound connection to the frontend and serves the requests that arrive
+// on it. It needs no database access.
 //
 // Usage:
 //
-//	localai agent-worker --nats-url nats://... --register-to http://localai:8080
+//	localai agent-worker --register-to http://localai:8080
 type AgentWorkerCMD struct {
-	// NATS (required)
-	NatsURL string `env:"LOCALAI_NATS_URL" required:"" help:"NATS server URL" group:"distributed"`
+	// NATS. A URL gives the worker the NATS route.
+	NatsURL string `env:"LOCALAI_NATS_URL" help:"NATS server URL. With it the agent worker holds the NATS route. Without it, and with --routes nats, the agent worker uses the address that the frontend hands over" group:"distributed"`
+	// Routes are the ways this agent worker reaches the cluster. Empty derives
+	// them from the other flags (see routes).
+	Routes []string `env:"LOCALAI_WORKER_ROUTES" help:"Routes this agent worker holds to the cluster, comma separated: nats, tunnel or both. Default: nats when a NATS URL is set, and the websocket tunnel to the frontend when a registration token is set; with neither, nats with the address that the frontend hands over" group:"registration"`
 
 	// Registration (required)
 	RegisterTo        string `env:"LOCALAI_REGISTER_TO" required:"" help:"Frontend URL for registration" group:"registration"`
 	NodeName          string `env:"LOCALAI_NODE_NAME" help:"Node name for registration (defaults to hostname)" group:"registration"`
-	RegistrationToken string `env:"LOCALAI_REGISTRATION_TOKEN" help:"Token for authenticating with the frontend" group:"registration"`
+	RegistrationToken string `env:"LOCALAI_REGISTRATION_TOKEN" help:"Shared registration token of the frontend, if it has one. Used to register only; after that the agent worker holds its own credential" group:"registration"`
+	JoinToken         string `name:"join-token" env:"LOCALAI_JOIN_TOKEN" help:"Single-use join token that an admin minted on the frontend. It replaces the registration token for registering. The agent worker keeps the own credential that it gets in its state directory, so a restart needs no token" group:"registration"`
+	StateDir          string `name:"state-dir" env:"LOCALAI_DATA_PATH" type:"path" default:"${basepath}/data" help:"Directory where the agent worker keeps its own credential" group:"registration"`
 	HeartbeatInterval string `env:"LOCALAI_HEARTBEAT_INTERVAL" default:"10s" help:"Interval between heartbeats" group:"registration"`
 
-	// API access
-	APIURL   string `env:"LOCALAI_API_URL" help:"LocalAI API URL for inference (auto-derived from RegisterTo if not set)" group:"api"`
-	APIToken string `env:"LOCALAI_API_TOKEN" help:"API token for LocalAI inference (auto-provisioned during registration if not set)" group:"api"`
-
-	// NATS subjects
-	Subject string `env:"LOCALAI_AGENT_SUBJECT" default:"agent.execute" help:"NATS subject for agent execution" group:"distributed"`
-	Queue   string `env:"LOCALAI_AGENT_QUEUE" default:"agent-workers" help:"NATS queue group name" group:"distributed"`
+	// Removed: the worker no longer runs agents or jobs. These are accepted and
+	// ignored so a deployment that sets them keeps starting.
+	RemovedAgentWorkerOptions `embed:""`
 
 	NatsJWT         string `env:"LOCALAI_NATS_JWT" help:"NATS user JWT override (defaults to nats_jwt from registration)" group:"distributed"`
 	NatsUserSeed    string `env:"LOCALAI_NATS_USER_SEED" help:"NATS user seed override (defaults to nats_user_seed from registration)" group:"distributed"`
@@ -63,9 +66,6 @@ type AgentWorkerCMD struct {
 	NatsTLSCA              string `env:"LOCALAI_NATS_TLS_CA" type:"existingfile" help:"PEM file for NATS server CA (private PKI)" group:"distributed"`
 	NatsTLSCert            string `env:"LOCALAI_NATS_TLS_CERT" type:"existingfile" help:"Client certificate for NATS mTLS" group:"distributed"`
 	NatsTLSKey             string `env:"LOCALAI_NATS_TLS_KEY" type:"existingfile" help:"Client private key for NATS mTLS" group:"distributed"`
-
-	// Timeouts
-	MCPCIJobTimeout string `env:"LOCALAI_MCP_CI_JOB_TIMEOUT" default:"10m" help:"Timeout for MCP CI job execution" group:"distributed"`
 }
 
 // natsAuthRequired reports whether NATS JWT credentials must be present — the
@@ -74,29 +74,83 @@ func (cmd *AgentWorkerCMD) natsAuthRequired() bool {
 	return cmd.NatsRequireAuth || cmd.DistributedRequireAuth
 }
 
+// joins reports whether the agent worker has a token to register with.
+func (cmd *AgentWorkerCMD) joins() bool {
+	return cmd.RegistrationToken != "" || cmd.JoinToken != ""
+}
+
+// routes returns the routes of the agent worker, NATS first. The tunnel needs
+// the registration token, which guards the control server that the tunnel
+// reaches, so it is not a default without one. A worker with neither a NATS URL
+// nor a token takes NATS from the address that the frontend hands over.
+func (cmd *AgentWorkerCMD) routes() ([]worker.Route, error) {
+	if len(cmd.Routes) == 0 {
+		var out []worker.Route
+		if cmd.NatsURL != "" {
+			out = append(out, worker.RouteNATS)
+		}
+		if cmd.joins() {
+			out = append(out, worker.RouteTunnel)
+		}
+		if len(out) == 0 {
+			out = append(out, worker.RouteNATS)
+		}
+		return out, nil
+	}
+	out, err := worker.ParseRoutes(cmd.Routes)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("--routes names no route: give nats, tunnel or both")
+	}
+	if slices.Contains(out, worker.RouteTunnel) && !cmd.joins() {
+		return nil, fmt.Errorf("the tunnel route of an agent worker needs LOCALAI_JOIN_TOKEN or LOCALAI_REGISTRATION_TOKEN: the frontend gives the worker the token that guards the control server that the tunnel reaches")
+	}
+	return out, nil
+}
+
 func (cmd *AgentWorkerCMD) Run(ctx *cliContext.Context) error {
+	cmd.RemovedAgentWorkerOptions.warn()
 	xlog.Info("Starting agent worker", "nats", sanitize.URL(cmd.NatsURL), "register_to", cmd.RegisterTo)
 
-	// Resolve API URL
-	apiURL := cmp.Or(cmd.APIURL, strings.TrimRight(cmd.RegisterTo, "/"))
-
-	// Register with frontend
-	regClient := &workerregistry.RegistrationClient{
-		FrontendURL:       cmd.RegisterTo,
-		RegistrationToken: cmd.RegistrationToken,
+	routes, err := cmd.routes()
+	if err != nil {
+		return err
 	}
 
+	// Register with frontend
 	nodeName := cmd.NodeName
 	if nodeName == "" {
 		hostname, _ := os.Hostname()
 		nodeName = "agent-" + hostname
 	}
-	registrationBody := map[string]any{
-		"name":      nodeName,
-		"node_type": "agent",
+	regClient := &workerregistry.RegistrationClient{
+		FrontendURL:       cmd.RegisterTo,
+		RegistrationToken: cmd.RegistrationToken,
+		JoinToken:         cmd.JoinToken,
+		// The own credential of the node lives in the state directory, so that a
+		// restart registers with it and needs no join token.
+		Credential: &workerregistry.FileCredential{Dir: cmd.StateDir, FrontendURL: cmd.RegisterTo, NodeName: nodeName},
 	}
-	if cmd.RegistrationToken != "" {
-		registrationBody["token"] = cmd.RegistrationToken
+	// register asks for the credentials of the given routes. Each route gets its
+	// own credential from a registration that asks for that route only, so the
+	// refresh of the NATS credential never mints a new tunnel token.
+	register := func(rs ...worker.Route) workerregistry.RegisterFunc {
+		names := make([]string, 0, len(rs))
+		for _, r := range rs {
+			names = append(names, string(r))
+		}
+		return func(ctx context.Context) (*workerregistry.RegisterResponse, error) {
+			body := map[string]any{
+				"name":      nodeName,
+				"node_type": "agent",
+				"version":   internal.Version,
+				"commit":    internal.Commit,
+				"routes":    names,
+			}
+			return regClient.RegisterFull(ctx, body)
+		}
 	}
 
 	// Context cancelled on shutdown — used by registration waits, heartbeat, and
@@ -104,231 +158,147 @@ func (cmd *AgentWorkerCMD) Run(ctx *cliContext.Context) error {
 	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	defer shutdownCancel()
 
-	// Acquire credentials via (re)registration. When the bus requires auth and no
-	// static fallback is configured, wait through admin approval until the
-	// frontend mints credentials rather than starting unauthenticated.
-	credMgr := workerregistry.NewNATSCredentialManager(
-		func(ctx context.Context) (*workerregistry.RegisterResponse, error) {
-			return regClient.RegisterFull(ctx, registrationBody)
-		},
-		cmd.natsAuthRequired() && cmd.NatsJWT == "" && cmd.NatsServiceJWT == "",
-	)
-	res, err := credMgr.Acquire(shutdownCtx)
+	// Register once for the identity of the node, with no credential.
+	res, err := workerregistry.NewCredentialManager(register(), false).Acquire(shutdownCtx)
 	if err != nil {
 		return fmt.Errorf("registration failed: %w", err)
 	}
 	nodeID := res.ID
-	xlog.Info("Registered with frontend", "nodeID", nodeID, "frontend", cmd.RegisterTo)
-
-	// Use provisioned API token if none was set
-	if cmd.APIToken == "" {
-		cmd.APIToken = res.APIToken
+	xlog.Info("Registered with frontend", "nodeID", nodeID, "frontend", cmd.RegisterTo, "routes", routes)
+	// The token that guards the control server of the tunnel: the frontend hands
+	// it over, or it is derived from the registration token.
+	controlToken := cmp.Or(regClient.WorkerToken(), workerctl.WorkerAuthToken(cmd.RegistrationToken))
+	if slices.Contains(routes, worker.RouteTunnel) && controlToken == "" {
+		return fmt.Errorf("the tunnel route of an agent worker needs a token for its control server: set a registration token on the frontend")
 	}
 
-	// Start heartbeat
 	heartbeatInterval, err := time.ParseDuration(cmd.HeartbeatInterval)
 	if err != nil && cmd.HeartbeatInterval != "" {
 		xlog.Warn("invalid heartbeat interval, using default 10s", "input", cmd.HeartbeatInterval, "error", err)
 	}
 	heartbeatInterval = cmp.Or(heartbeatInterval, 10*time.Second)
 
-	go regClient.HeartbeatLoop(shutdownCtx, nodeID, heartbeatInterval, func() map[string]any { return map[string]any{} })
-
 	// Resolve NATS credentials with precedence: explicit env override, then
 	// frontend-minted (auto-refreshed before expiry), then service fallback.
 	// Each static source must supply JWT and seed together.
-	natsTLS := messaging.TLSFiles{CA: cmd.NatsTLSCA, Cert: cmd.NatsTLSCert, Key: cmd.NatsTLSKey}
-	var natsOpts []messaging.Option
-	switch {
-	case cmd.NatsJWT != "" || cmd.NatsUserSeed != "":
-		if (cmd.NatsJWT == "") != (cmd.NatsUserSeed == "") {
-			return fmt.Errorf("LOCALAI_NATS_JWT and LOCALAI_NATS_USER_SEED must be set together")
-		}
-		natsOpts = append(natsOpts, messaging.WithUserJWT(cmd.NatsJWT, cmd.NatsUserSeed))
-	case credMgr.HasCredentials():
-		natsOpts = append(natsOpts, messaging.WithUserJWTProvider(credMgr.Provider()))
-		go func() {
-			if err := credMgr.RefreshLoop(shutdownCtx); err != nil {
-				xlog.Error("NATS credential refresh permanently failed; shutting down agent worker", "error", err)
-				shutdownCancel()
+	if (cmd.NatsJWT == "") != (cmd.NatsUserSeed == "") {
+		return fmt.Errorf("LOCALAI_NATS_JWT and LOCALAI_NATS_USER_SEED must be set together")
+	}
+	if (cmd.NatsServiceJWT == "") != (cmd.NatsServiceSeed == "") {
+		return fmt.Errorf("LOCALAI_NATS_SERVICE_JWT and LOCALAI_NATS_SERVICE_SEED must be set together")
+	}
+	// When the bus requires auth and no static credential is configured, the
+	// NATS route waits through admin approval until the frontend mints its
+	// credential rather than connecting unauthenticated.
+	staticNATS := cmd.NatsJWT != "" || cmd.NatsServiceJWT != ""
+	local := worker.NATSLocal{
+		URL: cmd.NatsURL, JWT: cmd.NatsJWT, Seed: cmd.NatsUserSeed, Required: cmd.natsAuthRequired(),
+		TLS:          messaging.TLSFiles{CA: cmd.NatsTLSCA, Cert: cmd.NatsTLSCert, Key: cmd.NatsTLSKey},
+		FallbackJWT:  cmd.NatsServiceJWT,
+		FallbackSeed: cmd.NatsServiceSeed,
+	}
+	serve := agentworker.ServeConfig{
+		NodeID: nodeID, FrontendURL: cmd.RegisterTo, ControlToken: controlToken,
+		Local: local,
+		// Model-level MCP tool calls and discovery from the frontend. The worker
+		// creates and caches the MCP sessions from the serialized config.
+		Tool:      handleMCPToolRequest,
+		Discovery: handleMCPDiscoveryRequest,
+		// The agent worker has no model loader, so it drops the sessions cached for
+		// a backend that goes away when it hears the stop of that backend.
+		BackendStop: func(backend string) {
+			if backend != "" {
+				mcpTools.CloseMCPSessions(backend)
 			}
-		}()
-	case cmd.NatsServiceJWT != "" || cmd.NatsServiceSeed != "":
-		if (cmd.NatsServiceJWT == "") != (cmd.NatsServiceSeed == "") {
-			return fmt.Errorf("LOCALAI_NATS_SERVICE_JWT and LOCALAI_NATS_SERVICE_SEED must be set together")
-		}
-		natsOpts = append(natsOpts, messaging.WithUserJWT(cmd.NatsServiceJWT, cmd.NatsServiceSeed))
-	case cmd.natsAuthRequired():
-		return fmt.Errorf("NATS JWT+seed required: enable frontend minting or set LOCALAI_NATS_* env vars")
-	}
-	if natsTLS.Enabled() {
-		natsOpts = append(natsOpts, messaging.WithTLS(natsTLS))
-	}
-	natsClient, err := messaging.New(cmd.NatsURL, natsOpts...)
-	if err != nil {
-		return fmt.Errorf("connecting to NATS: %w", err)
-	}
-	defer natsClient.Close()
-
-	// Create event bridge for publishing results back via NATS
-	eventBridge := agents.NewEventBridge(natsClient, nil, "agent-worker-"+nodeID)
-
-	// Start cancel listener
-	cancelSub, err := eventBridge.StartCancelListener()
-	if err != nil {
-		xlog.Warn("Failed to start cancel listener", "error", err)
-	} else {
-		defer cancelSub.Unsubscribe()
+		},
 	}
 
-	// Create and start the NATS dispatcher.
-	// No ConfigProvider or SkillStore needed — config and skills arrive in the job payload.
-	dispatcher := agents.NewNATSDispatcher(
-		natsClient,
-		eventBridge,
-		nil, // no ConfigProvider: config comes in the enriched NATS payload
-		apiURL, cmd.APIToken,
-		cmd.Subject, cmd.Queue,
-		0, // no concurrency limit (CLI worker)
-	)
+	held := worker.NewRouteHolder(worker.RouteHolderOptions{
+		Routes:    routes,
+		Attachers: serve.Attachers(),
+		Credentials: func(r worker.Route) *workerregistry.CredentialManager {
+			return workerregistry.NewCredentialManagerFor(register(r), r == worker.RouteNATS && cmd.natsAuthRequired() && !staticNATS, string(r))
+		},
+		Heartbeat: func(ctx context.Context, body map[string]any) error {
+			return regClient.SendHeartbeat(ctx, nodeID, body)
+		},
+		Interval: heartbeatInterval,
+	})
+	defer held.Close()
+	go held.Run(shutdownCtx)
+	xlog.Info("Agent worker ready", "routes", routes)
 
-	if err := dispatcher.Start(shutdownCtx); err != nil {
-		return fmt.Errorf("starting dispatcher: %w", err)
-	}
-
-	// Subscribe to MCP tool execution requests (load-balanced across workers).
-	// The frontend routes model-level MCP tool calls here via NATS request-reply.
-	if _, err := natsClient.QueueSubscribeReply(messaging.SubjectMCPToolExecute, messaging.QueueAgentWorkers, func(data []byte, reply func([]byte)) {
-		handleMCPToolRequest(data, reply)
-	}); err != nil {
-		return fmt.Errorf("subscribing to %s: %w", messaging.SubjectMCPToolExecute, err)
-	}
-
-	// Subscribe to MCP discovery requests (load-balanced across workers).
-	if _, err := natsClient.QueueSubscribeReply(messaging.SubjectMCPDiscovery, messaging.QueueAgentWorkers, func(data []byte, reply func([]byte)) {
-		handleMCPDiscoveryRequest(data, reply)
-	}); err != nil {
-		return fmt.Errorf("subscribing to %s: %w", messaging.SubjectMCPDiscovery, err)
-	}
-
-	// Subscribe to MCP CI job execution (load-balanced across agent workers).
-	// In distributed mode, MCP CI jobs are routed here because the frontend
-	// cannot create MCP sessions (e.g., stdio servers using docker).
-	mcpCIJobTimeout, err := time.ParseDuration(cmd.MCPCIJobTimeout)
-	if err != nil && cmd.MCPCIJobTimeout != "" {
-		xlog.Warn("invalid MCP CI job timeout, using default 10m", "input", cmd.MCPCIJobTimeout, "error", err)
-	}
-	mcpCIJobTimeout = cmp.Or(mcpCIJobTimeout, config.DefaultMCPCIJobTimeout)
-
-	if _, err := natsClient.QueueSubscribe(messaging.SubjectMCPCIJobsNew, messaging.QueueWorkers, func(data []byte) {
-		handleMCPCIJob(shutdownCtx, data, apiURL, cmd.APIToken, natsClient, mcpCIJobTimeout)
-	}); err != nil {
-		return fmt.Errorf("subscribing to %s: %w", messaging.SubjectMCPCIJobsNew, err)
-	}
-
-	// Subscribe to backend stop events to clean up cached MCP sessions.
-	// In the main application this is done via ml.OnModelUnload, but the agent
-	// worker has no model loader — we listen for the NATS stop event instead.
-	if _, err := natsClient.Subscribe(messaging.SubjectNodeBackendStop(nodeID), func(data []byte) {
-		var req struct {
-			Backend string `json:"backend"`
-		}
-		if json.Unmarshal(data, &req) == nil && req.Backend != "" {
-			mcpTools.CloseMCPSessions(req.Backend)
-		}
-	}); err != nil {
-		return fmt.Errorf("subscribing to %s: %w", messaging.SubjectNodeBackendStop(nodeID), err)
-	}
-
-	xlog.Info("Agent worker ready, waiting for jobs", "subject", cmd.Subject, "queue", cmd.Queue)
-
-	// Wait for an OS signal or an internal fatal condition (e.g. NATS
-	// credentials became unrenewable), so the worker restarts and re-acquires
-	// rather than lingering unable to serve.
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	var runErr error
-	select {
-	case <-sigCh:
-	case <-shutdownCtx.Done():
-		runErr = fmt.Errorf("agent worker shutting down: NATS credentials unavailable")
-		xlog.Error("Internal shutdown requested", "error", runErr)
-	}
-
+	runErr := awaitShutdown(shutdownCtx, "the routes of the worker stopped")
 	xlog.Info("Shutting down agent worker")
 	shutdownCancel() // stop heartbeat loop immediately
-	dispatcher.Stop()
 	mcpTools.CloseAllMCPSessions()
 	regClient.GracefulDeregister(nodeID)
 	return runErr
 }
 
-// handleMCPToolRequest handles a NATS request-reply for MCP tool execution.
-// The worker creates/caches MCP sessions from the serialized config and executes the tool.
-func handleMCPToolRequest(data []byte, reply func([]byte)) {
-	var req mcpRemote.MCPToolRequest
-	if err := json.Unmarshal(data, &req); err != nil {
-		sendMCPToolReply(reply, "", fmt.Sprintf("unmarshal error: %v", err))
-		return
+// awaitShutdown blocks until the process is told to stop or the context of the
+// worker ends for a fatal reason, and returns an error in the second case so
+// that the worker restarts and registers again instead of lingering unable to
+// serve.
+func awaitShutdown(shutdownCtx context.Context, fatal string) error {
+	sigCh := make(chan os.Signal, 1)
+	// NotifyTermination also covers a stop request from the Windows service
+	// manager, which is not a signal.
+	signals.NotifyTermination(sigCh)
+	defer signal.Stop(sigCh)
+	select {
+	case <-sigCh:
+		return nil
+	case <-shutdownCtx.Done():
+		err := fmt.Errorf("agent worker shutting down: %s", fatal)
+		xlog.Error("Internal shutdown requested", "error", err)
+		return err
 	}
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), config.DefaultMCPToolTimeout)
+// handleMCPToolRequest executes one MCP tool call. The worker creates/caches
+// MCP sessions from the serialized config and executes the tool.
+func handleMCPToolRequest(parent context.Context, req mcpRemote.MCPToolRequest) mcpRemote.MCPToolResponse {
+	ctx, cancel := context.WithTimeout(parent, config.DefaultMCPToolTimeout)
 	defer cancel()
 
 	// Create/cache named MCP sessions from the provided config
 	namedSessions, err := mcpTools.NamedSessionsFromMCPConfig(req.ModelName, req.RemoteServers, req.StdioServers, nil)
 	if err != nil {
-		sendMCPToolReply(reply, "", fmt.Sprintf("session error: %v", err))
-		return
+		return mcpRemote.MCPToolResponse{Error: fmt.Sprintf("session error: %v", err)}
 	}
 
 	// Discover tools to find the right session
 	tools, err := mcpTools.DiscoverMCPTools(ctx, namedSessions)
 	if err != nil {
-		sendMCPToolReply(reply, "", fmt.Sprintf("discovery error: %v", err))
-		return
+		return mcpRemote.MCPToolResponse{Error: fmt.Sprintf("discovery error: %v", err)}
 	}
 
 	// Execute the tool
 	argsJSON, _ := json.Marshal(req.Arguments)
 	result, err := mcpTools.ExecuteMCPToolCall(ctx, tools, req.ToolName, string(argsJSON))
 	if err != nil {
-		sendMCPToolReply(reply, "", err.Error())
-		return
+		return mcpRemote.MCPToolResponse{Error: err.Error()}
 	}
 
-	sendMCPToolReply(reply, result, "")
+	return mcpRemote.MCPToolResponse{Result: result}
 }
 
-func sendMCPToolReply(reply func([]byte), result, errMsg string) {
-	resp := mcpRemote.MCPToolResponse{Result: result, Error: errMsg}
-	data, _ := json.Marshal(resp)
-	reply(data)
-}
-
-// handleMCPDiscoveryRequest handles a NATS request-reply for MCP tool/prompt/resource discovery.
-func handleMCPDiscoveryRequest(data []byte, reply func([]byte)) {
-	var req mcpRemote.MCPDiscoveryRequest
-	if err := json.Unmarshal(data, &req); err != nil {
-		sendMCPDiscoveryReply(reply, nil, nil, fmt.Sprintf("unmarshal error: %v", err))
-		return
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), config.DefaultMCPDiscoveryTimeout)
+// handleMCPDiscoveryRequest lists a model's MCP tools, prompts and resources.
+func handleMCPDiscoveryRequest(parent context.Context, req mcpRemote.MCPDiscoveryRequest) mcpRemote.MCPDiscoveryResponse {
+	ctx, cancel := context.WithTimeout(parent, config.DefaultMCPDiscoveryTimeout)
 	defer cancel()
 
 	// Create/cache named MCP sessions
 	namedSessions, err := mcpTools.NamedSessionsFromMCPConfig(req.ModelName, req.RemoteServers, req.StdioServers, nil)
 	if err != nil {
-		sendMCPDiscoveryReply(reply, nil, nil, fmt.Sprintf("session error: %v", err))
-		return
+		return mcpRemote.MCPDiscoveryResponse{Error: fmt.Sprintf("session error: %v", err)}
 	}
 
 	// List servers with their tools/prompts/resources
 	serverInfos, err := mcpTools.ListMCPServers(ctx, namedSessions)
 	if err != nil {
-		sendMCPDiscoveryReply(reply, nil, nil, fmt.Sprintf("list error: %v", err))
-		return
+		return mcpRemote.MCPDiscoveryResponse{Error: fmt.Sprintf("list error: %v", err)}
 	}
 
 	// Also get tool function schemas for the frontend
@@ -355,177 +325,5 @@ func handleMCPDiscoveryRequest(data []byte, reply func([]byte)) {
 		})
 	}
 
-	sendMCPDiscoveryReply(reply, servers, toolDefs, "")
-}
-
-func sendMCPDiscoveryReply(reply func([]byte), servers []mcpRemote.MCPServerInfo, tools []mcpRemote.MCPToolDef, errMsg string) {
-	resp := mcpRemote.MCPDiscoveryResponse{Servers: servers, Tools: tools, Error: errMsg}
-	data, _ := json.Marshal(resp)
-	reply(data)
-}
-
-// handleMCPCIJob processes an MCP CI job on the agent worker.
-// The agent worker can create MCP sessions (has docker) and call the LocalAI API for inference.
-func handleMCPCIJob(shutdownCtx context.Context, data []byte, apiURL, apiToken string, natsClient messaging.MessagingClient, jobTimeout time.Duration) {
-	var evt jobs.JobEvent
-	if err := json.Unmarshal(data, &evt); err != nil {
-		xlog.Error("Failed to unmarshal job event", "error", err)
-		return
-	}
-
-	job := evt.Job
-	task := evt.Task
-	if job == nil || task == nil {
-		xlog.Error("MCP CI job missing enriched data", "jobID", evt.JobID)
-		publishJobResult(natsClient, evt.JobID, "failed", "", "job or task data missing from NATS event")
-		return
-	}
-
-	modelCfg := evt.ModelConfig
-	if modelCfg == nil {
-		publishJobResult(natsClient, evt.JobID, "failed", "", "model config missing from job event")
-		return
-	}
-
-	xlog.Info("Processing MCP CI job", "jobID", evt.JobID, "taskID", evt.TaskID, "model", task.Model)
-
-	// Publish running status
-	natsClient.Publish(messaging.SubjectJobProgress(evt.JobID), jobs.ProgressEvent{
-		JobID: evt.JobID, Status: "running", Message: "Job started on agent worker",
-	})
-
-	// Parse MCP config
-	if modelCfg.MCP.Servers == "" && modelCfg.MCP.Stdio == "" {
-		publishJobResult(natsClient, evt.JobID, "failed", "", "no MCP servers configured for model")
-		return
-	}
-
-	remote, stdio, err := modelCfg.MCP.MCPConfigFromYAML()
-	if err != nil {
-		publishJobResult(natsClient, evt.JobID, "failed", "", fmt.Sprintf("failed to parse MCP config: %v", err))
-		return
-	}
-
-	// Create MCP sessions locally (agent worker has docker)
-	sessions, err := mcpTools.SessionsFromMCPConfig(modelCfg.Name, remote, stdio)
-	if err != nil || len(sessions) == 0 {
-		errMsg := "no working MCP servers found"
-		if err != nil {
-			errMsg = fmt.Sprintf("failed to create MCP sessions: %v", err)
-		}
-		publishJobResult(natsClient, evt.JobID, "failed", "", errMsg)
-		return
-	}
-
-	// Build prompt from template
-	prompt := task.Prompt
-	if task.CronParametersJSON != "" {
-		var params map[string]string
-		if err := json.Unmarshal([]byte(task.CronParametersJSON), &params); err != nil {
-			xlog.Warn("Failed to unmarshal parameters", "error", err)
-		}
-		for k, v := range params {
-			prompt = strings.ReplaceAll(prompt, "{{."+k+"}}", v)
-		}
-	}
-	if job.ParametersJSON != "" {
-		var params map[string]string
-		if err := json.Unmarshal([]byte(job.ParametersJSON), &params); err != nil {
-			xlog.Warn("Failed to unmarshal parameters", "error", err)
-		}
-		for k, v := range params {
-			prompt = strings.ReplaceAll(prompt, "{{."+k+"}}", v)
-		}
-	}
-
-	// Create LLM client pointing back to the frontend API
-	llm := clients.NewLocalAILLM(task.Model, apiToken, apiURL)
-
-	// Build cogito options
-	ctx, cancel := context.WithTimeout(shutdownCtx, jobTimeout)
-	defer cancel()
-
-	// Update job status to running in DB
-	publishJobStatus(natsClient, evt.JobID, "running", "")
-
-	// Buffer stream tokens and flush as complete blocks
-	var reasoningBuf, contentBuf strings.Builder
-	var lastStreamType cogito.StreamEventType
-
-	flushStreamBuf := func() {
-		if reasoningBuf.Len() > 0 {
-			natsClient.Publish(messaging.SubjectJobProgress(evt.JobID), jobs.ProgressEvent{
-				JobID: evt.JobID, TraceType: "reasoning", TraceContent: reasoningBuf.String(),
-			})
-			reasoningBuf.Reset()
-		}
-		if contentBuf.Len() > 0 {
-			natsClient.Publish(messaging.SubjectJobProgress(evt.JobID), jobs.ProgressEvent{
-				JobID: evt.JobID, TraceType: "content", TraceContent: contentBuf.String(),
-			})
-			contentBuf.Reset()
-		}
-	}
-
-	cogitoOpts := modelCfg.BuildCogitoOptions()
-	cogitoOpts = append(cogitoOpts,
-		cogito.WithContext(ctx),
-		cogito.WithMCPs(sessions...),
-		cogito.WithStatusCallback(func(status string) {
-			flushStreamBuf()
-			natsClient.Publish(messaging.SubjectJobProgress(evt.JobID), jobs.ProgressEvent{
-				JobID: evt.JobID, TraceType: "status", TraceContent: status,
-			})
-		}),
-		cogito.WithToolCallResultCallback(func(t cogito.ToolStatus) {
-			flushStreamBuf()
-			natsClient.Publish(messaging.SubjectJobProgress(evt.JobID), jobs.ProgressEvent{
-				JobID: evt.JobID, TraceType: "tool_result", TraceContent: fmt.Sprintf("%s: %s", t.Name, t.Result),
-			})
-		}),
-		cogito.WithStreamCallback(func(ev cogito.StreamEvent) {
-			// Flush if stream type changed (e.g., reasoning → content)
-			if ev.Type != lastStreamType {
-				flushStreamBuf()
-				lastStreamType = ev.Type
-			}
-			switch ev.Type {
-			case cogito.StreamEventReasoning:
-				reasoningBuf.WriteString(ev.Content)
-			case cogito.StreamEventContent:
-				contentBuf.WriteString(ev.Content)
-			case cogito.StreamEventToolCall:
-				natsClient.Publish(messaging.SubjectJobProgress(evt.JobID), jobs.ProgressEvent{
-					JobID: evt.JobID, TraceType: "tool_call", TraceContent: fmt.Sprintf("%s(%s)", ev.ToolName, ev.ToolArgs),
-				})
-			}
-		}),
-	)
-
-	// Execute via cogito
-	fragment := cogito.NewEmptyFragment()
-	fragment = fragment.AddMessage("user", prompt)
-
-	f, err := cogito.ExecuteTools(llm, fragment, cogitoOpts...)
-	flushStreamBuf() // flush any remaining buffered tokens
-
-	if err != nil {
-		publishJobResult(natsClient, evt.JobID, "failed", "", fmt.Sprintf("cogito execution failed: %v", err))
-		return
-	}
-
-	result := ""
-	if msg := f.LastMessage(); msg != nil {
-		result = msg.Content
-	}
-	publishJobResult(natsClient, evt.JobID, "completed", result, "")
-	xlog.Info("MCP CI job completed", "jobID", evt.JobID, "resultLen", len(result))
-}
-
-func publishJobStatus(nc messaging.MessagingClient, jobID, status, message string) {
-	jobs.PublishJobProgress(nc, jobID, status, message)
-}
-
-func publishJobResult(nc messaging.MessagingClient, jobID, status, result, errMsg string) {
-	jobs.PublishJobResult(nc, jobID, status, result, errMsg)
+	return mcpRemote.MCPDiscoveryResponse{Servers: servers, Tools: toolDefs}
 }

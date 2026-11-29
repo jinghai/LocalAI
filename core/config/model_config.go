@@ -4,8 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,9 +20,9 @@ import (
 	"github.com/mudler/LocalAI/core/services/routing/piipattern"
 	"github.com/mudler/LocalAI/pkg/downloader"
 	"github.com/mudler/LocalAI/pkg/functions"
+	"github.com/mudler/LocalAI/pkg/model"
 	"github.com/mudler/LocalAI/pkg/modelartifacts"
 	"github.com/mudler/LocalAI/pkg/reasoning"
-	"github.com/mudler/cogito"
 	"github.com/mudler/xlog"
 	"gopkg.in/yaml.v3"
 )
@@ -39,12 +42,27 @@ type TTSConfig struct {
 	// A pointer preserves the distinction between an explicit false and the
 	// default automatic behavior.
 	VoiceCloning *bool `yaml:"voice_cloning,omitempty" json:"voice_cloning,omitempty"`
+
+	// Voices describes named voices accepted by this model. Backends with a
+	// built-in catalog supply defaults when this list is empty.
+	Voices []TTSVoice `yaml:"voices,omitempty" json:"voices,omitempty"`
+}
+
+// TTSVoice describes one named voice accepted by a text-to-speech model.
+type TTSVoice struct {
+	Name     string `yaml:"name" json:"name"`
+	Language string `yaml:"language,omitempty" json:"language,omitempty"`
+	Gender   string `yaml:"gender,omitempty" json:"gender,omitempty"`
 }
 
 // @Description ModelConfig represents a model configuration
 type ModelConfig struct {
 	modelConfigFile string `yaml:"-" json:"-"`
 	modelTemplate   string `yaml:"-" json:"-"`
+	// evidenceCheck and requireTool are set only from a profile alias's
+	// block, so a plain model config cannot switch them on by a top-level key.
+	evidenceCheck EvidenceCheckConfig `yaml:"-" json:"-"`
+	requireTool   bool                `yaml:"-" json:"-"`
 	// persistedConfigRevision is the revision of this model's persisted
 	// configuration, stamped when the loader materializes it and therefore
 	// before any per-request override is merged in. The request pipeline
@@ -53,16 +71,52 @@ type ModelConfig struct {
 	// the only way the controller sees one revision per configuration rather
 	// than one per request body. Unexported, so it never enters the hash it
 	// describes and never reaches YAML or JSON.
-	persistedConfigRevision  string `yaml:"-" json:"-"`
+	persistedConfigRevision string `yaml:"-" json:"-"`
+	// batchFromHardware marks a Batch that ApplyHardwareDefaults wrote, so a
+	// later consumer can tell it from a `batch:` the user set.
+	batchFromHardware bool `yaml:"-" json:"-"`
+	// recurrentState is the per-sequence recurrent state of a hybrid or
+	// recurrent model from its GGUF header (0 otherwise), which
+	// ApplyHardwareDefaults counts per slot and per context checkpoint.
+	recurrentState uint64 `yaml:"-" json:"-"`
+	// mcpSessionKey keys the MCP session cache when it must differ from Name.
+	// A profile alias that brings its own MCP servers resolves to its target's
+	// config (so Name, and with it the backend process, stays the target's),
+	// but its sessions must not share a cache slot with the target's: the
+	// slot is invalidated on every config change, so two server sets under one
+	// key would tear each other's sessions down. Unexported: never persisted.
+	mcpSessionKey string `yaml:"-" json:"-"`
+	// llguidanceGrammars maps a GBNF grammar that SchemaGrammar built to its
+	// llguidance form. It is replaced, never written in place, because the
+	// request pipeline works on shallow copies of one ModelConfig.
+	llguidanceGrammars       map[string]string `yaml:"-" json:"-"`
 	schema.PredictionOptions `yaml:"parameters,omitempty" json:"parameters,omitempty"`
 	Name                     string                `yaml:"name,omitempty" json:"name,omitempty"`
 	Artifacts                []modelartifacts.Spec `yaml:"artifacts,omitempty" json:"artifacts,omitempty"`
 
 	// Alias, when set, makes this config a pure redirect: every request for
-	// Name is served by the model named here. All other fields are ignored.
-	// The target must be an existing, non-alias model (enforced at load and
-	// at create/swap time). See docs/content for Model Aliases.
+	// Name is served by the model named here. All other fields are ignored,
+	// except the opt-in Profile block. The target must be an existing,
+	// non-alias model (enforced at load and at create/swap time). See
+	// docs/content for Model Aliases.
 	Alias string `yaml:"alias,omitempty" json:"alias,omitempty"`
+
+	// Profile is only valid on an alias. Its fields are applied on top of the
+	// target's config for requests to the alias, while the request still runs
+	// on the target's backend process. Explicit block rather than honouring
+	// top-level fields so existing aliases keep behaving as pure redirects.
+	Profile ProfileConfig `yaml:"profile,omitempty" json:"profile,omitempty"`
+
+	// VisionAlias is only valid on an alias. When a request to the alias
+	// carries image input and the alias target cannot accept images, the
+	// request is served by this model instead, with the same profile overlay.
+	// It lets a text-only model back an alias without failing image requests.
+	// The model must exist and must not be an alias.
+	VisionAlias string `yaml:"vision_alias,omitempty" json:"vision_alias,omitempty"`
+
+	// Failover makes this config a failover chain over other models. Like an
+	// alias it has no backend of its own.
+	Failover *FailoverConfig `yaml:"failover,omitempty" json:"failover,omitempty"`
 
 	F16                 *bool               `yaml:"f16,omitempty" json:"f16,omitempty"`
 	Threads             *int                `yaml:"threads,omitempty" json:"threads,omitempty"`
@@ -142,7 +196,7 @@ type ModelConfig struct {
 
 	// ConcurrencyGroups declares per-node mutual-exclusion groups: the model
 	// cannot be loaded alongside another model that shares any group name.
-	// See docs/content/advanced/vram-management.md for usage.
+	// See docs/content/models/vram-management.md for usage.
 	ConcurrencyGroups []string `yaml:"concurrency_groups,omitempty" json:"concurrency_groups,omitempty"`
 
 	Options   []string `yaml:"options,omitempty" json:"options,omitempty"`
@@ -150,7 +204,13 @@ type ModelConfig struct {
 
 	MCP   MCPConfig   `yaml:"mcp,omitempty" json:"mcp,omitempty"`
 	Agent AgentConfig `yaml:"agent,omitempty" json:"agent,omitempty"`
-	PII   PIIConfig   `yaml:"pii,omitempty" json:"pii,omitempty"`
+
+	// ClientTools controls tools and functions sent by the client. Empty keeps
+	// them (default). "drop" discards them, together with tool_choice, before
+	// the request is merged, so only the model's own MCP tools are offered.
+	ClientTools string `yaml:"client_tools,omitempty" json:"client_tools,omitempty"`
+
+	PII PIIConfig `yaml:"pii,omitempty" json:"pii,omitempty"`
 	// PIIDetection is the detection policy when THIS model is used as a
 	// PII detector (a token_classify model named in another model's
 	// pii.detectors). Ignored on models that aren't referenced as
@@ -239,14 +299,18 @@ type ProxyConfig struct {
 	// wire format there is whatever the client sent.
 	Provider string `yaml:"provider,omitempty" json:"provider,omitempty"`
 
+	// APIKey is a plaintext administrator-managed upstream credential.
+	// Mutually exclusive with APIKeyEnv and APIKeyFile.
+	APIKey string `yaml:"api_key,omitempty" json:"api_key,omitempty"`
+
 	// APIKeyEnv names the environment variable holding the upstream
-	// API key. Mutually exclusive with APIKeyFile. Both empty is
+	// API key. Mutually exclusive with APIKey and APIKeyFile. All empty is
 	// allowed (no-auth upstreams).
 	APIKeyEnv string `yaml:"api_key_env,omitempty" json:"api_key_env,omitempty"`
 
 	// APIKeyFile is a path to a file whose contents are the upstream
 	// API key. Trailing whitespace is trimmed. Mutually exclusive
-	// with APIKeyEnv. The integration point for K8s secret mounts,
+	// with APIKey and APIKeyEnv. The integration point for K8s secret mounts,
 	// Vault agent files, and similar external-secret workflows.
 	APIKeyFile string `yaml:"api_key_file,omitempty" json:"api_key_file,omitempty"`
 
@@ -270,6 +334,12 @@ type ProxyConfig struct {
 	// agentic/multi-turn workloads that re-send a large stable prefix.
 	// No effect for passthrough mode or non-Anthropic providers.
 	CachePrompt bool `yaml:"cache_prompt,omitempty" json:"cache_prompt,omitempty"`
+
+	// Remote is the id of a remote that owns this model.
+	// The key comes from the remote store when the model loads, so the
+	// config holds no credential. Mutually exclusive with APIKey, APIKeyEnv
+	// and APIKeyFile.
+	Remote string `yaml:"remote,omitempty" json:"remote,omitempty"`
 }
 
 // Proxy mode names. Validate() normalises an empty Mode to
@@ -287,12 +357,68 @@ const (
 	ProxyProviderAnthropic = "anthropic"
 )
 
+// LogValue uses an allowlist so future credential fields cannot leak through config logs.
+func (c ModelConfig) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("name", c.Name), slog.String("backend", c.Backend))
+}
+
+// LogValue deliberately omits credentials and potentially credential-bearing URLs.
+func (p ProxyConfig) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("mode", p.Mode), slog.String("provider", p.Provider))
+}
+
+func (p ProxyConfig) validateCredentialSources() error {
+	sources := 0
+	for _, value := range []string{p.APIKey, p.APIKeyEnv, p.APIKeyFile} {
+		if value != "" {
+			sources++
+		}
+	}
+	if sources > 1 {
+		return fmt.Errorf("proxy: api_key, api_key_env and api_key_file are mutually exclusive")
+	}
+	if sources > 0 && p.Remote != "" {
+		return fmt.Errorf("proxy: remote cannot be combined with api_key, api_key_env or api_key_file; the key comes from the remote")
+	}
+	return nil
+}
+
+// ResolveAPIKey returns the upstream key from api_key, api_key_env or api_key_file, or
+// "" when neither is set. Mirrored (not imported, to keep backends independent
+// of core's package layout) by resolveAPIKey in backend/go/cloud-proxy/proxy.go
+// and backend/go/localai-proxy/proxy.go — keep all copies in sync.
+func (p ProxyConfig) ResolveAPIKey(envLookup func(string) string) (string, error) {
+	if err := p.validateCredentialSources(); err != nil {
+		return "", err
+	}
+	switch {
+	case p.APIKey != "":
+		return p.APIKey, nil
+	case p.APIKeyEnv != "":
+		var v string
+		if envLookup != nil {
+			v = envLookup(p.APIKeyEnv)
+		}
+		if v == "" {
+			return "", fmt.Errorf("proxy api_key_env %q is unset", p.APIKeyEnv)
+		}
+		return v, nil
+	case p.APIKeyFile != "":
+		b, err := os.ReadFile(p.APIKeyFile)
+		if err != nil {
+			return "", fmt.Errorf("proxy api_key_file %q: %w", p.APIKeyFile, err)
+		}
+		return strings.TrimSpace(string(b)), nil
+	}
+	return "", nil
+}
+
 // IsCloudProxyBackendPassthrough reports whether this model uses the
 // cloud-proxy gRPC backend in passthrough mode. Empty Mode counts as
 // passthrough (SetDefaults normalises it, but Validate accepts empty
 // too — handlers should not rely on a particular call order).
 func (c *ModelConfig) IsCloudProxyBackendPassthrough() bool {
-	if c.Backend != "cloud-proxy" {
+	if c.Backend != model.CloudProxyBackend {
 		return false
 	}
 	return c.Proxy.Mode == "" || c.Proxy.Mode == ProxyModePassthrough
@@ -311,7 +437,7 @@ func (c *ModelConfig) IsCloudProxyBackendPassthrough() bool {
 // config load to keep the dispatch graph acyclic and predictable. The
 // middleware also asserts depth ≤ 1 at runtime as a defensive check.
 type RouterConfig struct {
-	// Classifier picks the implementation. Only "score" ships today:
+	// Classifier selects score, colbert, knn, or native decisions. For score:
 	// it asks the classifier model to score every Policy label as a
 	// continuation of the routing prompt and reads off the
 	// distribution. Empty defaults to "score".
@@ -349,6 +475,8 @@ type RouterConfig struct {
 	// 0 disables the cache. Default 1024.
 	ClassifierCacheSize int `yaml:"classifier_cache_size,omitempty" json:"classifier_cache_size,omitempty"`
 
+	// For decisions, ActivationThreshold is an independent P(true) floor;
+	// zero selects the default 0.5.
 	// ActivationThreshold is the softmax-probability floor a policy
 	// must clear to be considered "active" for the request. 0
 	// defaults to a sensible value (~0.15) inside the classifier.
@@ -552,6 +680,139 @@ func (c *ModelConfig) HasRouter() bool {
 // Value receiver so it is callable on non-addressable config values too.
 func (c ModelConfig) IsAlias() bool { return c.Alias != "" }
 
+// ClientToolsDrop is the client_tools value that discards client-sent tools.
+const ClientToolsDrop = "drop"
+
+// DropsClientTools reports whether tools sent by the client are discarded.
+func (c ModelConfig) DropsClientTools() bool { return c.ClientTools == ClientToolsDrop }
+
+// MCPSessionKey is the name the MCP session cache uses for this config. It is
+// Name unless a profile alias replaced the MCP servers of its target.
+func (c ModelConfig) MCPSessionKey() string {
+	if c.mcpSessionKey != "" {
+		return c.mcpSessionKey
+	}
+	return c.Name
+}
+
+// @Description Profile overlay of a model alias
+type ProfileConfig struct {
+	// SystemPrompt replaces the target's system prompt.
+	SystemPrompt string `yaml:"system_prompt,omitempty" json:"system_prompt,omitempty"`
+	// MCP replaces the target's MCP servers when it lists any; MCP.Auto
+	// enables automatic activation either way.
+	MCP MCPConfig `yaml:"mcp,omitempty" json:"mcp,omitempty"`
+	// ClientTools overrides the target's client_tools policy.
+	ClientTools string `yaml:"client_tools,omitempty" json:"client_tools,omitempty"`
+	// EvidenceCheck marks answers whose numbers or links have no evidence in
+	// the request and can cite the URLs the tools returned.
+	EvidenceCheck EvidenceCheckConfig `yaml:"evidence_check,omitempty" json:"evidence_check,omitempty"`
+	// RequireTool makes the first model call of a request with server-side
+	// MCP tools call a tool (tool_choice "required"). Follow-up calls of the
+	// tool loop are made with the client's tool_choice again.
+	RequireTool bool `yaml:"require_tool,omitempty" json:"require_tool,omitempty"`
+}
+
+// DefaultEvidenceNote is appended when evidence_check.note is empty.
+const DefaultEvidenceNote = "_Note: this answer contains numbers that no tool returned in this turn — not verified._"
+
+// DefaultSourcesLabel heads the appended source line when
+// evidence_check.sources_label is empty.
+const DefaultSourcesLabel = "Sources"
+
+// URLsPlaceholder in evidence_check.urls_note is replaced by the links the
+// answer names without evidence.
+const URLsPlaceholder = "{urls}"
+
+// DefaultURLsNote is appended when evidence_check.urls_note is empty.
+const DefaultURLsNote = "_Note: this answer names links that no tool returned in this turn — not retrieved: " + URLsPlaceholder + "_"
+
+// @Description Output check of a profile alias
+type EvidenceCheckConfig struct {
+	// Numbers enables the check for numbers in the final answer.
+	Numbers bool `yaml:"numbers,omitempty" json:"numbers,omitempty"`
+	// Note replaces DefaultEvidenceNote.
+	Note string `yaml:"note,omitempty" json:"note,omitempty"`
+	// Sources appends the URLs returned by the request's tool calls to an
+	// answer that names no URL itself.
+	Sources bool `yaml:"sources,omitempty" json:"sources,omitempty"`
+	// SourcesLabel replaces DefaultSourcesLabel.
+	SourcesLabel string `yaml:"sources_label,omitempty" json:"sources_label,omitempty"`
+	// URLs marks answers that name an http(s) link found neither in the
+	// request nor in a successful tool result of the request.
+	URLs bool `yaml:"urls,omitempty" json:"urls,omitempty"`
+	// URLsNote replaces DefaultURLsNote.
+	URLsNote string `yaml:"urls_note,omitempty" json:"urls_note,omitempty"`
+}
+
+// EvidenceCheck returns the evidence check a profile alias applied to this
+// resolved config; it is zero for every other config.
+func (c ModelConfig) EvidenceCheck() EvidenceCheckConfig { return c.evidenceCheck }
+
+// EvidenceNote returns the configured note or the default one.
+func (e EvidenceCheckConfig) EvidenceNote() string {
+	if e.Note != "" {
+		return e.Note
+	}
+	return DefaultEvidenceNote
+}
+
+// SourcesHeading returns the configured label of the source line or the
+// default one.
+func (e EvidenceCheckConfig) SourcesHeading() string {
+	if e.SourcesLabel != "" {
+		return e.SourcesLabel
+	}
+	return DefaultSourcesLabel
+}
+
+// UnverifiedURLsNote returns the note for the given links: the configured or
+// default note with URLsPlaceholder replaced, or with the links appended when
+// the note has no placeholder.
+func (e EvidenceCheckConfig) UnverifiedURLsNote(urls []string) string {
+	note := e.URLsNote
+	if note == "" {
+		note = DefaultURLsNote
+	}
+	list := strings.Join(urls, ", ")
+	if strings.Contains(note, URLsPlaceholder) {
+		return strings.ReplaceAll(note, URLsPlaceholder, list)
+	}
+	return note + " " + list
+}
+
+// RequiresTool reports whether a profile alias asked for a forced tool call on
+// the first model call of a request; it is false for every other config.
+func (c ModelConfig) RequiresTool() bool { return c.requireTool }
+
+// IsZero reports whether the block sets nothing.
+func (p ProfileConfig) IsZero() bool { return p == ProfileConfig{} }
+
+// applyProfileOverlay merges an alias's profile block into a copy of its
+// target. Name, Model, Backend and the persisted revision stay the target's:
+// they form the loader key, so the alias keeps sharing the target's backend
+// process instead of loading the weights a second time. Only the profile block
+// is read; any other field on the alias stays ignored, as for a plain alias.
+func (c *ModelConfig) applyProfileOverlay(alias *ModelConfig) {
+	p := alias.Profile
+	if p.SystemPrompt != "" {
+		c.SystemPrompt = p.SystemPrompt
+	}
+	if p.MCP.HasMCPServers() {
+		c.MCP.Servers = p.MCP.Servers
+		c.MCP.Stdio = p.MCP.Stdio
+		c.mcpSessionKey = alias.Name
+	}
+	if p.MCP.Auto {
+		c.MCP.Auto = true
+	}
+	if p.ClientTools != "" {
+		c.ClientTools = p.ClientTools
+	}
+	c.evidenceCheck = p.EvidenceCheck
+	c.requireTool = p.RequireTool
+}
+
 // @Description PII filtering configuration. PII redaction is per-model so
 // that local models don't pay the latency or behaviour change of regex
 // scanning, while cloud-bound traffic (cloud-proxy backend) can default to
@@ -576,11 +837,19 @@ type PIIConfig struct {
 	ReversibleRedactions  bool   `yaml:"reversible_redactions,omitempty" json:"reversible_redactions,omitempty"`
 	ReversibleTokenPrefix string `yaml:"reversible_token_prefix,omitempty" json:"reversible_token_prefix,omitempty"`
 	ReversibleTokenSuffix string `yaml:"reversible_token_suffix,omitempty" json:"reversible_token_suffix,omitempty"`
+
+	// BlockUnscannedMedia rejects requests that carry content the text
+	// detectors cannot inspect (images, audio, video, files) instead of
+	// forwarding it unchecked. Only applies while PII is enabled for the
+	// model. Meant for egress policies where "not inspectable" must mean
+	// "not sent", e.g. cloud-proxy models.
+	BlockUnscannedMedia bool `yaml:"block_unscanned_media,omitempty" json:"block_unscanned_media,omitempty"`
 }
 
 func (c ModelConfig) PIIReversibleRedactions() bool    { return c.PII.ReversibleRedactions }
 func (c ModelConfig) PIIReversibleTokenPrefix() string { return c.PII.ReversibleTokenPrefix }
 func (c ModelConfig) PIIReversibleTokenSuffix() string { return c.PII.ReversibleTokenSuffix }
+func (c ModelConfig) PIIBlockUnscannedMedia() bool     { return c.PII.BlockUnscannedMedia }
 
 // @Description Detection policy for a token-classification (NER) model
 // used as a PII detector. Lives on the detector model's own config so the
@@ -610,6 +879,25 @@ type PIIDetectionConfig struct {
 	// subset (validated at load). Each match is reported under its Name as the
 	// entity group, so EntityActions/DefaultAction apply by Name.
 	Patterns []PIIPattern `yaml:"patterns,omitempty" json:"patterns,omitempty"`
+	// ExtendToNextWord lists entity groups (e.g. "ZIPCODE") whose accepted
+	// detections also cover the word right after them on the same line,
+	// with the same action - for a neighbour the model scores unreliably,
+	// such as the town after a postal code.
+	ExtendToNextWord []string `yaml:"extend_to_next_word,omitempty" json:"extend_to_next_word,omitempty"`
+	// ExtendToPreviousWord lists entity groups (e.g. "LASTNAME") whose accepted
+	// detections also cover the word right before them on the same line, when
+	// that word consists of letters only - for a neighbour the model scores
+	// unreliably, such as the first name before a recognised surname.
+	ExtendToPreviousWord []string `yaml:"extend_to_previous_word,omitempty" json:"extend_to_previous_word,omitempty"`
+	// ProtectedTerms are values that must pass the filter unchanged even
+	// when the model tags them (e.g. known business names read as
+	// surnames). They are hidden from the detector behind a placeholder and
+	// restored afterwards. Matched whole-word and case-insensitively.
+	ProtectedTerms []string `yaml:"protected_terms,omitempty" json:"protected_terms,omitempty"`
+	// ProtectedTermsFiles adds terms from files (one per line, '#' comments),
+	// resolved inside the models path and re-read when they change, so an
+	// external process can keep the list current without a restart.
+	ProtectedTermsFiles []string `yaml:"protected_terms_files,omitempty" json:"protected_terms_files,omitempty"`
 }
 
 // PIIPattern is one operator-defined pattern on a pattern detector model. Name
@@ -630,7 +918,8 @@ func (c *ModelConfig) PIIIsEnabled() bool {
 	if c.PII.Enabled != nil {
 		return *c.PII.Enabled
 	}
-	return c.Backend == "cloud-proxy"
+	b, ok := RemoteBackendFor(c.Backend)
+	return ok && b.PIIDefault
 }
 
 // PIIDetectors returns the names of the token-classification models that
@@ -661,7 +950,7 @@ var piiCoverableUsecases = []ModelConfigUsecase{FLAG_CHAT, FLAG_COMPLETION, FLAG
 // false naturally: HasUsecases short-circuits to false for any usecase a
 // declared score/token_classify model did not itself declare.
 func (c *ModelConfig) PIIFilterApplies() bool {
-	if c.Backend == "cloud-proxy" {
+	if b, ok := RemoteBackendFor(c.Backend); ok && b.PIIDefault {
 		return true
 	}
 	return slices.ContainsFunc(piiCoverableUsecases, c.HasUsecases)
@@ -689,6 +978,31 @@ func (c *ModelConfig) PIIDetectionEntityActions() map[string]string {
 	return out
 }
 
+// PIIDetectionExtendToNextWord returns the entity groups whose detections
+// are stretched over the following word (a fresh copy).
+func (c *ModelConfig) PIIDetectionExtendToNextWord() []string {
+	if len(c.PIIDetection.ExtendToNextWord) == 0 {
+		return nil
+	}
+	return append([]string(nil), c.PIIDetection.ExtendToNextWord...)
+}
+
+// PIIDetectionExtendToPreviousWord returns the entity groups whose detections
+// are stretched over the preceding word (a fresh copy).
+func (c *ModelConfig) PIIDetectionExtendToPreviousWord() []string {
+	if len(c.PIIDetection.ExtendToPreviousWord) == 0 {
+		return nil
+	}
+	return append([]string(nil), c.PIIDetection.ExtendToPreviousWord...)
+}
+
+// PIIDetectionProtectedTerms returns the inline protected terms and the
+// configured term files (fresh copies). The files are read by the pii
+// package (pii.LoadProtectedTerms), relative to the models path.
+func (c *ModelConfig) PIIDetectionProtectedTerms() (terms, files []string) {
+	return slices.Clone(c.PIIDetection.ProtectedTerms), slices.Clone(c.PIIDetection.ProtectedTermsFiles)
+}
+
 // IsPatternDetector reports whether this detector model matches secrets with
 // regex patterns (built-in and/or operator-defined) rather than a neural NER
 // model. Such a model runs entirely in-process (no backend / GGUF / VRAM); the
@@ -702,25 +1016,82 @@ func (c *ModelConfig) IsPatternDetector() bool {
 type MCPConfig struct {
 	Servers string `yaml:"remote,omitempty" json:"remote,omitempty"`
 	Stdio   string `yaml:"stdio,omitempty" json:"stdio,omitempty"`
+	// Auto enables every configured server on /v1/chat/completions when the
+	// request does not select servers via metadata.mcp_servers. Off by
+	// default: plain OpenAI clients cannot send that metadata, so without it
+	// they never reach the model's server-side tools.
+	Auto bool `yaml:"auto,omitempty" json:"auto,omitempty"`
 }
 
 // @Description Agent configuration
 type AgentConfig struct {
-	MaxAttempts           int  `yaml:"max_attempts,omitempty" json:"max_attempts,omitempty"`
-	MaxIterations         int  `yaml:"max_iterations,omitempty" json:"max_iterations,omitempty"`
-	EnableReasoning       bool `yaml:"enable_reasoning,omitempty" json:"enable_reasoning,omitempty"`
-	EnablePlanning        bool `yaml:"enable_planning,omitempty" json:"enable_planning,omitempty"`
-	EnableMCPPrompts      bool `yaml:"enable_mcp_prompts,omitempty" json:"enable_mcp_prompts,omitempty"`
-	EnablePlanReEvaluator bool `yaml:"enable_plan_re_evaluator,omitempty" json:"enable_plan_re_evaluator,omitempty"`
-	DisableSinkState      bool `yaml:"disable_sink_state,omitempty" json:"disable_sink_state,omitempty"`
-	LoopDetection         int  `yaml:"loop_detection,omitempty" json:"loop_detection,omitempty"`
-	MaxAdjustmentAttempts int  `yaml:"max_adjustment_attempts,omitempty" json:"max_adjustment_attempts,omitempty"`
-	ForceReasoningTool    bool `yaml:"force_reasoning_tool,omitempty" json:"force_reasoning_tool,omitempty"`
+	// MaxAttempts, MaxIterations and ForceReasoningTool shape the tool loop of
+	// the chats and of /v1/chat/completions: how often a failed tool call is
+	// retried, how many tool rounds one turn may take, and whether the model
+	// must reason before it picks a tool.
+	MaxAttempts        int  `yaml:"max_attempts,omitempty" json:"max_attempts,omitempty"`
+	MaxIterations      int  `yaml:"max_iterations,omitempty" json:"max_iterations,omitempty"`
+	ForceReasoningTool bool `yaml:"force_reasoning_tool,omitempty" json:"force_reasoning_tool,omitempty"`
+	// MaxGenerationTokens capped the tokens of one completion in the agent jobs
+	// that were removed. It is still read so a model file that sets it loads, and
+	// it does nothing.
+	MaxGenerationTokens int `yaml:"max_generation_tokens,omitempty" json:"max_generation_tokens,omitempty"`
+
+	// removed names the keys of the old agent loop that the file sets. The new
+	// loop has no planning, plan re-evaluation, loop detection or reasoning
+	// switch, so they are read, reported once at load and ignored.
+	removed []string
 }
+
+// removedAgentOptions are the agent: keys of the old (cogito) loop that the chats
+// loop does not support.
+var removedAgentOptions = []string{"enable_reasoning", "enable_planning", "enable_mcp_prompts", "enable_plan_re_evaluator",
+	"disable_sink_state", "loop_detection", "max_adjustment_attempts"}
+
+// UnmarshalYAML reads the agent options and notes the removed keys, so a model
+// file that still sets them keeps loading.
+func (a *AgentConfig) UnmarshalYAML(value *yaml.Node) error {
+	type plain AgentConfig
+	if err := value.Decode((*plain)(a)); err != nil {
+		return err
+	}
+	var raw map[string]any
+	if err := value.Decode(&raw); err != nil {
+		return nil // the typed decode above already accepted the node
+	}
+	a.removed = a.removed[:0]
+	for _, k := range removedAgentOptions {
+		if _, ok := raw[k]; ok {
+			a.removed = append(a.removed, k)
+		}
+	}
+	return nil
+}
+
+// RemovedOptions returns the removed agent options that the model file sets.
+func (a AgentConfig) RemovedOptions() []string { return slices.Clone(a.removed) }
 
 // HasMCPServers returns true if any MCP servers (remote or stdio) are configured.
 func (c MCPConfig) HasMCPServers() bool {
 	return c.Servers != "" || c.Stdio != ""
+}
+
+// ServerNames returns the names of all configured remote and stdio servers,
+// sorted so the enabled set does not depend on map iteration order.
+func (c *MCPConfig) ServerNames() ([]string, error) {
+	remote, stdio, err := c.MCPConfigFromYAML()
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(remote.Servers)+len(stdio.Servers))
+	for name := range remote.Servers {
+		names = append(names, name)
+	}
+	for name := range stdio.Servers {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names, nil
 }
 
 func (c *MCPConfig) MCPConfigFromYAML() (MCPGenericConfig[MCPRemoteServers], MCPGenericConfig[MCPSTDIOServers], error) {
@@ -733,6 +1104,11 @@ func (c *MCPConfig) MCPConfigFromYAML() (MCPGenericConfig[MCPRemoteServers], MCP
 
 	if err := yaml.Unmarshal([]byte(c.Stdio), &stdio); err != nil {
 		return remote, stdio, err
+	}
+	for name, server := range remote.Servers {
+		if err := server.Validate(); err != nil {
+			return remote, stdio, fmt.Errorf("remote MCP server %q: %w", name, err)
+		}
 	}
 	return remote, stdio, nil
 }
@@ -750,6 +1126,97 @@ type (
 type MCPRemoteServer struct {
 	URL   string `json:"url,omitempty"`
 	Token string `json:"token,omitempty"`
+	// OAuth2 makes LocalAI obtain short-lived access tokens with the
+	// client_credentials grant instead of sending a static Token. The two are
+	// mutually exclusive.
+	OAuth2 *MCPOAuth2Config `yaml:"oauth2,omitempty" json:"oauth2,omitempty"`
+}
+
+// @Description OAuth2 client_credentials settings for a remote MCP server
+type MCPOAuth2Config struct {
+	TokenURL string `yaml:"token_url,omitempty" json:"token_url,omitempty"`
+	// ClientID / ClientSecret may be given literally, or by naming an
+	// environment variable (*_env) so the secret stays out of the model YAML.
+	// Exactly one of the two forms must be set for each.
+	ClientID        string   `yaml:"client_id,omitempty" json:"client_id,omitempty"`
+	ClientIDEnv     string   `yaml:"client_id_env,omitempty" json:"client_id_env,omitempty"`
+	ClientSecret    string   `yaml:"client_secret,omitempty" json:"client_secret,omitempty"`
+	ClientSecretEnv string   `yaml:"client_secret_env,omitempty" json:"client_secret_env,omitempty"`
+	Scopes          []string `yaml:"scopes,omitempty" json:"scopes,omitempty"`
+	// EndpointParams are extra form parameters for the token request, e.g.
+	// "audience" (Auth0/Keycloak) or "resource" (RFC 8707).
+	EndpointParams map[string]string `yaml:"endpoint_params,omitempty" json:"endpoint_params,omitempty"`
+}
+
+// Validate checks the static shape of a remote server entry. Environment
+// variables are deliberately not resolved here: in distributed mode the
+// connection is made on an agent worker, whose environment may differ from
+// the frontend that loads the YAML.
+func (s MCPRemoteServer) Validate() error {
+	if s.OAuth2 == nil {
+		return nil
+	}
+	if s.Token != "" {
+		return errors.New("token and oauth2 are mutually exclusive")
+	}
+	o := s.OAuth2
+	if o.TokenURL == "" {
+		return errors.New("oauth2.token_url is required")
+	}
+	if err := validateTokenURL(o.TokenURL); err != nil {
+		return err
+	}
+	if err := exactlyOne("client_id", o.ClientID, o.ClientIDEnv); err != nil {
+		return err
+	}
+	return exactlyOne("client_secret", o.ClientSecret, o.ClientSecretEnv)
+}
+
+// validateTokenURL requires https for the token endpoint so the client
+// secret is not sent in clear text. Loopback hosts are exempt to allow
+// local identity providers and tests.
+func validateTokenURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("oauth2.token_url %q is not a valid absolute URL", raw)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		switch u.Hostname() {
+		case "localhost", "127.0.0.1", "::1":
+			return nil
+		}
+	}
+	return errors.New("oauth2.token_url must use https (http is allowed only for localhost, 127.0.0.1 and ::1)")
+}
+
+func exactlyOne(field, literal, env string) error {
+	switch {
+	case literal != "" && env != "":
+		return fmt.Errorf("oauth2.%s and oauth2.%s_env are mutually exclusive", field, field)
+	case literal == "" && env == "":
+		return fmt.Errorf("oauth2 requires %s or %s_env", field, field)
+	}
+	return nil
+}
+
+// String redacts credentials when server entries are formatted as text.
+func (s MCPRemoteServer) String() string {
+	auth := "none"
+	switch {
+	case s.OAuth2 != nil:
+		auth = "oauth2(" + s.OAuth2.TokenURL + ")"
+	case s.Token != "":
+		auth = "token([redacted])"
+	}
+	return fmt.Sprintf("{url: %s, auth: %s}", s.URL, auth)
+}
+
+// LogValue also redacts credentials in structured JSON logs, which bypass String.
+func (s MCPRemoteServer) LogValue() slog.Value {
+	return slog.StringValue(s.String())
 }
 
 // @Description MCP STDIO server configuration
@@ -758,6 +1225,18 @@ type MCPSTDIOServer struct {
 	Env     map[string]string `json:"env,omitempty"`
 	Command string            `json:"command,omitempty"`
 }
+
+// Pipeline stage names. They match the Pipeline yaml keys and are the stage
+// identifiers the realtime endpoint routes by (failover chains per stage,
+// model_failover events, preload roles), so every user shares one spelling.
+const (
+	PipelineStageVAD              = "vad"
+	PipelineStageTranscription    = "transcription"
+	PipelineStageLLM              = "llm"
+	PipelineStageTTS              = "tts"
+	PipelineStageSoundDetection   = "sound_detection"
+	PipelineStageVoiceRecognition = "voice_recognition"
+)
 
 // @Description Pipeline defines other models to use for audio-to-audio
 type Pipeline struct {
@@ -779,6 +1258,20 @@ type Pipeline struct {
 	// client commits windows via input_audio_buffer.commit).
 	SoundDetectionWindowMs int `yaml:"sound_detection_window_ms,omitempty" json:"sound_detection_window_ms,omitempty"`
 	SoundDetectionHopMs    int `yaml:"sound_detection_hop_ms,omitempty" json:"sound_detection_hop_ms,omitempty"`
+
+	// Diarization asks the transcription model for speaker labels on each
+	// VAD-committed utterance and emits every labelled segment as a
+	// conversation.item.input_audio_transcription.segment event. It needs a
+	// transcription model that diarizes (e.g. parakeet-cpp with a
+	// diarization_model companion); off by default because some backends fail
+	// a diarize request they cannot serve. Speaker labels are per turn.
+	Diarization bool `yaml:"diarization,omitempty" json:"diarization,omitempty"`
+
+	// AnyToAny marks a realtime_audio model that serves the whole speech loop
+	// itself through AudioToAudioStream (for example LFM3-Audio on llama.cpp).
+	// true routes the session to that single stream; unset or false keeps the
+	// chained VAD, transcription, LLM and TTS pipeline the four slots describe.
+	AnyToAny *bool `yaml:"any_to_any,omitempty" json:"any_to_any,omitempty"`
 
 	// ReasoningEffort sets the reasoning effort (none|minimal|low|medium|high) for
 	// the pipeline's LLM without editing the LLM model config. Overrides the LLM's
@@ -936,12 +1429,68 @@ func (c *ModelConfig) ApplyReasoningEffort(requestEffort string) {
 	case "none":
 		disable := true
 		c.ReasoningConfig.DisableReasoning = &disable
-	case "minimal", "low", "medium", "high":
+	case "minimal", "low", "medium", "high", "xhigh", "max":
 		if c.ReasoningConfig.DisableReasoning == nil || !*c.ReasoningConfig.DisableReasoning {
 			enable := false
 			c.ReasoningConfig.DisableReasoning = &enable
 		}
 	}
+}
+
+// ReasoningDisabled reports whether the effective chat-template toggle asks the
+// model not to think.
+//
+// The backend resolves enable_thinking with a fixed precedence: the client's
+// request metadata overrides the operator's reasoning config (also set by
+// reasoning_effort=none through ApplyReasoningEffort), which overrides the model
+// YAML chat_template_kwargs. Callers that inspect the extracted reasoning have
+// to apply the same precedence and value coercion, or they disagree with the
+// template: a request can re-enable thinking over reasoning.disable=true, and a
+// model can disable it through chat_template_kwargs alone.
+func (c *ModelConfig) ReasoningDisabled() bool {
+	if c == nil {
+		return false
+	}
+	// Build the metadata the backend forwards, then let the same resolver that
+	// gRPCPredictOpts uses apply the layering and the string-to-bool coercion.
+	meta := map[string]string{}
+	if c.ReasoningConfig.DisableReasoning != nil {
+		if *c.ReasoningConfig.DisableReasoning {
+			meta["enable_thinking"] = "false"
+		} else {
+			meta["enable_thinking"] = "true"
+		}
+	}
+	if raw, ok := c.RequestMetadata["enable_thinking"]; ok {
+		meta["enable_thinking"] = raw
+	}
+	value, ok := c.ResolveChatTemplateKwargs(meta)["enable_thinking"]
+	if !ok {
+		return false
+	}
+	return !chatTemplateTruthy(value)
+}
+
+// chatTemplateTruthy reports how a jinja template reads a chat_template_kwargs
+// value: bools and numbers follow Go truthiness, and any non-empty string is
+// true. That last rule is why coerceChatTemplateKwarg turns metadata
+// "true"/"false" into real booleans before they reach the template.
+func chatTemplateTruthy(value any) bool {
+	switch v := value.(type) {
+	case nil:
+		return false
+	case bool:
+		return v
+	case string:
+		return v != ""
+	case int:
+		return v != 0
+	case int64:
+		return v != 0
+	case float64:
+		return v != 0
+	}
+	return true
 }
 
 // coerceChatTemplateKwarg coerces a request-metadata string value for use as a
@@ -990,10 +1539,14 @@ type PipelineStreaming struct {
 	// ClauseChunking splits the streamed LLM reply into speakable clauses and
 	// synthesizes each as soon as it completes, instead of buffering the whole
 	// message before TTS. Script-aware (CJK/Thai), so it does not rely on
-	// whitespace sentence boundaries. Requires LLM streaming; unset buffers the
-	// whole message (today's default).
+	// whitespace sentence boundaries. Requires explicit true; unset and false
+	// retain whole-reply synthesis for engines without native live text input.
 	ClauseChunking *bool `yaml:"clause_chunking,omitempty" json:"clause_chunking,omitempty"`
 }
+
+// IsAnyToAny reports whether the realtime session runs the whole speech loop
+// on one model through AudioToAudioStream (pipeline.any_to_any: true).
+func (p Pipeline) IsAnyToAny() bool { return p.AnyToAny != nil && *p.AnyToAny }
 
 // StreamLLM reports whether LLM tokens should be streamed for this pipeline.
 func (p Pipeline) StreamLLM() bool { return p.Streaming.LLM != nil && *p.Streaming.LLM }
@@ -1244,15 +1797,16 @@ type GRPC struct {
 
 // @Description Diffusers configuration
 type Diffusers struct {
-	CUDA             bool   `yaml:"cuda,omitempty" json:"cuda,omitempty"`
-	PipelineType     string `yaml:"pipeline_type,omitempty" json:"pipeline_type,omitempty"`
-	SchedulerType    string `yaml:"scheduler_type,omitempty" json:"scheduler_type,omitempty"`
-	EnableParameters string `yaml:"enable_parameters,omitempty" json:"enable_parameters,omitempty"` // A list of comma separated parameters to specify
-	IMG2IMG          bool   `yaml:"img2img,omitempty" json:"img2img,omitempty"`                     // Image to Image Diffuser
-	ClipSkip         int    `yaml:"clip_skip,omitempty" json:"clip_skip,omitempty"`                 // Skip every N frames
-	ClipModel        string `yaml:"clip_model,omitempty" json:"clip_model,omitempty"`               // Clip model to use
-	ClipSubFolder    string `yaml:"clip_subfolder,omitempty" json:"clip_subfolder,omitempty"`       // Subfolder to use for clip model
-	ControlNet       string `yaml:"control_net,omitempty" json:"control_net,omitempty"`
+	CUDA               bool   `yaml:"cuda,omitempty" json:"cuda,omitempty"`
+	PipelineType       string `yaml:"pipeline_type,omitempty" json:"pipeline_type,omitempty"`
+	SchedulerType      string `yaml:"scheduler_type,omitempty" json:"scheduler_type,omitempty"`
+	OriginalConfigFile string `yaml:"original_config_file,omitempty" json:"original_config_file,omitempty"`
+	EnableParameters   string `yaml:"enable_parameters,omitempty" json:"enable_parameters,omitempty"` // A list of comma separated parameters to specify
+	IMG2IMG            bool   `yaml:"img2img,omitempty" json:"img2img,omitempty"`                     // Image to Image Diffuser
+	ClipSkip           int    `yaml:"clip_skip,omitempty" json:"clip_skip,omitempty"`                 // Skip every N frames
+	ClipModel          string `yaml:"clip_model,omitempty" json:"clip_model,omitempty"`               // Clip model to use
+	ClipSubFolder      string `yaml:"clip_subfolder,omitempty" json:"clip_subfolder,omitempty"`       // Subfolder to use for clip model
+	ControlNet         string `yaml:"control_net,omitempty" json:"control_net,omitempty"`
 }
 
 // @Description LLMConfig is a struct that holds the configuration that are generic for most of the LLM backends.
@@ -1280,7 +1834,11 @@ type LLMConfig struct {
 	TrimSpace       []string `yaml:"trimspace,omitempty" json:"trimspace,omitempty"`
 	TrimSuffix      []string `yaml:"trimsuffix,omitempty" json:"trimsuffix,omitempty"`
 
-	ContextSize          *int             `yaml:"context_size,omitempty" json:"context_size,omitempty"`
+	ContextSize *int `yaml:"context_size,omitempty" json:"context_size,omitempty"`
+	// ContextAutoSized is set when ContextSize was chosen from the GGUF
+	// metadata and the detected memory, not by the operator, the model editor
+	// or the global default. It is runtime state and is never written.
+	ContextAutoSized     bool             `yaml:"-" json:"-"`
 	NUMA                 bool             `yaml:"numa,omitempty" json:"numa,omitempty"`
 	LoraAdapter          string           `yaml:"lora_adapter,omitempty" json:"lora_adapter,omitempty"`
 	LoraBase             string           `yaml:"lora_base,omitempty" json:"lora_base,omitempty"`
@@ -1550,6 +2108,15 @@ func (cfg *ModelConfig) SetDefaults(opts ...ConfigLoaderOption) {
 		cfg.Debug = &trueV
 	}
 
+	// A context_size of 0 means "not set", the same as leaving the key out.
+	// Editors and templates write 0 as a placeholder; kept as an explicit value
+	// it would skip the GGUF-based sizing below and pin the window to the
+	// fallback. A negative value is a different request (full trained context)
+	// and is left alone for the GGUF hook to resolve.
+	if cfg.ContextSize != nil && *cfg.ContextSize == 0 {
+		cfg.ContextSize = nil
+	}
+
 	// If a context size was provided via LoadOptions, apply it before hooks so they
 	// don't override it with their own defaults.
 	if ctx != 0 && cfg.ContextSize == nil {
@@ -1578,7 +2145,20 @@ func (cfg *ModelConfig) SetDefaults(opts ...ConfigLoaderOption) {
 	cfg.syncKnownUsecasesFromString()
 }
 
+// backendNameRe matches a backend name with no special characters, except '-'
+// and '_'. Validate runs for every request, so it is compiled once.
+var backendNameRe = regexp.MustCompile(`^[a-zA-Z0-9-_]+$`)
+
 func (c *ModelConfig) Validate() (bool, error) {
+	for _, operation := range c.ThreeDOperations() {
+		for _, parameter := range operation.Parameters {
+			if parameter.Default != "" {
+				if err := parameter.Validate(parameter.Default); err != nil {
+					return false, fmt.Errorf("%s default: %w", operation.ID, err)
+				}
+			}
+		}
+	}
 	if c.Compression.Enabled {
 		if c.IsCloudProxyBackendPassthrough() {
 			return false, fmt.Errorf("compression: cloud-proxy passthrough is unsupported; configure proxy mode translate")
@@ -1623,6 +2203,13 @@ func (c *ModelConfig) Validate() (bool, error) {
 		return false, fmt.Errorf("a config with artifacts must declare exactly one %q target, found %d", modelartifacts.TargetModel, primaries)
 	}
 
+	if c.IsFailover() {
+		if err := c.validateFailover(); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
 	// An alias is a pure redirect: validate only its own shape here. Target
 	// existence and the no-chain rule need the full config set, so the loader
 	// (load-time) and the create/swap endpoints enforce those.
@@ -1636,7 +2223,14 @@ func (c *ModelConfig) Validate() (bool, error) {
 		if c.Backend != "" || c.Model != "" {
 			return false, fmt.Errorf("alias config %q must not set backend or parameters.model: an alias is a pure redirect", c.Name)
 		}
+		if err := c.validateProfileFields(); err != nil {
+			return false, err
+		}
 		return true, nil
+	}
+
+	if err := c.validateProfileFields(); err != nil {
+		return false, err
 	}
 
 	downloadedFileNames := []string{}
@@ -1657,9 +2251,7 @@ func (c *ModelConfig) Validate() (bool, error) {
 	}
 
 	if c.Backend != "" {
-		// a regex that checks that is a string name with no special characters, except '-' and '_'
-		re := regexp.MustCompile(`^[a-zA-Z0-9-_]+$`)
-		if !re.MatchString(c.Backend) {
+		if !backendNameRe.MatchString(c.Backend) {
 			return false, fmt.Errorf("invalid backend name: %s", c.Backend)
 		}
 	}
@@ -1680,12 +2272,8 @@ func (c *ModelConfig) Validate() (bool, error) {
 		}
 	}
 
-	// Cloud-proxy: at most one of api_key_env / api_key_file may be
-	// set. Both empty means no Authorization header (no-auth upstream
-	// or a development passthrough). The mode field accepts the empty
-	// string (defaults to passthrough), "passthrough", or "translate".
-	if c.Proxy.APIKeyEnv != "" && c.Proxy.APIKeyFile != "" {
-		return false, fmt.Errorf("proxy: api_key_env and api_key_file are mutually exclusive")
+	if err := c.Proxy.validateCredentialSources(); err != nil {
+		return false, err
 	}
 	switch c.Proxy.Mode {
 	case "", ProxyModePassthrough, ProxyModeTranslate:
@@ -1735,6 +2323,29 @@ func (c *ModelConfig) Validate() (bool, error) {
 	default:
 		return false, fmt.Errorf("router: unknown score_normalization %q (expected %q or %q)",
 			c.Router.ScoreNormalization, ScoreNormalizationRaw, ScoreNormalizationMean)
+	}
+
+	if c.Router.Classifier == "decisions" {
+		t := c.Router.ActivationThreshold
+		if math.IsNaN(t) || math.IsInf(t, 0) || t < 0 || t > 1 {
+			return false, fmt.Errorf("router.decisions activation_threshold must be finite and in [0,1]")
+		}
+		if c.Router.ClassifierModel == "" {
+			return false, fmt.Errorf("router.decisions requires classifier_model")
+		}
+		if len(c.Router.Policies) == 0 || len(c.Router.Policies) > 64 {
+			return false, fmt.Errorf("router.decisions requires 1 to 64 policies")
+		}
+		seen := map[string]bool{}
+		for _, p := range c.Router.Policies {
+			if strings.TrimSpace(p.Label) == "" || strings.TrimSpace(p.Description) == "" || seen[p.Label] {
+				return false, fmt.Errorf("router.decisions requires unique nonblank labels and descriptions")
+			}
+			seen[p.Label] = true
+		}
+		if c.Router.KNN != nil || c.Router.EmbeddingCache != nil {
+			return false, fmt.Errorf("router.decisions does not support knn or embedding_cache composition")
+		}
 	}
 	if c.Router.KNN != nil {
 		if err := c.Router.KNN.Validate(); err != nil {
@@ -1864,6 +2475,42 @@ func (c *ModelConfig) GetModelConfigFile() string {
 	return c.modelConfigFile
 }
 
+// validateProfileFields checks client_tools and the profile block. It runs for
+// aliases too, which otherwise skip validation: their profile is used.
+func (c *ModelConfig) validateProfileFields() error {
+	for key, value := range map[string]string{"client_tools": c.ClientTools, "profile.client_tools": c.Profile.ClientTools} {
+		switch value {
+		case "", ClientToolsDrop:
+		default:
+			return fmt.Errorf("%s: unknown value %q (allowed: %q)", key, value, ClientToolsDrop)
+		}
+	}
+	if c.VisionAlias != "" && !c.IsAlias() {
+		return fmt.Errorf("vision_alias is only valid on an alias config (model %q has no alias)", c.Name)
+	}
+	if c.Profile.IsZero() {
+		return nil
+	}
+	if !c.IsAlias() {
+		return fmt.Errorf("profile is only valid on an alias config (model %q has no alias)", c.Name)
+	}
+	if c.Profile.MCP.HasMCPServers() {
+		if _, _, err := c.Profile.MCP.MCPConfigFromYAML(); err != nil {
+			return fmt.Errorf("profile: invalid MCP configuration: %w", err)
+		}
+	}
+	if ec := c.Profile.EvidenceCheck; ec.Note != "" && !ec.Numbers {
+		return fmt.Errorf("profile.evidence_check.note has no effect without numbers: true")
+	}
+	if ec := c.Profile.EvidenceCheck; ec.SourcesLabel != "" && !ec.Sources {
+		return fmt.Errorf("profile.evidence_check.sources_label has no effect without sources: true")
+	}
+	if ec := c.Profile.EvidenceCheck; ec.URLsNote != "" && !ec.URLs {
+		return fmt.Errorf("profile.evidence_check.urls_note has no effect without urls: true")
+	}
+	return nil
+}
+
 // PersistedConfigRevision returns the revision stamped when this configuration
 // was loaded, or "" when it was never stamped (a config synthesized outside the
 // loader). Callers that need a revision for a request must prefer this over
@@ -1975,7 +2622,26 @@ const (
 	// Marks a model as wired for the Generate3D gRPC primitive
 	// (image-conditioned 3D asset generation — a binary glTF mesh with
 	// optional PBR material, e.g. trellis2cpp).
-	FLAG_3D ModelConfigUsecase = 0b100000000000000000000000
+	FLAG_3D           ModelConfigUsecase = 0b100000000000000000000000
+	FLAG_3D_ANIMATION ModelConfigUsecase = 1 << 24
+
+	// Marks a model as a decision model: it answers typed choice / noul /
+	// score questions over a state (served by POST /v1/systemone).
+	// Explicit only, like FLAG_SCORE: a decision model never generates
+	// text, so guessing chat or embeddings for it would surface it in
+	// pickers it cannot serve.
+	FLAG_DECISIONS ModelConfigUsecase = 1 << 25
+
+	// Marks a model as an image upscaler served by the UpscaleImage RPC.
+	FLAG_UPSCALE ModelConfigUsecase = 1 << 26
+
+	// Marks a model as a motion-capture backend (GEM-X pose streaming).
+	// Keep every usecase flag a distinct bit: the "Usecase flags" spec
+	// guards against two flags silently sharing one.
+	FLAG_MOTION ModelConfigUsecase = 1 << 27
+
+	// Marks a model as a time-series forecaster served by the Forecast RPC.
+	FLAG_FORECAST ModelConfigUsecase = 1 << 28
 
 	// Common Subsets
 	FLAG_LLM ModelConfigUsecase = FLAG_CHAT | FLAG_COMPLETION | FLAG_EDIT
@@ -1986,11 +2652,11 @@ const (
 // both text/language). A model is multimodal when its usecases span 2+ groups.
 var ModalityGroups = []ModelConfigUsecase{
 	FLAG_CHAT | FLAG_COMPLETION | FLAG_EDIT,                           // text/language
-	FLAG_VISION | FLAG_DETECTION,                                      // visual understanding
+	FLAG_VISION | FLAG_DETECTION | FLAG_MOTION,                        // visual understanding
 	FLAG_TRANSCRIPT | FLAG_REALTIME_AUDIO | FLAG_SOUND_CLASSIFICATION, // audio input — realtime_audio is any-to-any, so it counts here too
 	FLAG_TTS | FLAG_SOUND_GENERATION | FLAG_REALTIME_AUDIO,            // audio output — and here, so a lone realtime_audio flag still reads as multimodal
 	FLAG_AUDIO_TRANSFORM,                                              // audio in/out transforms
-	FLAG_IMAGE | FLAG_VIDEO | FLAG_3D,                                 // visual generation
+	FLAG_IMAGE | FLAG_VIDEO | FLAG_3D | FLAG_3D_ANIMATION,             // visual generation
 }
 
 // IsMultimodal returns true if the given usecases span two or more orthogonal
@@ -2038,6 +2704,11 @@ func GetAllModelConfigUsecases() map[string]ModelConfigUsecase {
 		"FLAG_DEPTH":                FLAG_DEPTH,
 		"FLAG_TOKEN_CLASSIFY":       FLAG_TOKEN_CLASSIFY,
 		"FLAG_3D":                   FLAG_3D,
+		"FLAG_3D_ANIMATION":         FLAG_3D_ANIMATION,
+		"FLAG_DECISIONS":            FLAG_DECISIONS,
+		"FLAG_UPSCALE":              FLAG_UPSCALE,
+		"FLAG_MOTION":               FLAG_MOTION,
+		"FLAG_FORECAST":             FLAG_FORECAST,
 	}
 }
 
@@ -2066,9 +2737,9 @@ func GetUsecasesFromYAML(input []string) *ModelConfigUsecase {
 //
 // Declared known_usecases are normally additive — the guessing heuristic
 // still adds whatever it can infer from backend/templates. The exceptions
-// are FLAG_SCORE and FLAG_TOKEN_CLASSIFY: when the operator declared
-// either, they reserved the model for an internal direct-decode primitive
-// (the router classifier, or the PII NER tier). Letting GuessUsecases
+// are FLAG_SCORE, FLAG_TOKEN_CLASSIFY, FLAG_DECISIONS and FLAG_UPSCALE: when the operator
+// declared any of them, they reserved the model for a direct-decode primitive
+// (the router classifier, the PII NER tier, or a decision head). Letting GuessUsecases
 // paint chat/completion/embeddings on top would surface it in pickers it
 // was deliberately kept out of. So a declared score or token_classify
 // list is authoritative; declare the generation usecases explicitly
@@ -2078,7 +2749,7 @@ func (c *ModelConfig) HasUsecases(u ModelConfigUsecase) bool {
 		if (u & *c.KnownUsecases) == u {
 			return true
 		}
-		if (*c.KnownUsecases & (FLAG_SCORE | FLAG_TOKEN_CLASSIFY)) != 0 {
+		if (*c.KnownUsecases & (FLAG_SCORE | FLAG_TOKEN_CLASSIFY | FLAG_DECISIONS | FLAG_UPSCALE)) != 0 {
 			return false
 		}
 	}
@@ -2089,12 +2760,22 @@ func (c *ModelConfig) HasUsecases(u ModelConfigUsecase) bool {
 // In its current state, this function should ideally check for properties of the config like templates, rather than the direct backend name checks for the lower half.
 // This avoids the maintenance burden of updating this list for each new backend - but unfortunately, that's the best option for some services currently.
 func (c *ModelConfig) GuessUsecases(u ModelConfigUsecase) bool {
+	// Upscaling requires a dedicated model declaration, not just an image backend.
+	if u&FLAG_UPSCALE != 0 {
+		return false
+	}
+	if u&FLAG_MOTION != 0 {
+		// Motion is declared by the backend registry, never inferred from templates.
+		if cap := GetBackendCapability(c.Backend); cap == nil || !slices.Contains(cap.PossibleUsecases, UsecaseMotion) {
+			return false
+		}
+	}
 	// Backends that are clearly not text-generation
 	nonTextGenBackends := []string{
 		"whisper", "piper", "kokoro",
 		"diffusers", "stablediffusion", "stablediffusion-ggml",
 		"rerankers", "silero-vad", "rfdetr", "insightface", "speaker-recognition",
-		"transformers-musicgen", "ace-step", "acestep-cpp",
+		"transformers-musicgen", "ace-step", "acestep-cpp", "timestral-cpp",
 	}
 
 	if (u & FLAG_CHAT) == FLAG_CHAT {
@@ -2203,11 +2884,21 @@ func (c *ModelConfig) GuessUsecases(u ModelConfigUsecase) bool {
 		}
 	}
 
+	if (u & FLAG_FORECAST) == FLAG_FORECAST {
+		forecastBackends := []string{"timestral-cpp"}
+		if !slices.Contains(forecastBackends, c.Backend) {
+			return false
+		}
+	}
+
 	if (u & FLAG_3D) == FLAG_3D {
 		threeDBackends := []string{"trellis2cpp"}
 		if !slices.Contains(threeDBackends, c.Backend) {
 			return false
 		}
+	}
+	if (u&FLAG_3D_ANIMATION) == FLAG_3D_ANIMATION && c.Backend != "kimodocpp" {
+		return false
 	}
 
 	if (u & FLAG_FACE_RECOGNITION) == FLAG_FACE_RECOGNITION {
@@ -2272,13 +2963,10 @@ func (c *ModelConfig) GuessUsecases(u ModelConfigUsecase) bool {
 	}
 
 	if (u & FLAG_REALTIME_AUDIO) == FLAG_REALTIME_AUDIO {
-		// Backends that own a single any-to-any loop and implement
-		// AudioToAudioStream — listed here so models without an explicit
-		// known_usecases still surface on the Talk page.
-		realtimeAudioBackends := []string{"liquid-audio"}
-		if !slices.Contains(realtimeAudioBackends, c.Backend) {
-			return false
-		}
+		// No heuristic: realtime_audio is a deliberate operator choice. A
+		// plain GGUF must not appear on the Talk page, so HasUsecases(
+		// FLAG_REALTIME_AUDIO) is true only when KnownUsecases declares it.
+		return false
 	}
 
 	if (u & FLAG_SCORE) == FLAG_SCORE {
@@ -2298,58 +2986,28 @@ func (c *ModelConfig) GuessUsecases(u ModelConfigUsecase) bool {
 		return false
 	}
 
+	if (u & FLAG_DECISIONS) == FLAG_DECISIONS {
+		// No heuristic: decisions intent is a deliberate operator choice
+		// (the model is a non-generative decision head), so
+		// HasUsecases(FLAG_DECISIONS) is true only when KnownUsecases
+		// declares it explicitly.
+		return false
+	}
+
 	return true
 }
 
-// BuildCogitoOptions generates cogito options from the model configuration
-// It accepts a context, MCP sessions, and optional callback functions for status, reasoning, tool calls, and tool results
-func (c *ModelConfig) BuildCogitoOptions() []cogito.Option {
-	cogitoOpts := []cogito.Option{
-		cogito.WithIterations(3),  // default to 3 iterations
-		cogito.WithMaxAttempts(3), // default to 3 attempts
-		cogito.WithForceReasoning(),
+// warnRemovedAgentOptions tells the operator that the file sets agent options
+// the chats loop does not have. They have no effect.
+func (c *ModelConfig) warnRemovedAgentOptions() {
+	if removed := c.Agent.RemovedOptions(); len(removed) > 0 {
+		xlog.Warn("Deprecated agent options are ignored: the chats loop has no planning, plan re-evaluation, loop detection or reasoning switch",
+			"model", c.Name, "file", c.modelConfigFile, "options", strings.Join(removed, ", "))
 	}
+}
 
-	// Apply agent configuration options
-	if c.Agent.EnableReasoning {
-		cogitoOpts = append(cogitoOpts, cogito.WithForceReasoning())
-	}
-
-	if c.Agent.EnablePlanning {
-		cogitoOpts = append(cogitoOpts, cogito.EnableAutoPlan)
-	}
-
-	if c.Agent.EnableMCPPrompts {
-		cogitoOpts = append(cogitoOpts, cogito.EnableMCPPrompts)
-	}
-
-	if c.Agent.EnablePlanReEvaluator {
-		cogitoOpts = append(cogitoOpts, cogito.EnableAutoPlanReEvaluator)
-	}
-
-	if c.Agent.MaxIterations != 0 {
-		cogitoOpts = append(cogitoOpts, cogito.WithIterations(c.Agent.MaxIterations))
-	}
-
-	if c.Agent.MaxAttempts != 0 {
-		cogitoOpts = append(cogitoOpts, cogito.WithMaxAttempts(c.Agent.MaxAttempts))
-	}
-
-	if c.Agent.DisableSinkState {
-		cogitoOpts = append(cogitoOpts, cogito.DisableSinkState)
-	}
-
-	if c.Agent.LoopDetection != 0 {
-		cogitoOpts = append(cogitoOpts, cogito.WithLoopDetection(c.Agent.LoopDetection))
-	}
-
-	if c.Agent.MaxAdjustmentAttempts != 0 {
-		cogitoOpts = append(cogitoOpts, cogito.WithMaxAdjustmentAttempts(c.Agent.MaxAdjustmentAttempts))
-	}
-
-	if c.Agent.ForceReasoningTool {
-		cogitoOpts = append(cogitoOpts, cogito.WithForceReasoningTool())
-	}
-
-	return cogitoOpts
+// BatchIsManaged reports whether the physical batch is a LocalAI default
+// (unset, or written by the hardware heuristics) rather than a user value.
+func (c *ModelConfig) BatchIsManaged() bool {
+	return c.Batch == 0 || c.batchFromHardware
 }

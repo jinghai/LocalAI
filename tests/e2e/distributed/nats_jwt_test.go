@@ -26,8 +26,9 @@ var _ = Describe("NATS JWT Auth", Label("Distributed", "NatsJWT"), func() {
 	})
 
 	It("allows backend subscribe on the node prefix", func() {
-		wild := nodeSubjectPrefix(infra.NodeID) + ".>"
-		sub, err := infra.NC.Subscribe(wild, func(_ []byte) {})
+		// The client refuses a `>` filter, so probe the prefix grant with a
+		// concrete subject under it rather than the wildcard itself.
+		sub, err := infra.NC.Subscribe(messaging.SubjectNodeBackendInstall(infra.NodeID), func(_ []byte) {})
 		Expect(err).ToNot(HaveOccurred())
 		defer func() { _ = sub.Unsubscribe() }()
 		Expect(infra.NC.Conn().FlushTimeout(2 * time.Second)).To(Succeed())
@@ -60,7 +61,7 @@ var _ = Describe("NATS JWT Auth", Label("Distributed", "NatsJWT"), func() {
 
 		claims, err := natsauth.DecodeUserClaims(token)
 		Expect(err).ToNot(HaveOccurred())
-		Expect(claims.Permissions.Sub.Allow).To(ContainElement("agent.execute"))
+		Expect(claims.Permissions.Sub.Allow).To(ContainElement("mcp.tools.execute"))
 		for _, subj := range claims.Permissions.Sub.Allow {
 			Expect(subj).NotTo(ContainSubstring("backend.install"))
 		}
@@ -89,9 +90,6 @@ var _ = Describe("NATS JWT Auth", Label("Distributed", "NatsJWT"), func() {
 
 		_, err = nc.QueueSubscribeReply(messaging.SubjectMCPDiscovery, messaging.QueueAgentWorkers, func([]byte, func([]byte)) {})
 		Expect(err).ToNot(HaveOccurred(), "agent JWT must allow %s", messaging.SubjectMCPDiscovery)
-
-		_, err = nc.QueueSubscribe(messaging.SubjectMCPCIJobsNew, messaging.QueueWorkers, func([]byte) {})
-		Expect(err).ToNot(HaveOccurred(), "agent JWT must allow %s (MCP CI jobs)", messaging.SubjectMCPCIJobsNew)
 
 		_, err = nc.Subscribe(messaging.SubjectNodeBackendStop(nodeID), func([]byte) {})
 		Expect(err).ToNot(HaveOccurred(), "agent JWT must allow %s (MCP session cleanup)", messaging.SubjectNodeBackendStop(nodeID))

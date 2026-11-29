@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -19,18 +20,24 @@ import (
 	"github.com/mudler/LocalAI/core/http/endpoints/openai/types"
 	"github.com/mudler/LocalAI/core/http/middleware"
 	"github.com/mudler/LocalAI/core/schema"
+	"github.com/mudler/LocalAI/core/services/failover"
 	"github.com/mudler/LocalAI/core/services/routing/router"
 	"github.com/mudler/LocalAI/core/services/voiceprofile"
+	"github.com/mudler/LocalAI/core/services/voicerecognition"
 	"github.com/mudler/LocalAI/core/templates"
 	"github.com/mudler/LocalAI/pkg/functions"
 	"github.com/mudler/LocalAI/pkg/grpc/proto"
 	model "github.com/mudler/LocalAI/pkg/model"
 	"github.com/mudler/xlog"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var (
-	_ Model = new(wrappedModel)
-	_ Model = new(transcriptOnlyModel)
+	_ Model     = new(wrappedModel)
+	_ Model     = new(transcriptOnlyModel)
+	_ Model     = new(anyToAnyModel)
+	_ s2sOpener = new(anyToAnyModel)
 )
 
 // wrappedModel represent a model which does not support Any-to-Any operations
@@ -84,19 +91,43 @@ type wrappedModel struct {
 	routerStore     router.DecisionStore
 	routerSessionID string
 	routerUserID    string
+
+	// voiceRegistry names live speakers from registered voices; nil disables it.
+	voiceRegistry voicerecognition.Registry
+
+	stageRouter
+	// tuneLLM applies the pipeline's LLM overrides (reasoning effort,
+	// disable_thinking) to a chain target loaded per call.
+	tuneLLM func(cfg *config.ModelConfig)
 }
 
-// anyToAnyModel represent a model which supports Any-to-Any operations
-// We have to wrap this out as well because we want to load two models one for VAD and one for the actual model.
-// In the future there could be models that accept continous audio input only so this design will be useful for that
+// anyToAnyModel is a realtime model that serves the whole speech loop itself
+// through the backend's AudioToAudioStream RPC (pipeline.any_to_any). Audio in,
+// audio, transcripts and tool calls out, on one duplex stream the session opens
+// once (see realtime_s2s.go).
+//
+// The chained-pipeline operations (Predict, TTS, classifier mode) do not exist
+// here and return errS2SOnly. VAD and Transcribe delegate to the optional
+// pipeline.vad model and to pipeline.transcription (the S2S model itself by
+// default): the model's own stream returns the output transcript, but the
+// transcript of the user's speech is a separate ASR call on a second slot.
 type anyToAnyModel struct {
+	// LLMConfig is the speech-to-speech model.
 	LLMConfig *config.ModelConfig
-	VADConfig *config.ModelConfig
+	// VADConfig is nil when no pipeline.vad is configured: the session then
+	// has no server VAD and the client commits turns itself.
+	VADConfig           *config.ModelConfig
+	TranscriptionConfig *config.ModelConfig
 
 	appConfig   *config.ApplicationConfig
 	modelLoader *model.ModelLoader
 	confLoader  *config.ModelConfigLoader
+
+	stageRouter
 }
+
+// errS2SOnly marks an operation that a speech-to-speech model does not have.
+var errS2SOnly = errors.New("not available for speech-to-speech models")
 
 type transcriptOnlyModel struct {
 	TranscriptionConfig  *config.ModelConfig
@@ -106,18 +137,41 @@ type transcriptOnlyModel struct {
 	appConfig   *config.ApplicationConfig
 	modelLoader *model.ModelLoader
 	confLoader  *config.ModelConfigLoader
+
+	// voiceRegistry names live speakers from registered voices; nil disables it.
+	voiceRegistry voicerecognition.Registry
+
+	stageRouter
 }
 
 func (m *transcriptOnlyModel) VAD(ctx context.Context, request *schema.VADRequest) (*schema.VADResponse, error) {
-	return backend.VAD(request, ctx, m.modelLoader, m.appConfig, *m.VADConfig)
+	var res *schema.VADResponse
+	err := m.stageCall(ctx, config.PipelineStageVAD, m.VADConfig, func(cfg *config.ModelConfig, _ func()) error {
+		var err error
+		res, err = backend.VAD(request, ctx, m.modelLoader, m.appConfig, *cfg)
+		return err
+	})
+	return res, err
 }
 
 func (m *transcriptOnlyModel) Transcribe(ctx context.Context, audio, language string, translate bool, diarize bool, prompt string) (*schema.TranscriptionResult, error) {
-	return backend.ModelTranscription(ctx, audio, language, translate, diarize, prompt, m.modelLoader, *m.TranscriptionConfig, m.appConfig)
+	var res *schema.TranscriptionResult
+	err := m.stageCall(ctx, config.PipelineStageTranscription, m.TranscriptionConfig, func(cfg *config.ModelConfig, _ func()) error {
+		var err error
+		res, err = backend.ModelTranscription(ctx, audio, language, translate, diarize, prompt, m.modelLoader, *cfg, m.appConfig)
+		return err
+	})
+	return res, err
 }
 
 func (m *transcriptOnlyModel) SoundDetection(ctx context.Context, audio string, topK int, threshold float32) (*schema.SoundClassificationResult, error) {
-	return modelSoundDetection(ctx, m.modelLoader, m.appConfig, m.SoundDetectionConfig, audio, topK, threshold)
+	var res *schema.SoundClassificationResult
+	err := m.stageCall(ctx, config.PipelineStageSoundDetection, m.SoundDetectionConfig, func(cfg *config.ModelConfig, _ func()) error {
+		var err error
+		res, err = modelSoundDetection(ctx, m.modelLoader, m.appConfig, cfg, audio, topK, threshold)
+		return err
+	})
+	return res, err
 }
 
 func (m *transcriptOnlyModel) Predict(ctx context.Context, messages schema.Messages, images, videos, audios []string, tokenCallback func(string, backend.TokenUsage) bool, tools []types.ToolUnion, toolChoice *types.ToolChoiceUnion, logprobs *int, topLogprobs *int, logitBias map[string]float64) (func() (backend.LLMResponse, error), error) {
@@ -144,11 +198,27 @@ func (m *transcriptOnlyModel) TTSStream(ctx context.Context, text, voice, langua
 }
 
 func (m *transcriptOnlyModel) TranscribeStream(ctx context.Context, audio, language string, translate, diarize bool, prompt string, onDelta func(text string)) (*schema.TranscriptionResult, error) {
-	return transcribeStream(ctx, m.modelLoader, *m.TranscriptionConfig, m.appConfig, audio, language, translate, diarize, prompt, onDelta)
+	var res *schema.TranscriptionResult
+	err := m.stageCall(ctx, config.PipelineStageTranscription, m.TranscriptionConfig, func(cfg *config.ModelConfig, commit func()) error {
+		var err error
+		res, err = transcribeStream(ctx, m.modelLoader, *cfg, m.appConfig, audio, language, translate, diarize, prompt, func(s string) {
+			commit()
+			onDelta(s)
+		})
+		return err
+	})
+	return res, err
 }
 
 func (m *transcriptOnlyModel) TranscribeLive(ctx context.Context, language string, onEvent func(backend.LiveTranscriptionEvent)) (backend.LiveTranscriptionSession, error) {
-	return backend.ModelTranscriptionLive(ctx, language, m.modelLoader, *m.TranscriptionConfig, m.appConfig, onEvent)
+	var live backend.LiveTranscriptionSession
+	// Only opening the live session can move to the next target.
+	err := m.stageCall(ctx, config.PipelineStageTranscription, m.TranscriptionConfig, func(cfg *config.ModelConfig, _ func()) error {
+		var err error
+		live, err = backend.ModelTranscriptionLive(ctx, language, m.modelLoader, *cfg, m.appConfig, onEvent, liveVoiceOptions(ctx, m.voiceRegistry, cfg)...)
+		return err
+	})
+	return live, err
 }
 
 func (m *transcriptOnlyModel) PredictConfig() *config.ModelConfig {
@@ -156,24 +226,138 @@ func (m *transcriptOnlyModel) PredictConfig() *config.ModelConfig {
 }
 
 func (m *transcriptOnlyModel) Warmup(ctx context.Context) error {
-	_, err := backend.PreloadStages(ctx, m.modelLoader, m.appConfig, []backend.PreloadStage{
-		{Role: "vad", Cfg: m.VADConfig},
-		{Role: "transcription", Cfg: m.TranscriptionConfig},
-		{Role: "sound_detection", Cfg: m.SoundDetectionConfig},
+	return m.warmStages(ctx, m.modelLoader, m.appConfig, []backend.PreloadStage{
+		{Role: config.PipelineStageVAD, Cfg: m.VADConfig},
+		{Role: config.PipelineStageTranscription, Cfg: m.TranscriptionConfig},
+		{Role: config.PipelineStageSoundDetection, Cfg: m.SoundDetectionConfig},
 	})
-	return err
+}
+
+func (m *anyToAnyModel) VAD(ctx context.Context, request *schema.VADRequest) (*schema.VADResponse, error) {
+	if m.VADConfig == nil {
+		return nil, status.Error(codes.Unimplemented, "no VAD model is configured (pipeline.vad)")
+	}
+	var res *schema.VADResponse
+	err := m.stageCall(ctx, config.PipelineStageVAD, m.VADConfig, func(cfg *config.ModelConfig, _ func()) error {
+		var err error
+		res, err = backend.VAD(request, ctx, m.modelLoader, m.appConfig, *cfg)
+		return err
+	})
+	return res, err
+}
+
+func (m *anyToAnyModel) Transcribe(ctx context.Context, audio, language string, translate bool, diarize bool, prompt string) (*schema.TranscriptionResult, error) {
+	var res *schema.TranscriptionResult
+	err := m.stageCall(ctx, config.PipelineStageTranscription, m.TranscriptionConfig, func(cfg *config.ModelConfig, _ func()) error {
+		var err error
+		res, err = backend.ModelTranscription(ctx, audio, language, translate, diarize, prompt, m.modelLoader, *cfg, m.appConfig)
+		return err
+	})
+	return res, err
+}
+
+func (m *anyToAnyModel) TranscribeStream(ctx context.Context, audio, language string, translate, diarize bool, prompt string, onDelta func(text string)) (*schema.TranscriptionResult, error) {
+	var res *schema.TranscriptionResult
+	err := m.stageCall(ctx, config.PipelineStageTranscription, m.TranscriptionConfig, func(cfg *config.ModelConfig, commit func()) error {
+		var err error
+		res, err = transcribeStream(ctx, m.modelLoader, *cfg, m.appConfig, audio, language, translate, diarize, prompt, func(s string) {
+			commit()
+			onDelta(s)
+		})
+		return err
+	})
+	return res, err
+}
+
+// TranscribeLive is what semantic_vad needs; a speech-to-speech session does
+// not offer that turn-detection mode.
+func (m *anyToAnyModel) TranscribeLive(context.Context, string, func(backend.LiveTranscriptionEvent)) (backend.LiveTranscriptionSession, error) {
+	return nil, fmt.Errorf("live transcription: %w", errS2SOnly)
+}
+
+func (m *anyToAnyModel) SoundDetection(context.Context, string, int, float32) (*schema.SoundClassificationResult, error) {
+	return nil, fmt.Errorf("sound detection: %w", errS2SOnly)
+}
+
+func (m *anyToAnyModel) Predict(context.Context, schema.Messages, []string, []string, []string, func(string, backend.TokenUsage) bool, []types.ToolUnion, *types.ToolChoiceUnion, *int, *int, map[string]float64) (func() (backend.LLMResponse, error), error) {
+	return nil, fmt.Errorf("predict: %w", errS2SOnly)
+}
+
+func (m *anyToAnyModel) TTS(context.Context, string, string, string) (string, *proto.Result, error) {
+	return "", nil, fmt.Errorf("tts: %w", errS2SOnly)
+}
+
+func (m *anyToAnyModel) TTSStream(context.Context, string, string, string, func(pcm []byte, sampleRate int) error) error {
+	return fmt.Errorf("tts: %w", errS2SOnly)
+}
+
+func (m *anyToAnyModel) ClassifyTurn(context.Context, schema.Messages, []types.ClassifierOption, string) ([]router.LabelScore, error) {
+	return nil, fmt.Errorf("classifier mode: %w", errS2SOnly)
+}
+
+func (m *anyToAnyModel) FillToolArguments(context.Context, schema.Messages, []types.ClassifierOption, string, *types.ClassifierOption) (string, map[string]string, error) {
+	return "", nil, fmt.Errorf("classifier mode: %w", errS2SOnly)
+}
+
+func (m *anyToAnyModel) PrewarmClassifier(context.Context, []types.ClassifierOption, string) {}
+
+func (m *anyToAnyModel) PredictConfig() *config.ModelConfig { return m.LLMConfig }
+
+// Warmup loads the S2S model and, when they are other models, the VAD and
+// transcription models. The transcription stage defaults to the S2S model
+// itself, so it is skipped then to avoid loading one model twice at once.
+func (m *anyToAnyModel) Warmup(ctx context.Context) error {
+	stages := []backend.PreloadStage{
+		{Role: config.PipelineStageLLM, Cfg: m.LLMConfig},
+		{Role: config.PipelineStageVAD, Cfg: m.VADConfig},
+	}
+	if m.TranscriptionConfig != nil && m.TranscriptionConfig.Name != m.LLMConfig.Name {
+		stages = append(stages, backend.PreloadStage{Role: config.PipelineStageTranscription, Cfg: m.TranscriptionConfig})
+	}
+	return m.warmStages(ctx, m.modelLoader, m.appConfig, stages)
+}
+
+// OpenS2S opens the duplex stream to the backend. ctx bounds the stream's
+// lifetime: cancelling it ends the stream.
+func (m *anyToAnyModel) OpenS2S(ctx context.Context) (S2SStream, error) {
+	stream, err := backend.ModelAudioToAudioStream(ctx, m.modelLoader, m.appConfig, *m.LLMConfig)
+	if err != nil {
+		return nil, err
+	}
+	return stream, nil
 }
 
 func (m *wrappedModel) VAD(ctx context.Context, request *schema.VADRequest) (*schema.VADResponse, error) {
-	return backend.VAD(request, ctx, m.modelLoader, m.appConfig, *m.VADConfig)
+	if m.VADConfig == nil {
+		return nil, status.Error(codes.Unimplemented, "no VAD model is configured (pipeline.vad)")
+	}
+	var res *schema.VADResponse
+	err := m.stageCall(ctx, config.PipelineStageVAD, m.VADConfig, func(cfg *config.ModelConfig, _ func()) error {
+		var err error
+		res, err = backend.VAD(request, ctx, m.modelLoader, m.appConfig, *cfg)
+		return err
+	})
+	return res, err
 }
 
 func (m *wrappedModel) Transcribe(ctx context.Context, audio, language string, translate bool, diarize bool, prompt string) (*schema.TranscriptionResult, error) {
-	return backend.ModelTranscription(ctx, audio, language, translate, diarize, prompt, m.modelLoader, *m.TranscriptionConfig, m.appConfig)
+	var res *schema.TranscriptionResult
+	err := m.stageCall(ctx, config.PipelineStageTranscription, m.TranscriptionConfig, func(cfg *config.ModelConfig, _ func()) error {
+		var err error
+		res, err = backend.ModelTranscription(ctx, audio, language, translate, diarize, prompt, m.modelLoader, *cfg, m.appConfig)
+		return err
+	})
+	return res, err
 }
 
 func (m *wrappedModel) SoundDetection(ctx context.Context, audio string, topK int, threshold float32) (*schema.SoundClassificationResult, error) {
-	return modelSoundDetection(ctx, m.modelLoader, m.appConfig, m.SoundDetectionConfig, audio, topK, threshold)
+	var res *schema.SoundClassificationResult
+	err := m.stageCall(ctx, config.PipelineStageSoundDetection, m.SoundDetectionConfig, func(cfg *config.ModelConfig, _ func()) error {
+		var err error
+		res, err = modelSoundDetection(ctx, m.modelLoader, m.appConfig, cfg, audio, topK, threshold)
+		return err
+	})
+	return res, err
 }
 
 func (m *wrappedModel) Predict(ctx context.Context, messages schema.Messages, images, videos, audios []string, tokenCallback func(string, backend.TokenUsage) bool, tools []types.ToolUnion, toolChoice *types.ToolChoiceUnion, logprobs *int, topLogprobs *int, logitBias map[string]float64) (func() (backend.LLMResponse, error), error) {
@@ -181,11 +365,22 @@ func (m *wrappedModel) Predict(ctx context.Context, messages schema.Messages, im
 		Messages: messages,
 	}
 
+	toolsJSON, toolChoiceJSON := realtimeToolsJSON(tools, toolChoice)
+
+	// infer renders the prompt for cfg and starts inference on it. Everything
+	// that reads the LLM config lives here, so a chain stage can run it again
+	// against the next target.
+	infer := func(cfg *config.ModelConfig, cb func(string, backend.TokenUsage) bool) (func() (backend.LLMResponse, error), error) {
+		predInput := m.renderPredictPrompt(input, cfg, tools, toolChoice)
+		return backend.ModelInference(ctx, predInput, messages, images, videos, audios, m.modelLoader, cfg, m.confLoader, m.appConfig, cb, toolsJSON, toolChoiceJSON, logprobs, topLogprobs, logitBias, nil)
+	}
+
 	// Per-turn routing: when the session's LLMConfig is a router, swap
 	// to the candidate the classifier picks for this turn's prompt.
 	// LLMConfig itself is held by value (we never mutate it) — turnCfg
 	// is the config we dispatch against.
 	turnCfg := m.LLMConfig
+	routed := false
 	if m.LLMConfig.HasRouter() && m.routerDeps != nil {
 		chosen, err := m.routeTurn(ctx, &input)
 		if err != nil {
@@ -193,9 +388,47 @@ func (m *wrappedModel) Predict(ctx context.Context, messages schema.Messages, im
 				"router_model", m.LLMConfig.Name, "error", err)
 		} else if chosen != nil {
 			turnCfg = chosen
+			routed = true
 		}
 	}
 
+	// A routed turn dispatches to the router's pick: chains as router
+	// candidates are not resolved here.
+	if routed || !m.isChainStage(config.PipelineStageLLM) {
+		return infer(turnCfg, tokenCallback)
+	}
+
+	return func() (backend.LLMResponse, error) {
+		var resp backend.LLMResponse
+		err := m.stageCall(ctx, config.PipelineStageLLM, turnCfg, func(cfg *config.ModelConfig, commit func()) error {
+			if m.tuneLLM != nil {
+				m.tuneLLM(cfg)
+			}
+			// Without a callback nothing reaches the client before the
+			// reply is complete, so every failure can still be retried.
+			var cb func(string, backend.TokenUsage) bool
+			if tokenCallback != nil {
+				cb = func(s string, u backend.TokenUsage) bool {
+					commit()
+					return tokenCallback(s, u)
+				}
+			}
+			predict, err := infer(cfg, cb)
+			if err != nil {
+				return err
+			}
+			resp, err = predict()
+			return err
+		})
+		return resp, err
+	}, nil
+}
+
+// renderPredictPrompt templates the turn's prompt for cfg. It also applies
+// the turn's tool choice and function-calling grammar to cfg, which the
+// backend reads when inference starts. The prompt is empty for models that
+// use the tokenizer's template.
+func (m *wrappedModel) renderPredictPrompt(input schema.OpenAIRequest, turnCfg *config.ModelConfig, tools []types.ToolUnion, toolChoice *types.ToolChoiceUnion) string {
 	// Surface the resolved reasoning effort to the Go-side template path too
 	// (jinja models get it via backend metadata in gRPCPredictOpts; Go-templated
 	// models like gpt-oss read it from the template's .ReasoningEffort).
@@ -293,8 +526,8 @@ func (m *wrappedModel) Predict(ctx context.Context, messages schema.Messages, im
 		}
 
 		// Generate grammar from function definitions
-		jsStruct := functions.Functions(funcs).ToJSONStructure(turnCfg.FunctionsConfig.FunctionNameKey, turnCfg.FunctionsConfig.FunctionNameKey)
-		g, err := jsStruct.Grammar(turnCfg.FunctionsConfig.GrammarOptions()...)
+		jsStruct := turnCfg.FunctionsConfig.ToJSONStructure(functions.Functions(funcs))
+		g, err := turnCfg.SchemaGrammar(jsStruct)
 		if err == nil {
 			turnCfg.Grammar = g
 			xlog.Debug("Generated grammar for function calling", "grammar", g)
@@ -303,6 +536,12 @@ func (m *wrappedModel) Predict(ctx context.Context, messages schema.Messages, im
 		}
 	}
 
+	return predInput
+}
+
+// realtimeToolsJSON serializes the turn's tools and tool choice the way the
+// backends expect them. Neither depends on the LLM config.
+func realtimeToolsJSON(tools []types.ToolUnion, toolChoice *types.ToolChoiceUnion) (string, string) {
 	var toolsJSON string
 	if len(tools) > 0 {
 		// Convert tools to OpenAI Chat Completions format (nested)
@@ -348,7 +587,7 @@ func (m *wrappedModel) Predict(ctx context.Context, messages schema.Messages, im
 		toolChoiceJSON = string(b)
 	}
 
-	return backend.ModelInference(ctx, predInput, messages, images, videos, audios, m.modelLoader, turnCfg, m.confLoader, m.appConfig, tokenCallback, toolsJSON, toolChoiceJSON, logprobs, topLogprobs, logitBias, nil)
+	return toolsJSON, toolChoiceJSON
 }
 
 // routeTurn classifies this turn's prompt against the session's router
@@ -395,7 +634,16 @@ func newRealtimeDecisionID() string {
 }
 
 func (m *wrappedModel) TTS(ctx context.Context, text, voice, language string) (string, *proto.Result, error) {
-	return backend.ModelTTS(ctx, text, voice, language, "", maps.Clone(m.ttsParams), m.modelLoader, m.appConfig, *m.TTSConfig)
+	var (
+		out string
+		res *proto.Result
+	)
+	err := m.stageCall(ctx, config.PipelineStageTTS, m.TTSConfig, func(cfg *config.ModelConfig, _ func()) error {
+		var err error
+		out, res, err = backend.ModelTTS(ctx, text, voice, language, "", maps.Clone(m.ttsParams), m.modelLoader, m.appConfig, *cfg)
+		return err
+	})
+	return out, res, err
 }
 
 func (m *wrappedModel) setTTSParams(params map[string]string) {
@@ -403,10 +651,33 @@ func (m *wrappedModel) setTTSParams(params map[string]string) {
 }
 
 func (m *wrappedModel) TTSStream(ctx context.Context, text, voice, language string, onAudio func(pcm []byte, sampleRate int) error) error {
-	return ttsStream(ctx, m.modelLoader, m.appConfig, *m.TTSConfig, text, voice, language, maps.Clone(m.ttsParams), onAudio)
+	return m.stageCall(ctx, config.PipelineStageTTS, m.TTSConfig, func(cfg *config.ModelConfig, commit func()) error {
+		if !ttsBackendSupportsStreaming(cfg.Backend) {
+			return status.Error(codes.Unimplemented, "TTS backend does not support streaming audio")
+		}
+		// Audio that reached the client cannot be taken back, so the first
+		// chunk ends the retries.
+		return ttsStream(ctx, m.modelLoader, m.appConfig, *cfg, text, voice, language, maps.Clone(m.ttsParams), func(pcm []byte, sr int) error {
+			commit()
+			return onAudio(pcm, sr)
+		})
+	})
 }
 
-func resolveRealtimeVoice(ctx context.Context, configuredVoice string, ttsConfig *config.ModelConfig, profiles *voiceprofile.Store) (string, map[string]string, func(), error) {
+// resolveClientRealtimeVoice resolves a voice that a client chose in
+// session.update. The TTS backends that clone from a reference clip take a
+// voice value as a file name, so a user who is not an administrator may not
+// pass a path. A voice of the model configuration is the operator's choice and
+// goes through resolveRealtimeVoice directly. Administrators and servers
+// without accounts are unchanged.
+func resolveClientRealtimeVoice(ctx context.Context, voice string, ttsConfig *config.ModelConfig, profiles *voiceprofile.Store, viewer voiceprofile.Viewer) (string, map[string]string, func(), error) {
+	if !voiceprofile.IsReference(voice) && !viewer.Admin && voiceprofile.UnsafeVoice(voice) {
+		return "", nil, nil, fmt.Errorf("voice must be a voice profile or a voice of the model, not a path")
+	}
+	return resolveRealtimeVoice(ctx, voice, ttsConfig, profiles, viewer)
+}
+
+func resolveRealtimeVoice(ctx context.Context, configuredVoice string, ttsConfig *config.ModelConfig, profiles *voiceprofile.Store, viewer voiceprofile.Viewer) (string, map[string]string, func(), error) {
 	if !voiceprofile.IsReference(configuredVoice) {
 		return configuredVoice, nil, func() {}, nil
 	}
@@ -420,7 +691,7 @@ func resolveRealtimeVoice(ctx context.Context, configuredVoice string, ttsConfig
 	if profiles == nil {
 		return "", nil, nil, fmt.Errorf("voice profile store is unavailable")
 	}
-	profile, referencePath, release, err := profiles.LeaseAudio(ctx, profileID)
+	profile, referencePath, release, err := profiles.LeaseAudioFor(ctx, viewer, profileID)
 	if err != nil {
 		if errors.Is(err, voiceprofile.ErrNotFound) {
 			return "", nil, nil, fmt.Errorf("voice profile not found: %w", err)
@@ -431,11 +702,28 @@ func resolveRealtimeVoice(ctx context.Context, configuredVoice string, ttsConfig
 }
 
 func (m *wrappedModel) TranscribeStream(ctx context.Context, audio, language string, translate, diarize bool, prompt string, onDelta func(text string)) (*schema.TranscriptionResult, error) {
-	return transcribeStream(ctx, m.modelLoader, *m.TranscriptionConfig, m.appConfig, audio, language, translate, diarize, prompt, onDelta)
+	var res *schema.TranscriptionResult
+	err := m.stageCall(ctx, config.PipelineStageTranscription, m.TranscriptionConfig, func(cfg *config.ModelConfig, commit func()) error {
+		var err error
+		res, err = transcribeStream(ctx, m.modelLoader, *cfg, m.appConfig, audio, language, translate, diarize, prompt, func(s string) {
+			commit()
+			onDelta(s)
+		})
+		return err
+	})
+	return res, err
 }
 
 func (m *wrappedModel) TranscribeLive(ctx context.Context, language string, onEvent func(backend.LiveTranscriptionEvent)) (backend.LiveTranscriptionSession, error) {
-	return backend.ModelTranscriptionLive(ctx, language, m.modelLoader, *m.TranscriptionConfig, m.appConfig, onEvent)
+	var live backend.LiveTranscriptionSession
+	// Only opening the live session can move to the next target: once it is
+	// open, events flow to the client for the rest of the utterance.
+	err := m.stageCall(ctx, config.PipelineStageTranscription, m.TranscriptionConfig, func(cfg *config.ModelConfig, _ func()) error {
+		var err error
+		live, err = backend.ModelTranscriptionLive(ctx, language, m.modelLoader, *cfg, m.appConfig, onEvent, liveVoiceOptions(ctx, m.voiceRegistry, cfg)...)
+		return err
+	})
+	return live, err
 }
 
 func (m *wrappedModel) PredictConfig() *config.ModelConfig {
@@ -643,7 +931,7 @@ func (m *wrappedModel) FillToolArguments(ctx context.Context, messages schema.Me
 	if err != nil {
 		return "", nil, err
 	}
-	prompt, err := classifier.SlotFillPrompt(classifierProbe(messages), chosen.ID, slots[0].Name)
+	prompt, err := classifier.SlotFillPrompt(ctx, classifierProbe(messages), chosen.ID, slots[0].Name)
 	if err != nil {
 		return "", nil, err
 	}
@@ -683,18 +971,17 @@ func (m *wrappedModel) FillToolArguments(ctx context.Context, messages schema.Me
 
 func (m *wrappedModel) Warmup(ctx context.Context) error {
 	stages := []backend.PreloadStage{
-		{Role: "vad", Cfg: m.VADConfig},
-		{Role: "transcription", Cfg: m.TranscriptionConfig},
-		{Role: "llm", Cfg: m.LLMConfig},
-		{Role: "tts", Cfg: m.TTSConfig},
-		{Role: "sound_detection", Cfg: m.SoundDetectionConfig},
+		{Role: config.PipelineStageVAD, Cfg: m.VADConfig},
+		{Role: config.PipelineStageTranscription, Cfg: m.TranscriptionConfig},
+		{Role: config.PipelineStageLLM, Cfg: m.LLMConfig},
+		{Role: config.PipelineStageTTS, Cfg: m.TTSConfig},
+		{Role: config.PipelineStageSoundDetection, Cfg: m.SoundDetectionConfig},
 	}
 	// The scoring model is a separate stage only when it isn't the LLM.
 	if m.ScoreConfig != nil && m.ScoreConfig != m.LLMConfig {
 		stages = append(stages, backend.PreloadStage{Role: "classifier", Cfg: m.ScoreConfig})
 	}
-	_, err := backend.PreloadStages(ctx, m.modelLoader, m.appConfig, stages)
-	return err
+	return m.warmStages(ctx, m.modelLoader, m.appConfig, stages)
 }
 
 // wavStreamHeaderBytes is the size of the WAV header that backend.ModelTTSStream
@@ -787,8 +1074,12 @@ func loadSoundDetectionConfig(pipeline *config.Pipeline, cl *config.ModelConfigL
 	return cfg, nil
 }
 
-func newTranscriptionOnlyModel(pipeline *config.Pipeline, cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig *config.ApplicationConfig) (Model, *config.ModelConfig, error) {
+func newTranscriptionOnlyModel(pipeline *config.Pipeline, cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig *config.ApplicationConfig, fm *failover.Manager) (Model, *config.ModelConfig, error) {
+	sr := newStageRouter(fm, cl, ml, appConfig)
 	cfgVAD, err := cl.LoadResolvedModelConfig(pipeline.VAD, ml.ModelPath, appConfig.ToConfigLoaderOptions()...)
+	if err == nil {
+		cfgVAD, err = sr.resolveStage(config.PipelineStageVAD, cfgVAD)
+	}
 	if err != nil {
 
 		return nil, nil, fmt.Errorf("failed to load backend config: %w", err)
@@ -799,6 +1090,9 @@ func newTranscriptionOnlyModel(pipeline *config.Pipeline, cl *config.ModelConfig
 	}
 
 	cfgSST, err := cl.LoadResolvedModelConfig(pipeline.Transcription, ml.ModelPath, appConfig.ToConfigLoaderOptions()...)
+	if err == nil {
+		cfgSST, err = sr.resolveStage(config.PipelineStageTranscription, cfgSST)
+	}
 	if err != nil {
 
 		return nil, nil, fmt.Errorf("failed to load backend config: %w", err)
@@ -809,6 +1103,9 @@ func newTranscriptionOnlyModel(pipeline *config.Pipeline, cl *config.ModelConfig
 	}
 
 	cfgSound, err := loadSoundDetectionConfig(pipeline, cl, ml, appConfig)
+	if err == nil {
+		cfgSound, err = sr.resolveStage(config.PipelineStageSoundDetection, cfgSound)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -821,6 +1118,7 @@ func newTranscriptionOnlyModel(pipeline *config.Pipeline, cl *config.ModelConfig
 		confLoader:  cl,
 		modelLoader: ml,
 		appConfig:   appConfig,
+		stageRouter: sr,
 	}, cfgSST, nil
 }
 
@@ -829,8 +1127,12 @@ func newTranscriptionOnlyModel(pipeline *config.Pipeline, cl *config.ModelConfig
 // a sound-detection-only realtime session, which activates on sounds (not
 // speech) and is driven by client-side windowing (turn_detection none +
 // input_audio_buffer.commit) rather than the voice VAD loop.
-func newSoundDetectionOnlyModel(pipeline *config.Pipeline, cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig *config.ApplicationConfig) (Model, error) {
+func newSoundDetectionOnlyModel(pipeline *config.Pipeline, cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig *config.ApplicationConfig, fm *failover.Manager) (Model, error) {
+	sr := newStageRouter(fm, cl, ml, appConfig)
 	cfgSound, err := loadSoundDetectionConfig(pipeline, cl, ml, appConfig)
+	if err == nil {
+		cfgSound, err = sr.resolveStage(config.PipelineStageSoundDetection, cfgSound)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -842,6 +1144,7 @@ func newSoundDetectionOnlyModel(pipeline *config.Pipeline, cl *config.ModelConfi
 		confLoader:           cl,
 		modelLoader:          ml,
 		appConfig:            appConfig,
+		stageRouter:          sr,
 	}, nil
 }
 
@@ -854,6 +1157,10 @@ type RealtimeRoutingContext struct {
 	Store     router.DecisionStore
 	SessionID string
 	UserID    string
+	// Failover resolves pipeline stages that name a failover chain.
+	Failover *failover.Manager
+	// VoiceRegistry holds the voices registered through /v1/voice/register.
+	VoiceRegistry voicerecognition.Registry
 }
 
 // buildRealtimeRoutingContext assembles the routing dependencies the
@@ -875,6 +1182,9 @@ func buildRealtimeRoutingContext(a *application.Application, sessionID string) *
 		Store:     a.RouterDecisions(),
 		SessionID: sessionID,
 		UserID:    userID,
+		Failover:  a.FailoverManager(),
+
+		VoiceRegistry: a.VoiceRegistry(),
 	}
 }
 
@@ -882,18 +1192,43 @@ func buildRealtimeRoutingContext(a *application.Application, sessionID string) *
 func newModel(pipeline *config.Pipeline, cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig *config.ApplicationConfig, evaluator *templates.Evaluator, routing *RealtimeRoutingContext) (Model, error) {
 	xlog.Debug("Creating new model pipeline model", "pipeline", pipeline)
 
-	cfgVAD, err := cl.LoadResolvedModelConfig(pipeline.VAD, ml.ModelPath, appConfig.ToConfigLoaderOptions()...)
-	if err != nil {
+	// A stage that names a failover chain is resolved on every call. Here it
+	// takes the chain's active target, so everything that inspects stage
+	// configs at session start (voice, reasoning, templates) sees a real model.
+	var fm *failover.Manager
+	if routing != nil {
+		fm = routing.Failover
+	}
+	sr := newStageRouter(fm, cl, ml, appConfig)
+	resolveStage := sr.resolveStage
 
-		return nil, fmt.Errorf("failed to load backend config: %w", err)
+	if pipeline.IsAnyToAny() {
+		return newAnyToAnyModel(pipeline, cl, ml, appConfig, sr)
 	}
 
-	if valid, _ := cfgVAD.Validate(); !valid {
-		return nil, fmt.Errorf("failed to validate config: %w", err)
+	// The VAD slot is optional: without it the client commits each turn.
+	var cfgVAD *config.ModelConfig
+	var err error
+	if pipeline.VAD != "" {
+		cfgVAD, err = cl.LoadResolvedModelConfig(pipeline.VAD, ml.ModelPath, appConfig.ToConfigLoaderOptions()...)
+		if err == nil {
+			cfgVAD, err = resolveStage(config.PipelineStageVAD, cfgVAD)
+		}
+		if err != nil {
+
+			return nil, fmt.Errorf("failed to load backend config: %w", err)
+		}
+
+		if valid, _ := cfgVAD.Validate(); !valid {
+			return nil, fmt.Errorf("failed to validate config: %w", err)
+		}
 	}
 
 	// TODO: Do we always need a transcription model? It can be disabled. Note that any-to-any instruction following models don't transcribe as such, so if transcription is required it is a separate process
 	cfgSST, err := cl.LoadResolvedModelConfig(pipeline.Transcription, ml.ModelPath, appConfig.ToConfigLoaderOptions()...)
+	if err == nil {
+		cfgSST, err = resolveStage(config.PipelineStageTranscription, cfgSST)
+	}
 	if err != nil {
 
 		return nil, fmt.Errorf("failed to load backend config: %w", err)
@@ -903,29 +1238,13 @@ func newModel(pipeline *config.Pipeline, cl *config.ModelConfigLoader, ml *model
 		return nil, fmt.Errorf("failed to validate config: %w", err)
 	}
 
-	// TODO: Decide when we have a real any-to-any model
-	// if false {
-	//
-	// 	cfgAnyToAny, err := cl.LoadModelConfigFileByName(pipeline.LLM, ml.ModelPath)
-	// 	if err != nil {
-	//
-	// 		return nil, fmt.Errorf("failed to load backend config: %w", err)
-	// 	}
-	//
-	// 	if valid, _ := cfgAnyToAny.Validate(); !valid {
-	// 		return nil, fmt.Errorf("failed to validate config: %w", err)
-	// 	}
-	//
-	// 	return &anyToAnyModel{
-	// 		LLMConfig: cfgAnyToAny,
-	// 		VADConfig: cfgVAD,
-	// 	}, nil
-	// }
-
 	xlog.Debug("Loading a wrapped model")
 
 	// Otherwise we want to return a wrapped model, which is a "virtual" model that re-uses other models to perform operations
 	cfgLLM, err := cl.LoadResolvedModelConfig(pipeline.LLM, ml.ModelPath, appConfig.ToConfigLoaderOptions()...)
+	if err == nil {
+		cfgLLM, err = resolveStage(config.PipelineStageLLM, cfgLLM)
+	}
 	if err != nil {
 
 		return nil, fmt.Errorf("failed to load backend config: %w", err)
@@ -937,10 +1256,17 @@ func newModel(pipeline *config.Pipeline, cl *config.ModelConfigLoader, ml *model
 
 	// Let the pipeline set the LLM's reasoning effort and force thinking off
 	// (cfgLLM is a per-session copy). disable_thinking applies after the effort.
-	applyPipelineReasoning(cfgLLM, *pipeline)
-	applyPipelineThinking(cfgLLM, *pipeline)
+	pipelineCopy := *pipeline
+	tuneLLM := func(cfg *config.ModelConfig) {
+		applyPipelineReasoning(cfg, pipelineCopy)
+		applyPipelineThinking(cfg, pipelineCopy)
+	}
+	tuneLLM(cfgLLM)
 
 	cfgTTS, err := cl.LoadResolvedModelConfig(pipeline.TTS, ml.ModelPath, appConfig.ToConfigLoaderOptions()...)
+	if err == nil {
+		cfgTTS, err = resolveStage(config.PipelineStageTTS, cfgTTS)
+	}
 	if err != nil {
 
 		return nil, fmt.Errorf("failed to load backend config: %w", err)
@@ -951,6 +1277,9 @@ func newModel(pipeline *config.Pipeline, cl *config.ModelConfigLoader, ml *model
 	}
 
 	cfgSound, err := loadSoundDetectionConfig(pipeline, cl, ml, appConfig)
+	if err == nil {
+		cfgSound, err = resolveStage(config.PipelineStageSoundDetection, cfgSound)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1000,12 +1329,121 @@ func newModel(pipeline *config.Pipeline, cl *config.ModelConfigLoader, ml *model
 		modelLoader: ml,
 		appConfig:   appConfig,
 		evaluator:   evaluator,
+
+		stageRouter: sr,
+		tuneLLM:     tuneLLM,
 	}
 	if routing != nil {
 		wm.routerDeps = routing.Deps
 		wm.routerStore = routing.Store
 		wm.routerSessionID = routing.SessionID
 		wm.routerUserID = routing.UserID
+		wm.voiceRegistry = routing.VoiceRegistry
 	}
 	return wm, nil
+}
+
+// newAnyToAnyModel resolves the configs of a speech-to-speech session. The
+// model itself is pipeline.llm; transcription defaults to it as well, and the
+// VAD stays optional.
+func newAnyToAnyModel(pipeline *config.Pipeline, cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig *config.ApplicationConfig, sr stageRouter) (Model, error) {
+	load := func(stage, name string) (*config.ModelConfig, error) {
+		cfg, err := cl.LoadResolvedModelConfig(name, ml.ModelPath, appConfig.ToConfigLoaderOptions()...)
+		if err == nil {
+			cfg, err = sr.resolveStage(stage, cfg)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to load %s config %q: %w", stage, name, err)
+		}
+		if valid, verr := cfg.Validate(); !valid {
+			return nil, fmt.Errorf("failed to validate %s config %q: %w", stage, name, verr)
+		}
+		return cfg, nil
+	}
+
+	cfgLLM, err := load(config.PipelineStageLLM, pipeline.LLM)
+	if err != nil {
+		return nil, err
+	}
+	var cfgVAD *config.ModelConfig
+	if pipeline.VAD != "" {
+		if cfgVAD, err = load(config.PipelineStageVAD, pipeline.VAD); err != nil {
+			return nil, err
+		}
+	}
+	cfgSST := cfgLLM
+	if pipeline.Transcription != "" && pipeline.Transcription != pipeline.LLM {
+		if cfgSST, err = load(config.PipelineStageTranscription, pipeline.Transcription); err != nil {
+			return nil, err
+		}
+	}
+	return &anyToAnyModel{
+		LLMConfig:           cfgLLM,
+		VADConfig:           cfgVAD,
+		TranscriptionConfig: cfgSST,
+		confLoader:          cl,
+		modelLoader:         ml,
+		appConfig:           appConfig,
+		stageRouter:         sr,
+	}, nil
+}
+
+// liveVoiceOptions selects the registered voices a live session may name speakers
+// with. It stays empty without a speaker_model or speaker_component, or a voice registry.
+func liveVoiceOptions(ctx context.Context, registry voicerecognition.Registry, cfg *config.ModelConfig) []backend.LiveOption {
+	voices := selectKnownVoices(ctx, "live transcription", cfg.Options, registry)
+	if len(voices) == 0 {
+		return nil
+	}
+	return []backend.LiveOption{backend.WithKnownVoices(voices)}
+}
+
+// SupportsTTSLive selects the native persistent-input path explicitly. Other
+// engines retain their existing whole-text or clause synthesis behaviour.
+func (m *wrappedModel) SupportsTTSLive() bool {
+	return m.TTSConfig != nil && m.TTSConfig.Backend == "qwen3-tts-cpp"
+}
+func (m *wrappedModel) TTSLive(ctx context.Context, text <-chan string, voice, language string, onAudio func([]byte, int) error) error {
+	return m.stageCall(ctx, config.PipelineStageTTS, m.TTSConfig, func(cfg *config.ModelConfig, commit func()) error {
+		// Text is consumed once. Retrying a session would omit consumed input or
+		// duplicate speech already heard, so fallback ends before consuming it.
+		commit()
+		var header []byte
+		rate := 0
+		return backend.ModelTTSLive(ctx, text, voice, language, maps.Clone(m.ttsParams), m.modelLoader, m.appConfig, *cfg, func(b []byte) error {
+			if rate != 0 {
+				return onAudio(b, rate)
+			}
+			header = append(header, b...)
+			if len(header) < wavStreamHeaderBytes {
+				return nil
+			}
+			if string(header[:4]) != "RIFF" || string(header[8:12]) != "WAVE" {
+				return fmt.Errorf("invalid live TTS WAV header")
+			}
+			rate = int(binary.LittleEndian.Uint32(header[24:28]))
+			if rate == 0 {
+				return fmt.Errorf("invalid live TTS sample rate")
+			}
+			if len(header) > wavStreamHeaderBytes {
+				return onAudio(header[wavStreamHeaderBytes:], rate)
+			}
+			header = nil
+			return nil
+		})
+	})
+}
+
+// SupportsTTSStream avoids probing unary-only engines through the legacy
+// streaming RPC. Unknown backends retain their existing streaming probe.
+func (m *wrappedModel) SupportsTTSStream() bool {
+	if m.isChainStage(config.PipelineStageTTS) || m.TTSConfig == nil {
+		return true
+	}
+	return ttsBackendSupportsStreaming(m.TTSConfig.Backend)
+}
+
+func ttsBackendSupportsStreaming(backend string) bool {
+	capability := config.GetBackendCapability(backend)
+	return capability == nil || slices.Contains(capability.GRPCMethods, config.MethodTTSStream)
 }

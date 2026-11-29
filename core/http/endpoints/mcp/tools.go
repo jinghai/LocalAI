@@ -2,12 +2,9 @@ package mcp
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
-	"os/exec"
 	"sort"
 	"strings"
 	"sync"
@@ -15,12 +12,15 @@ import (
 
 	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/schema"
+	addontools "github.com/mudler/LocalAI/core/services/addons/tools"
+	localaitools "github.com/mudler/LocalAI/core/services/localaitools"
 	mcpRemote "github.com/mudler/LocalAI/core/services/mcp"
-	"github.com/mudler/LocalAI/core/services/messaging"
 
 	"github.com/mudler/LocalAI/pkg/functions"
 	"github.com/mudler/LocalAI/pkg/httpclient"
+	"github.com/mudler/LocalAI/pkg/mcptransport"
 	"github.com/mudler/LocalAI/pkg/signals"
+	"github.com/mudler/LocalAI/pkg/stderrtail"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/mudler/xlog"
@@ -32,6 +32,9 @@ type NamedSession struct {
 	Type    string // "remote" or "stdio"
 	Session *mcp.ClientSession
 	Error   string
+	// state is the cache's view of a session that NamedSessionsFromMCPConfig
+	// manages; nil for a session made elsewhere, whose tools are never cached.
+	state *sessionState
 }
 
 // MCPToolInfo holds a discovered MCP tool along with its origin session.
@@ -40,6 +43,12 @@ type MCPToolInfo struct {
 	ToolName   string
 	Function   functions.Function
 	Session    *mcp.ClientSession
+	// Meta is the _meta of the tool, where MCP Apps declare their view.
+	Meta map[string]any
+	// ActAsUser makes a call carry the user of its context to the server. Only
+	// the in-process LocalAI Assistant server sets it: a remote MCP server
+	// never learns who the user is.
+	ActAsUser bool
 }
 
 // MCPServerInfo describes an MCP server and its available tools, prompts, and resources.
@@ -78,31 +87,24 @@ type sessionCache struct {
 	cancels map[string]context.CancelFunc
 }
 
-type namedSessionCache struct {
-	mu           sync.Mutex
-	cache        map[string][]NamedSession
-	cancels      map[string]context.CancelFunc
-	configHashes map[string][sha256.Size]byte
-}
-
 var (
 	cache = sessionCache{
 		cache:   make(map[string][]*mcp.ClientSession),
 		cancels: make(map[string]context.CancelFunc),
 	}
 
-	namedCache = namedSessionCache{
-		cache:        make(map[string][]NamedSession),
-		cancels:      make(map[string]context.CancelFunc),
-		configHashes: make(map[string][sha256.Size]byte),
-	}
-
-	client = mcp.NewClient(&mcp.Implementation{Name: "LocalAI", Version: "v1.0.0"}, nil)
+	client = mcp.NewClient(&mcp.Implementation{Name: "LocalAI", Version: "v1.0.0"},
+		&mcp.ClientOptions{ToolListChangedHandler: onToolListChanged})
 )
 
-// MCPNATSClient is the interface for NATS request-reply operations needed by MCP routing.
-type MCPNATSClient interface {
-	Request(subject string, data []byte, timeout time.Duration) ([]byte, error)
+// AgentControl carries the frontend's MCP verbs to one agent worker. A decoded
+// reply is returned with a nil error even when its Error field is set: that is
+// the worker's own answer. nodes.ErrNoRoute (wrapped) means no agent worker
+// could be offered the request. A timeout, a transport fault or an unreadable
+// reply is an ordinary error and never ErrNoRoute.
+type AgentControl interface {
+	ExecuteMCPTool(ctx context.Context, req mcpRemote.MCPToolRequest) (*mcpRemote.MCPToolResponse, error)
+	DiscoverMCPTools(ctx context.Context, req mcpRemote.MCPDiscoveryRequest) (*mcpRemote.MCPDiscoveryResponse, error)
 }
 
 // MetadataKeyLocalAIAssistant is the request-metadata key the chat handler
@@ -224,14 +226,17 @@ func SessionsFromMCPConfig(
 	// Get the list of all the tools that the Agent will be esposed to
 	for _, server := range remote.Servers {
 		xlog.Debug("[MCP remote server] Configuration", "server", server)
-		// Create HTTP client with custom roundtripper for bearer token injection
+		authTransport, err := newRemoteServerTransport(server, httpclient.HardenedTransport())
+		if err != nil {
+			xlog.Error("Invalid MCP server authentication", "error", err, "url", server.URL)
+			continue
+		}
 		httpClient := httpclient.New(
 			httpclient.WithTimeout(config.DefaultMCPToolTimeout),
-			httpclient.WithTransport(newBearerTokenRoundTripper(server.Token, httpclient.HardenedTransport())),
+			httpclient.WithTransport(authTransport),
 		)
 
-		transport := &mcp.StreamableClientTransport{Endpoint: server.URL, HTTPClient: httpClient}
-		mcpSession, err := connectMCP(ctx, transport, config.DefaultMCPDiscoveryTimeout)
+		mcpSession, err := mcptransport.Connect(ctx, client, server.URL, httpClient, config.DefaultMCPDiscoveryTimeout)
 		if err != nil {
 			xlog.Error("Failed to connect to MCP server", "error", err, "url", server.URL)
 			continue
@@ -243,18 +248,15 @@ func SessionsFromMCPConfig(
 
 	for _, server := range stdio.Servers {
 		xlog.Debug("[MCP stdio server] Configuration", "server", server)
-		command := exec.Command(server.Command, server.Args...)
-		command.Env = os.Environ()
-		for key, value := range server.Env {
-			command.Env = append(command.Env, key+"="+value)
-		}
+		command, tail := newStdioCommand(server)
 		transport := &mcp.CommandTransport{Command: command}
 		mcpSession, err := connectMCP(ctx, transport, config.DefaultMCPDiscoveryTimeout)
 		if err != nil {
-			xlog.Error("Failed to start MCP server", "error", err, "command", command)
+			xlog.Error("Failed to start MCP server", "error", err, "command", command, "command_output", stdioFailureOutput(tail, server))
 			continue
 		}
 		xlog.Debug("[MCP stdio server] Connected to MCP server", "command", command)
+		rememberTail(mcpSession, tail, server)
 		cache.cache[name] = append(cache.cache[name], mcpSession)
 		allSessions = append(allSessions, mcpSession)
 	}
@@ -264,148 +266,10 @@ func SessionsFromMCPConfig(
 	return allSessions, nil
 }
 
-// closeNamedSessionsLocked removes one model's named sessions while the
-// named-cache mutex is held. Failed connection entries have no live session.
-func closeNamedSessionsLocked(name string, sessions []NamedSession) {
-	for _, ns := range sessions {
-		if ns.Session != nil {
-			if err := ns.Session.Close(); err != nil {
-				xlog.Debug("Failed to close MCP session", "server", ns.Name, "error", err)
-			}
-		}
-	}
-	if cancel, ok := namedCache.cancels[name]; ok {
-		cancel()
-	}
-	delete(namedCache.cache, name)
-	delete(namedCache.cancels, name)
-	delete(namedCache.configHashes, name)
-}
-
-// NamedSessionsFromMCPConfig returns sessions with their server names preserved.
-// If enabledServers is non-empty, only servers with matching names are returned.
-func NamedSessionsFromMCPConfig(
-	name string,
-	remote config.MCPGenericConfig[config.MCPRemoteServers],
-	stdio config.MCPGenericConfig[config.MCPSTDIOServers],
-	enabledServers []string,
-) ([]NamedSession, error) {
-	namedCache.mu.Lock()
-	defer namedCache.mu.Unlock()
-
-	configJSON, _ := json.Marshal(struct {
-		Remote config.MCPGenericConfig[config.MCPRemoteServers] `json:"remote"`
-		Stdio  config.MCPGenericConfig[config.MCPSTDIOServers]  `json:"stdio"`
-	}{Remote: remote, Stdio: stdio})
-	configHash := sha256.Sum256(configJSON)
-
-	allSessions, exists := namedCache.cache[name]
-	if exists && namedCache.configHashes[name] != configHash {
-		closeNamedSessionsLocked(name, allSessions)
-		exists = false
-		allSessions = nil
-	}
-
-	// If cached, verify sessions are still alive via Ping.
-	// Dead sessions (e.g. exited stdio containers) are evicted so they get recreated.
-	if exists {
-		pingCtx, pingCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer pingCancel()
-		alive := true
-		for _, ns := range allSessions {
-			if ns.Session == nil {
-				alive = false
-				break
-			}
-			if err := ns.Session.Ping(pingCtx, nil); err != nil {
-				xlog.Warn("MCP session dead, evicting cache", "server", ns.Name, "error", err)
-				alive = false
-				break
-			}
-		}
-		if !alive {
-			closeNamedSessionsLocked(name, allSessions)
-			exists = false
-			allSessions = nil
-		}
-	}
-
-	if !exists {
-		ctx, cancel := context.WithCancel(context.Background())
-
-		for serverName, server := range remote.Servers {
-			xlog.Debug("[MCP remote server] Configuration", "name", serverName, "server", server)
-			httpClient := httpclient.New(
-				httpclient.WithTimeout(config.DefaultMCPToolTimeout),
-				httpclient.WithTransport(newBearerTokenRoundTripper(server.Token, httpclient.HardenedTransport())),
-			)
-
-			transport := &mcp.StreamableClientTransport{Endpoint: server.URL, HTTPClient: httpClient}
-			mcpSession, err := connectMCP(ctx, transport, config.DefaultMCPDiscoveryTimeout)
-			if err != nil {
-				xlog.Error("Failed to connect to MCP server", "error", err, "name", serverName, "url", server.URL)
-				allSessions = append(allSessions, NamedSession{
-					Name:  serverName,
-					Type:  "remote",
-					Error: fmt.Sprintf("connection failed: %v", err),
-				})
-				continue
-			}
-			xlog.Debug("[MCP remote server] Connected", "name", serverName, "url", server.URL)
-			allSessions = append(allSessions, NamedSession{
-				Name:    serverName,
-				Type:    "remote",
-				Session: mcpSession,
-			})
-		}
-
-		for serverName, server := range stdio.Servers {
-			xlog.Debug("[MCP stdio server] Configuration", "name", serverName, "server", server)
-			command := exec.Command(server.Command, server.Args...)
-			command.Env = os.Environ()
-			for key, value := range server.Env {
-				command.Env = append(command.Env, key+"="+value)
-			}
-			transport := &mcp.CommandTransport{Command: command}
-			mcpSession, err := connectMCP(ctx, transport, config.DefaultMCPDiscoveryTimeout)
-			if err != nil {
-				xlog.Error("Failed to start MCP server", "error", err, "name", serverName, "command", command)
-				allSessions = append(allSessions, NamedSession{
-					Name:  serverName,
-					Type:  "stdio",
-					Error: fmt.Sprintf("startup failed: %v", err),
-				})
-				continue
-			}
-			xlog.Debug("[MCP stdio server] Connected", "name", serverName, "command", command)
-			allSessions = append(allSessions, NamedSession{
-				Name:    serverName,
-				Type:    "stdio",
-				Session: mcpSession,
-			})
-		}
-
-		namedCache.cache[name] = allSessions
-		namedCache.cancels[name] = cancel
-		namedCache.configHashes[name] = configHash
-	}
-
-	if len(enabledServers) == 0 {
-		return allSessions, nil
-	}
-
-	enabled := make(map[string]bool, len(enabledServers))
-	for _, s := range enabledServers {
-		enabled[s] = true
-	}
-	var filtered []NamedSession
-	for _, ns := range allSessions {
-		if enabled[ns.Name] {
-			filtered = append(filtered, ns)
-		}
-	}
-	return filtered, nil
-}
+// IsAddonToolName reports whether a tool name is in the add-on namespace, which
+// belongs to the broker. A consumer of shared MCP sessions uses it to drop such
+// a tool, so only the adapter's own importers name the namespace.
+func IsAddonToolName(name string) bool { return addontools.IsToolName(name) }
 
 // DiscoverMCPTools queries each session for its tools and converts them to functions.Function.
 // Deduplicates by tool name (first server wins).
@@ -413,17 +277,17 @@ func DiscoverMCPTools(ctx context.Context, sessions []NamedSession) ([]MCPToolIn
 	seen := make(map[string]bool)
 	var result []MCPToolInfo
 
-	for _, ns := range sessions {
-		if ns.Session == nil {
-			continue
-		}
-		toolsResult, err := ns.Session.ListTools(ctx, nil)
-		if err != nil {
-			xlog.Error("Failed to list tools from MCP server", "error", err, "server", ns.Name)
-			continue
-		}
-		for _, tool := range toolsResult.Tools {
+	lists := listTools(ctx, sessions)
+	for i, ns := range sessions {
+		for _, tool := range lists[i] {
 			if seen[tool.Name] {
+				continue
+			}
+			// The add-on namespace belongs to the broker. A session is shared
+			// by every user of its model, so a tool it publishes under that
+			// namespace is never offered: it could pass for a brokered call.
+			if addontools.IsToolName(tool.Name) {
+				xlog.Warn("Ignoring MCP tool in the reserved add-on namespace", "tool", tool.Name, "server", ns.Name)
 				continue
 			}
 			seen[tool.Name] = true
@@ -457,41 +321,68 @@ func DiscoverMCPTools(ctx context.Context, sessions []NamedSession) ([]MCPToolIn
 				ToolName:   tool.Name,
 				Function:   f,
 				Session:    ns.Session,
+				Meta:       tool.Meta,
 			})
 		}
 	}
 	return result, nil
 }
 
-// ExecuteMCPToolCall finds the matching tool and executes it.
-func ExecuteMCPToolCall(ctx context.Context, tools []MCPToolInfo, toolName string, arguments string) (string, error) {
+// callMCPTool finds the tool of a server (any server when server is empty) and
+// calls it. The add-on namespace is refused here, so no caller can reach it.
+func callMCPTool(ctx context.Context, tools []MCPToolInfo, server, toolName string, arguments string) (*mcp.CallToolResult, error) {
+	if addontools.IsToolName(toolName) {
+		return nil, ErrAddonToolsUnsupported
+	}
 	var toolInfo *MCPToolInfo
 	for i := range tools {
-		if tools[i].ToolName == toolName {
+		if tools[i].ToolName == toolName && (server == "" || tools[i].ServerName == server) {
 			toolInfo = &tools[i]
 			break
 		}
 	}
 	if toolInfo == nil {
-		return "", fmt.Errorf("MCP tool %q not found", toolName)
+		return nil, fmt.Errorf("MCP tool %q not found", toolName)
 	}
 
 	var args map[string]any
 	if arguments != "" {
 		if err := json.Unmarshal([]byte(arguments), &args); err != nil {
-			return "", fmt.Errorf("failed to parse arguments for tool %q: %w", toolName, err)
+			return nil, fmt.Errorf("failed to parse arguments for tool %q: %w", toolName, err)
 		}
 	}
 
-	result, err := toolInfo.Session.CallTool(ctx, &mcp.CallToolParams{
+	params := &mcp.CallToolParams{
 		Name:      toolName,
 		Arguments: args,
-	})
-	if err != nil {
-		return "", fmt.Errorf("MCP tool %q call failed: %w", toolName, err)
 	}
+	if toolInfo.ActAsUser {
+		meta, release := localaitools.ActingUserMeta(ctx)
+		defer release()
+		params.Meta = meta
+	}
+	result, err := toolInfo.Session.CallTool(ctx, params)
+	if st := stateOf(toolInfo.Session); st != nil {
+		if err != nil {
+			// The session may be dead: the next lookup pings it, and connects
+			// again if it does not answer.
+			st.suspect()
+		} else {
+			st.answered()
+		}
+	}
+	if err != nil {
+		output := tailOutput(toolInfo.Session)
+		if output != "" {
+			xlog.Warn("MCP tool call failed", "error", err, "server", toolInfo.ServerName, "tool", toolName, "command_output", output)
+		}
+		return nil, stderrtail.Wrap(fmt.Errorf("MCP tool %q call failed: %w", toolName, err), output)
+	}
+	return result, nil
+}
 
-	// Extract text content from result
+// resultText is the text a model sees for a tool result.
+func resultText(result *mcp.CallToolResult) string {
 	var texts []string
 	for _, content := range result.Content {
 		if tc, ok := content.(*mcp.TextContent); ok {
@@ -501,27 +392,39 @@ func ExecuteMCPToolCall(ctx context.Context, tools []MCPToolInfo, toolName strin
 	if len(texts) == 0 {
 		// Fallback: marshal the whole result
 		data, _ := json.Marshal(result.Content)
-		return string(data), nil
+		return string(data)
 	}
 	if len(texts) == 1 {
-		return texts[0], nil
+		return texts[0]
 	}
 	combined, _ := json.Marshal(texts)
-	return string(combined), nil
+	return string(combined)
 }
 
-// ExecuteMCPToolCallRemote routes an MCP tool execution request to an agent worker via NATS.
+// ExecuteMCPToolCall finds the matching tool and executes it.
+func ExecuteMCPToolCall(ctx context.Context, tools []MCPToolInfo, toolName string, arguments string) (string, error) {
+	result, err := callMCPTool(ctx, tools, "", toolName, arguments)
+	if err != nil {
+		return "", err
+	}
+	return resultText(result), nil
+}
+
+// ExecuteMCPToolCallRemote routes an MCP tool execution request to an agent worker.
 // Used in distributed mode when the frontend doesn't hold MCP sessions locally.
 func ExecuteMCPToolCallRemote(
 	ctx context.Context,
-	natsClient MCPNATSClient,
+	agentControl AgentControl,
 	modelName string,
 	remote config.MCPGenericConfig[config.MCPRemoteServers],
 	stdio config.MCPGenericConfig[config.MCPSTDIOServers],
 	toolName, arguments string,
 ) (string, error) {
-	if natsClient == nil {
-		return "", fmt.Errorf("NATS client not configured for distributed MCP")
+	if addontools.IsToolName(toolName) {
+		return "", ErrAddonToolsUnsupported
+	}
+	if agentControl == nil {
+		return "", fmt.Errorf("agent control not configured for distributed MCP")
 	}
 
 	var args map[string]any
@@ -538,16 +441,12 @@ func ExecuteMCPToolCallRemote(
 		RemoteServers: remote,
 		StdioServers:  stdio,
 	}
-	reqData, _ := json.Marshal(req)
 
-	replyData, err := natsClient.Request(messaging.SubjectMCPToolExecute, reqData, config.DefaultMCPToolTimeout)
+	ctx, cancel := context.WithTimeout(ctx, config.DefaultMCPToolTimeout)
+	defer cancel()
+	resp, err := agentControl.ExecuteMCPTool(ctx, req)
 	if err != nil {
-		return "", fmt.Errorf("NATS MCP tool request failed: %w", err)
-	}
-
-	var resp mcpRemote.MCPToolResponse
-	if err := json.Unmarshal(replyData, &resp); err != nil {
-		return "", fmt.Errorf("unmarshal MCP reply: %w", err)
+		return "", fmt.Errorf("remote MCP tool request failed: %w", err)
 	}
 	if resp.Error != "" {
 		return "", fmt.Errorf("remote MCP tool error: %s", resp.Error)
@@ -555,17 +454,17 @@ func ExecuteMCPToolCallRemote(
 	return resp.Result, nil
 }
 
-// DiscoverMCPToolsRemote routes an MCP discovery request to an agent worker via NATS.
+// DiscoverMCPToolsRemote routes an MCP discovery request to an agent worker.
 // Returns server info and tool function schemas from the remote worker.
 func DiscoverMCPToolsRemote(
 	ctx context.Context,
-	natsClient MCPNATSClient,
+	agentControl AgentControl,
 	modelName string,
 	remote config.MCPGenericConfig[config.MCPRemoteServers],
 	stdio config.MCPGenericConfig[config.MCPSTDIOServers],
 ) (*mcpRemote.MCPDiscoveryResponse, error) {
-	if natsClient == nil {
-		return nil, fmt.Errorf("NATS client not configured for distributed MCP")
+	if agentControl == nil {
+		return nil, fmt.Errorf("agent control not configured for distributed MCP")
 	}
 
 	req := mcpRemote.MCPDiscoveryRequest{
@@ -573,21 +472,17 @@ func DiscoverMCPToolsRemote(
 		RemoteServers: remote,
 		StdioServers:  stdio,
 	}
-	reqData, _ := json.Marshal(req)
 
-	replyData, err := natsClient.Request(messaging.SubjectMCPDiscovery, reqData, config.DefaultMCPDiscoveryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, config.DefaultMCPDiscoveryTimeout)
+	defer cancel()
+	resp, err := agentControl.DiscoverMCPTools(ctx, req)
 	if err != nil {
-		return nil, fmt.Errorf("NATS MCP discovery request failed: %w", err)
-	}
-
-	var resp mcpRemote.MCPDiscoveryResponse
-	if err := json.Unmarshal(replyData, &resp); err != nil {
-		return nil, fmt.Errorf("unmarshal MCP discovery reply: %w", err)
+		return nil, fmt.Errorf("remote MCP discovery request failed: %w", err)
 	}
 	if resp.Error != "" {
 		return nil, fmt.Errorf("remote MCP discovery error: %s", resp.Error)
 	}
-	return &resp, nil
+	return resp, nil
 }
 
 // ListMCPServers returns server info with tool, prompt, and resource names for each session.
@@ -780,7 +675,7 @@ func MCPPromptFromMetadata(metadata map[string]string) (string, map[string]strin
 
 	var args map[string]string
 	if raw, ok := metadata["mcp_prompt_args"]; ok && raw != "" {
-		json.Unmarshal([]byte(raw), &args)
+		_ = json.Unmarshal([]byte(raw), &args)
 		delete(metadata, "mcp_prompt_args")
 	}
 	return name, args
@@ -818,7 +713,7 @@ func CloseMCPSessions(modelName string) {
 	cache.mu.Lock()
 	if sessions, ok := cache.cache[modelName]; ok {
 		for _, s := range sessions {
-			s.Close()
+			_ = s.Close()
 		}
 		delete(cache.cache, modelName)
 	}
@@ -829,23 +724,9 @@ func CloseMCPSessions(modelName string) {
 	cache.mu.Unlock()
 
 	// Close sessions in the named cache
-	namedCache.mu.Lock()
-	if sessions, ok := namedCache.cache[modelName]; ok {
-		for _, ns := range sessions {
-			if ns.Session != nil {
-				if err := ns.Session.Close(); err != nil {
-					xlog.Debug("Failed to close MCP session", "server", ns.Name, "error", err)
-				}
-			}
-		}
-		delete(namedCache.cache, modelName)
+	if m := takeNamed(modelName); m != nil {
+		m.close()
 	}
-	if cancel, ok := namedCache.cancels[modelName]; ok {
-		cancel()
-		delete(namedCache.cancels, modelName)
-	}
-	delete(namedCache.configHashes, modelName)
-	namedCache.mu.Unlock()
 
 	xlog.Debug("Closed MCP sessions for model", "model", modelName)
 }
@@ -856,7 +737,7 @@ func CloseAllMCPSessions() {
 	cache.mu.Lock()
 	for name, sessions := range cache.cache {
 		for _, s := range sessions {
-			s.Close()
+			_ = s.Close()
 		}
 		if cancel, ok := cache.cancels[name]; ok {
 			cancel()
@@ -866,23 +747,7 @@ func CloseAllMCPSessions() {
 	cache.cancels = make(map[string]context.CancelFunc)
 	cache.mu.Unlock()
 
-	namedCache.mu.Lock()
-	for name, sessions := range namedCache.cache {
-		for _, ns := range sessions {
-			if ns.Session != nil {
-				if err := ns.Session.Close(); err != nil {
-					xlog.Debug("Failed to close MCP session", "server", ns.Name, "error", err)
-				}
-			}
-		}
-		if cancel, ok := namedCache.cancels[name]; ok {
-			cancel()
-		}
-	}
-	namedCache.cache = make(map[string][]NamedSession)
-	namedCache.cancels = make(map[string]context.CancelFunc)
-	namedCache.configHashes = make(map[string][sha256.Size]byte)
-	namedCache.mu.Unlock()
+	closeAllNamed()
 
 	xlog.Debug("Closed all MCP sessions")
 }

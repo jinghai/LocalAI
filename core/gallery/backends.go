@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,8 +23,23 @@ import (
 	cp "github.com/otiai10/copy"
 )
 
-// ErrBackendNotFound is returned when a backend is not found in the system.
-var ErrBackendNotFound = errors.New("backend not found")
+var (
+	// ErrBackendNotFound is returned when a backend is not found in the system.
+	ErrBackendNotFound = errors.New("backend not found")
+	// ErrBackendInstallDisabled is returned by every install/upgrade path when
+	// the server runs with --disable-backend-install. Callers that install a
+	// backend as a side effect (model installs) treat it as a skip.
+	ErrBackendInstallDisabled = errors.New("backend installation is disabled on this server (--disable-backend-install)")
+)
+
+// lookupImageDigest asks a registry for the digest of an image reference. It
+// is what install and upgrade record for upgrade detection.
+//
+// A var so specs can see which references reach a registry client without
+// running one.
+var lookupImageDigest = func(ref string) (string, error) {
+	return oci.GetImageDigest(ref, "", nil, nil)
+}
 
 const (
 	metadataFile = "metadata.json"
@@ -77,8 +93,10 @@ func developmentURI(uri, latestTag, masterTag string) (string, bool) {
 
 // backendCandidate represents an installed concrete backend option for a given alias
 type backendCandidate struct {
-	name    string
-	runFile string
+	name     string
+	runFile  string
+	isSystem bool
+	metadata *BackendMetadata
 }
 
 // readBackendMetadata reads the metadata JSON file for a backend
@@ -175,15 +193,17 @@ func backendDownloadOptions(config *GalleryBackend, requireIntegrity bool) ([]do
 // time rather than during signature verification.
 func newGalleryVerifier(p *config.GalleryVerification) (*cosignverify.Verifier, error) {
 	pol := cosignverify.Policy{
-		Issuer:        p.Issuer,
-		IssuerRegex:   p.IssuerRegex,
-		Identity:      p.Identity,
-		IdentityRegex: p.IdentityRegex,
+		Issuer:           p.Issuer,
+		IssuerRegex:      p.IssuerRegex,
+		Identity:         p.Identity,
+		IdentityRegex:    p.IdentityRegex,
+		SourceRepository: p.SourceRepository,
 	}
 	if p.NotBefore != "" {
 		t, err := time.Parse(time.RFC3339, p.NotBefore)
 		if err != nil {
-			return nil, fmt.Errorf("not_before %q: %w", p.NotBefore, err)
+			// A refusal, not an outage: no fetch can make this policy usable.
+			return nil, fmt.Errorf("%w: not_before %q: %w", cosignverify.ErrPolicyRejected, p.NotBefore, err)
 		}
 		pol.NotBefore = t
 	}
@@ -193,7 +213,9 @@ func newGalleryVerifier(p *config.GalleryVerification) (*cosignverify.Verifier, 
 // InstallBackendFromGallery installs a backend from the gallery.
 // requireIntegrity escalates a missing SHA256 / verification policy from a
 // warning to a hard failure (see backendDownloadOptions).
-func InstallBackendFromGallery(ctx context.Context, galleries []config.Gallery, systemState *system.SystemState, modelLoader *model.ModelLoader, name string, downloadStatus func(string, string, string, float64), force, requireIntegrity bool) error {
+//
+// opts change how an installed build is replaced (see WithStartCheck).
+func InstallBackendFromGallery(ctx context.Context, galleries []config.Gallery, systemState *system.SystemState, modelLoader *model.ModelLoader, name string, downloadStatus func(string, string, string, float64), force, requireIntegrity bool, opts ...BackendInstallOption) error {
 	if !force {
 		// check if we already have the backend installed
 		backends, err := ListSystemBackends(systemState)
@@ -214,6 +236,9 @@ func InstallBackendFromGallery(ctx context.Context, galleries []config.Gallery, 
 	if name == "" {
 		return fmt.Errorf("backend name is empty")
 	}
+	if systemState.DisableBackendInstall {
+		return fmt.Errorf("%w: %s", ErrBackendInstallDisabled, name)
+	}
 
 	xlog.Debug("Installing backend from gallery", "galleries", galleries, "name", name)
 
@@ -229,6 +254,11 @@ func InstallBackendFromGallery(ctx context.Context, galleries []config.Gallery, 
 
 	if backend.IsMeta() {
 		xlog.Debug("Backend is a meta backend", "systemState", systemState, "name", name)
+		// Its directory is created below, after the concrete install; refuse
+		// a name that is not one path element before anything is installed.
+		if err := ValidateBackendName(name); err != nil {
+			return err
+		}
 
 		// Then, let's try to find the best backend based on the capabilities map
 		bestBackend := backend.FindBestBackendFromMeta(systemState, backends)
@@ -239,7 +269,7 @@ func InstallBackendFromGallery(ctx context.Context, galleries []config.Gallery, 
 		xlog.Debug("Installing backend from meta backend", "name", name, "bestBackend", bestBackend.Name)
 
 		// Then, let's install the best backend
-		if err := InstallBackend(ctx, systemState, modelLoader, bestBackend, downloadStatus, requireIntegrity); err != nil {
+		if err := InstallBackend(ctx, systemState, modelLoader, bestBackend, downloadStatus, requireIntegrity, opts...); err != nil {
 			return err
 		}
 
@@ -265,10 +295,49 @@ func InstallBackendFromGallery(ctx context.Context, galleries []config.Gallery, 
 		return nil
 	}
 
-	return InstallBackend(ctx, systemState, modelLoader, backend, downloadStatus, requireIntegrity)
+	return InstallBackend(ctx, systemState, modelLoader, backend, downloadStatus, requireIntegrity, opts...)
 }
 
-func InstallBackend(ctx context.Context, systemState *system.SystemState, modelLoader *model.ModelLoader, config *GalleryBackend, downloadStatus func(string, string, string, float64), requireIntegrity bool) error {
+// RequiredBackendInstalled reports which backend the gallery entry `name`
+// would be installed with — the one variant selection picks, or the entry's
+// own — and whether `available` says it can serve models. A nil `available`
+// means the local backend directory. An entry that names no backend reports
+// "" and true: nothing to check.
+func RequiredBackendInstalled(ctx context.Context, galleries []config.Gallery, systemState *system.SystemState, name, pin string, available BackendAvailability) (string, bool, error) {
+	models, err := AvailableGalleryModels(galleries, systemState)
+	if err != nil {
+		return "", false, err
+	}
+	entry := FindGalleryElement(models, name)
+	if entry == nil {
+		return "", false, fmt.Errorf("no model found with name %q", name)
+	}
+	if entry.HasVariants() {
+		resolved, _, err := ResolveVariant(models, entry, HostResolveEnv(ctx, systemState), pin)
+		if err != nil {
+			return "", false, err
+		}
+		entry = resolved
+	}
+	if entry.Backend == "" {
+		return "", true, nil
+	}
+	if available == nil {
+		available = LocalBackendAvailability(systemState)
+	}
+	ok, err := available(entry.Backend)
+	return entry.Backend, ok, err
+}
+
+// InstallBackend downloads config into a staging directory and swaps it into
+// place. When it replaces an installed build and opts carry a start check
+// (WithStartCheck), the replaced build is kept until the check passes on the
+// new one and put back when it fails; the error then has the code start.
+func InstallBackend(ctx context.Context, systemState *system.SystemState, modelLoader *model.ModelLoader, config *GalleryBackend, downloadStatus func(string, string, string, float64), requireIntegrity bool, opts ...BackendInstallOption) error {
+	options := applyBackendInstallOptions(opts)
+	if systemState.DisableBackendInstall {
+		return fmt.Errorf("%w: %s", ErrBackendInstallDisabled, config.Name)
+	}
 	// Get configurable fallback tag values from SystemState
 	latestTag, masterTag, devSuffix := getFallbackTagValues(systemState)
 
@@ -283,6 +352,11 @@ func InstallBackend(ctx context.Context, systemState *system.SystemState, modelL
 	}
 
 	name := config.Name
+	// The name comes from a gallery: refuse one that would build a path
+	// outside the backends path before anything is written.
+	if err := ValidateBackendName(name); err != nil {
+		return err
+	}
 	backendPath := filepath.Join(systemState.Backend.BackendsPath, name)
 	// Clean up legacy flat-layout artefacts: earlier dev builds of the
 	// golang backends dropped the compiled binary directly at
@@ -306,10 +380,13 @@ func InstallBackend(ctx context.Context, systemState *system.SystemState, modelL
 	// Mirrors the atomic-swap UpgradeBackend already performs.
 	stagingPath := backendPath + ".install-tmp"
 	backupPath := backendPath + ".install-backup"
-	// Clean any stale staging/backup dirs from a prior interrupted attempt
-	// (best-effort; a missing dir is the common case).
+	// Clean a stale staging dir from a prior interrupted attempt
+	// (best-effort; a missing dir is the common case). A stale backup can be
+	// the last build that worked, so it is moved aside, never deleted.
 	_ = os.RemoveAll(stagingPath)
-	_ = os.RemoveAll(backupPath)
+	if err := keepPreviousBuild(backupPath); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(stagingPath, 0750); err != nil {
 		return fmt.Errorf("failed to create staging path: %v", err)
 	}
@@ -324,6 +401,13 @@ func InstallBackend(ctx context.Context, systemState *system.SystemState, modelL
 	downloadOpts, optsErr := backendDownloadOptions(config, requireIntegrity)
 	if optsErr != nil {
 		return fmt.Errorf("backend %q: %w", config.Name, optsErr)
+	}
+	downloadOpts = append(downloadOpts, downloader.WithStagingDir(systemState.StagingPath))
+	if config.MaxBytes > 0 {
+		downloadOpts = append(downloadOpts, downloader.WithMaxBytes(config.MaxBytes))
+	}
+	if config.Stage != nil {
+		downloadOpts = append(downloadOpts, downloader.WithStageReporter(config.Stage))
 	}
 
 	// PreferDevelopmentBackends installs the development image as the primary URI,
@@ -423,6 +507,10 @@ func InstallBackend(ctx context.Context, systemState *system.SystemState, modelL
 		return fmt.Errorf("not a valid backend: run file not found %q", stagedRunFile)
 	}
 
+	if config.Stage != nil {
+		config.Stage(StageWriting)
+	}
+
 	// Create metadata for the backend (written into the staged dir so the
 	// atomic swap brings a complete, self-describing backend into place).
 	metadata := &BackendMetadata{
@@ -431,11 +519,12 @@ func InstallBackend(ctx context.Context, systemState *system.SystemState, modelL
 		InstalledAt: time.Now().Format(time.RFC3339),
 		Version:     config.Version,
 		URI:         string(uri),
+		Library:     config.Library,
 	}
 
 	// Record the OCI digest for upgrade detection (non-fatal on failure)
-	if uri.LooksLikeOCI() {
-		digest, digestErr := oci.GetImageDigest(string(uri), "", nil, nil)
+	if uri.LooksLikeRegistryOCI() {
+		digest, digestErr := lookupImageDigest(uri.OCIReference())
 		if digestErr != nil {
 			xlog.Warn("Failed to get OCI image digest for backend", "uri", string(uri), "error", digestErr)
 		} else {
@@ -453,10 +542,12 @@ func InstallBackend(ctx context.Context, systemState *system.SystemState, modelL
 
 	// Atomic swap: move any existing install aside, move the staged dir into
 	// place, and roll the old one back if the final rename fails.
+	replaced := false
 	if _, statErr := os.Stat(backendPath); statErr == nil {
 		if err := os.Rename(backendPath, backupPath); err != nil {
 			return fmt.Errorf("failed to move current backend to backup: %w", err)
 		}
+		replaced = true
 	}
 	if err := os.Rename(stagingPath, backendPath); err != nil {
 		xlog.Error("Failed to move new backend into place, restoring backup", "error", err)
@@ -465,9 +556,31 @@ func InstallBackend(ctx context.Context, systemState *system.SystemState, modelL
 		}
 		return fmt.Errorf("failed to move new backend into place: %w", err)
 	}
-	_ = os.RemoveAll(backupPath)
 
-	return RegisterBackends(systemState, modelLoader)
+	if replaced && options.startCheck != nil {
+		// The replaced build stays at backupPath until the new one starts
+		// from its final path, and goes back when it does not.
+		if err := options.startCheck(ctx, filepath.Join(backendPath, runFile)); err != nil {
+			// The code says that the new build did not start; the readers
+			// word the code, so the text is the bare cause.
+			return rollbackSwap(ctx, systemState, modelLoader, UpgradeFailureStart, err, backendPath, backupPath)
+		}
+	}
+	if err := registerBackends(systemState, modelLoader); err != nil {
+		if replaced && options.startCheck != nil {
+			return rollbackSwap(ctx, systemState, modelLoader, UpgradeFailureSwap, fmt.Errorf("failed to register backends after install: %w", err), backendPath, backupPath)
+		}
+		// The new build is in place but not registered: the replaced one
+		// stays at backupPath, where the next install moves it aside.
+		if replaced {
+			xlog.Warn("Keeping the replaced build after a failed registration", "path", filepath.Base(backupPath))
+		}
+		return err
+	}
+	if err := os.RemoveAll(backupPath); err != nil {
+		xlog.Warn("Could not remove the replaced build after the install", "path", filepath.Base(backupPath), "error", err)
+	}
+	return nil
 }
 
 func DeleteBackendFromSystem(systemState *system.SystemState, name string) error {
@@ -489,7 +602,16 @@ func DeleteBackendFromSystem(systemState *system.SystemState, name string) error
 			}
 		}
 		if !ok {
-			return fmt.Errorf("backend %q: %w", name, ErrBackendNotFound)
+			// The listing leaves out a meta whose concrete is gone. Look for
+			// that meta directory on disk, so that it can still be removed.
+			dir, found, err := findOrphanMeta(systemState.Backend.BackendsPath, name)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return fmt.Errorf("backend %q: %w", name, ErrBackendNotFound)
+			}
+			backend = SystemBackend{Name: dir, IsMeta: true}
 		}
 	}
 
@@ -555,9 +677,130 @@ func DeleteBackendFromSystem(systemState *system.SystemState, name string) error
 		} else {
 			return statErr
 		}
+		return os.RemoveAll(backendDirectory)
 	}
 
-	return os.RemoveAll(backendDirectory)
+	if err := os.RemoveAll(backendDirectory); err != nil {
+		return err
+	}
+	// A meta that points at the removed concrete has nothing left to run.
+	// Kept, it would make Exists(meta) true, and an install of the meta
+	// would return early as "already installed".
+	return removeMetasFor(systemState.Backend.BackendsPath, filepath.Base(backendDirectory))
+}
+
+// removeMetasFor removes every meta backend directory in backendsPath whose
+// metadata points at the concrete backend.
+func removeMetasFor(backendsPath, concrete string) error {
+	entries, err := os.ReadDir(backendsPath)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !e.IsDir() || isSwapDir(e.Name()) {
+			continue
+		}
+		dir := filepath.Join(backendsPath, e.Name())
+		metadata, err := readBackendMetadata(dir)
+		if err != nil {
+			// The concrete is already gone: one unreadable directory must
+			// not fail the delete or stop the check of the others.
+			xlog.Warn("Could not read backend metadata while removing the metas of a deleted backend", "dir", e.Name(), "error", err)
+			continue
+		}
+		if metadata == nil || metadata.MetaBackendFor != concrete {
+			continue
+		}
+		xlog.Debug("Deleting meta backend of the deleted concrete backend", "meta", e.Name(), "concrete", concrete)
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// findOrphanMeta finds the directory in backendsPath of the meta backend
+// called name whose concrete backend directory is missing.
+func findOrphanMeta(backendsPath, name string) (string, bool, error) {
+	entries, err := os.ReadDir(backendsPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	for _, e := range entries {
+		if !e.IsDir() || isSwapDir(e.Name()) {
+			continue
+		}
+		metadata, err := readBackendMetadata(filepath.Join(backendsPath, e.Name()))
+		if err != nil {
+			return "", false, err
+		}
+		if metadata == nil || metadata.MetaBackendFor == "" {
+			continue
+		}
+		if e.Name() != name && metadata.Name != name {
+			continue
+		}
+		if !concreteMissing(backendsPath, metadata.MetaBackendFor) {
+			continue
+		}
+		return e.Name(), true, nil
+	}
+	return "", false, nil
+}
+
+// concreteMissing reports whether the concrete backend directory of a meta
+// is gone from basePath. Any other stat error counts as present, so that an
+// unreadable directory does not hide a meta.
+func concreteMissing(basePath, concrete string) bool {
+	_, err := os.Stat(filepath.Join(basePath, concrete))
+	return errors.Is(err, os.ErrNotExist)
+}
+
+// BackendAvailability answers whether a backend can serve models for this
+// server: installed and runnable on a single node, or installed on a healthy
+// worker when inference runs on a cluster.
+type BackendAvailability func(name string) (bool, error)
+
+// LocalBackendAvailability reports the backends installed on this host.
+func LocalBackendAvailability(systemState *system.SystemState) BackendAvailability {
+	return func(name string) (bool, error) {
+		backends, err := ListSystemBackends(systemState)
+		if err != nil {
+			return false, err
+		}
+		b, ok := backends.Get(name)
+		return ok && isBackendRunnable(b), nil
+	}
+}
+
+// AvailableOnCluster reports whether a cluster-wide listing shows the backend
+// on at least one healthy node. Such entries describe workers, not local
+// files, so presence is the test, and only nodes the router may place a load
+// on count. Workers list only concrete backends and keep alias resolution to
+// themselves, so a name is also matched against each entry's alias: a model
+// naming the alias runs on the worker that holds the concrete.
+func AvailableOnCluster(backends SystemBackends, name string) bool {
+	if b, ok := backends.Get(name); ok && servedByHealthyNode(b) {
+		return true
+	}
+	for _, b := range backends {
+		if b.Metadata != nil && b.Metadata.Alias == name && servedByHealthyNode(b) {
+			return true
+		}
+	}
+	return false
+}
+
+func servedByHealthyNode(b SystemBackend) bool {
+	for _, n := range b.Nodes {
+		if n.NodeStatus == "healthy" {
+			return true
+		}
+	}
+	return false
 }
 
 // isBackendRunnable reports whether the given backend entry can actually be
@@ -624,65 +867,130 @@ func (b SystemBackends) GetAll() []SystemBackend {
 	return backends
 }
 
+// collectedBackend is one backend directory as scanned from its root,
+// before cross-root cleaning.
+type collectedBackend struct {
+	basePath string
+	metadata *BackendMetadata
+	isSystem bool
+}
+
+// collectBackendDir reads one backend directory's optional metadata.json
+// into the root's collection.
+func collectBackendDir(basePath, dir string, isSystem bool, entries map[string]collectedBackend) error {
+	metadata := &BackendMetadata{Name: dir}
+	if _, err := os.Stat(filepath.Join(basePath, dir, metadataFile)); err == nil {
+		m, rerr := readBackendMetadata(filepath.Join(basePath, dir))
+		if rerr != nil {
+			return rerr
+		}
+		if m != nil {
+			metadata = m
+		}
+	}
+	entries[dir] = collectedBackend{basePath: basePath, metadata: metadata, isSystem: isSystem}
+	return nil
+}
+
+// collectRoot scans one backends root into its own collection. Metadata
+// errors: warn-and-skip when lenient (system root), hard error otherwise
+// (user-managed root).
+func collectRoot(basePath string, isSystem, lenient bool) (map[string]collectedBackend, error) {
+	entries := make(map[string]collectedBackend)
+	dirEntries, err := os.ReadDir(basePath)
+	if err != nil {
+		return entries, err
+	}
+	for _, e := range dirEntries {
+		if !e.IsDir() || isSwapDir(e.Name()) {
+			continue
+		}
+		if cerr := collectBackendDir(basePath, e.Name(), isSystem, entries); cerr != nil {
+			if !lenient {
+				return nil, cerr
+			}
+			xlog.Warn("Skipping backend with unreadable metadata", "dir", e.Name(), "error", cerr)
+		}
+	}
+	return entries, nil
+}
+
+// swapDirSuffixes name the directories an install or an upgrade keeps next
+// to a backend while it replaces it: the staged new build, the previous build
+// kept until the new one starts, and a failed build moved aside. They are not
+// backends. Listing one registered it under a name like "x.backup", and an
+// unreadable metadata file in it failed the whole listing in the middle of a
+// swap.
+var swapDirSuffixes = []string{".upgrade-tmp", ".backup", ".install-tmp", ".install-backup", failedSuffix}
+
+func isSwapDir(name string) bool {
+	if isKeptDir(name) {
+		return true
+	}
+	for _, suffix := range swapDirSuffixes {
+		if strings.HasSuffix(name, suffix) && len(name) > len(suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 func ListSystemBackends(systemState *system.SystemState) (SystemBackends, error) {
-	// Gather backends from system and user paths, then resolve alias conflicts by capability.
 	backends := make(SystemBackends)
 
-	// System-provided backends
-	if systemBackends, err := os.ReadDir(systemState.Backend.BackendsSystemPath); err == nil {
-		for _, systemBackend := range systemBackends {
-			if systemBackend.IsDir() {
-				run := filepath.Join(systemState.Backend.BackendsSystemPath, systemBackend.Name(), runFile)
-				if _, err := os.Stat(run); err == nil {
-					backends[systemBackend.Name()] = SystemBackend{
-						Name:     systemBackend.Name(),
-						RunFile:  run,
-						IsMeta:   false,
-						IsSystem: true,
-						Metadata: nil,
-					}
-				}
-			}
+	// 1. Scan each root separately.
+	systemEntries, err := collectRoot(systemState.Backend.BackendsSystemPath, true, true)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			xlog.Debug("No system backends found")
+		} else {
+			xlog.Warn("Failed to read system backends, proceeding with user-managed backends", "error", err)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		xlog.Warn("Failed to read system backends, proceeding with user-managed backends", "error", err)
-	} else if errors.Is(err, os.ErrNotExist) {
-		xlog.Debug("No system backends found")
 	}
-
-	// User-managed backends and alias collection
-	entries, err := os.ReadDir(systemState.Backend.BackendsPath)
+	managedEntries, err := collectRoot(systemState.Backend.BackendsPath, false, false)
 	if err != nil {
 		return nil, err
 	}
 
+	// 2. Clean the system collection against the user-managed one:
+	//    - a user-managed backend shadows a same-named system backend
+	//    - a user-managed alias member takes over its whole alias group:
+	//      resolution must never mix the roots (and their possibly
+	//      different versions) within one backend family, and a stale
+	//      system variant may not work with newer models, so the whole
+	//      system family becomes invisible, concrete names included
+	managedAliases := make(map[string]bool)
+	for _, e := range managedEntries {
+		if e.metadata.Alias != "" {
+			managedAliases[e.metadata.Alias] = true
+		}
+	}
+	for name, e := range systemEntries {
+		if _, shadowed := managedEntries[name]; shadowed {
+			delete(systemEntries, name)
+		} else if e.metadata.Alias != "" && managedAliases[e.metadata.Alias] {
+			delete(systemEntries, name)
+		}
+	}
+
+	// 3. Merge — disjoint by construction after cleaning.
+	entriesByDir := managedEntries
+	for name, e := range systemEntries {
+		entriesByDir[name] = e
+	}
+
+	// 4. Build concrete entries, alias candidacies and meta indirection
+	//    from the merged collection, in sorted order.
+	dirs := make([]string, 0, len(entriesByDir))
+	for dir := range entriesByDir {
+		dirs = append(dirs, dir)
+	}
+	slices.Sort(dirs)
+
 	aliasGroups := make(map[string][]backendCandidate)
-	metaMap := make(map[string]*BackendMetadata)
-
-	for _, e := range entries {
-		if !e.IsDir() {
-			continue
-		}
-		dir := e.Name()
-		run := filepath.Join(systemState.Backend.BackendsPath, dir, runFile)
-
-		var metadata *BackendMetadata
-		metadataPath := filepath.Join(systemState.Backend.BackendsPath, dir, metadataFile)
-		if _, err := os.Stat(metadataPath); os.IsNotExist(err) {
-			metadata = &BackendMetadata{Name: dir}
-		} else {
-			m, rerr := readBackendMetadata(filepath.Join(systemState.Backend.BackendsPath, dir))
-			if rerr != nil {
-				return nil, rerr
-			}
-			if m == nil {
-				metadata = &BackendMetadata{Name: dir}
-			} else {
-				metadata = m
-			}
-		}
-
-		metaMap[dir] = metadata
+	for _, dir := range dirs {
+		entry := entriesByDir[dir]
+		run := filepath.Join(entry.basePath, dir, runFile)
 
 		// Concrete-backend entry
 		if _, err := os.Stat(run); err == nil {
@@ -690,22 +998,27 @@ func ListSystemBackends(systemState *system.SystemState) (SystemBackends, error)
 				Name:     dir,
 				RunFile:  run,
 				IsMeta:   false,
-				Metadata: metadata,
+				IsSystem: entry.isSystem,
+				Metadata: entry.metadata,
 			}
 		}
 
 		// Alias candidates
-		if metadata.Alias != "" {
-			aliasGroups[metadata.Alias] = append(aliasGroups[metadata.Alias], backendCandidate{name: dir, runFile: run})
+		if entry.metadata.Alias != "" {
+			aliasGroups[entry.metadata.Alias] = append(aliasGroups[entry.metadata.Alias],
+				backendCandidate{name: dir, runFile: run, isSystem: entry.isSystem, metadata: entry.metadata})
 		}
 
-		// Meta backends indirection
-		if metadata.MetaBackendFor != "" {
-			backends[metadata.Name] = SystemBackend{
-				Name:     metadata.Name,
-				RunFile:  filepath.Join(systemState.Backend.BackendsPath, metadata.MetaBackendFor, runFile),
+		// Meta backends indirection. A meta whose concrete directory is
+		// gone is left out: Exists and Get must not report a backend that
+		// has nothing to run. DeleteBackendFromSystem still finds it on disk.
+		if entry.metadata.MetaBackendFor != "" && !concreteMissing(entry.basePath, entry.metadata.MetaBackendFor) {
+			backends[entry.metadata.Name] = SystemBackend{
+				Name:     entry.metadata.Name,
+				RunFile:  filepath.Join(entry.basePath, entry.metadata.MetaBackendFor, runFile),
 				IsMeta:   true,
-				Metadata: metadata,
+				IsSystem: entry.isSystem,
+				Metadata: entry.metadata,
 			}
 		}
 	}
@@ -713,6 +1026,32 @@ func ListSystemBackends(systemState *system.SystemState) (SystemBackends, error)
 	// Resolve aliases using system capability preferences
 	tokens := systemState.BackendPreferenceTokens()
 	for alias, cands := range aliasGroups {
+		// First-token-match depends on candidate order: sort by name so
+		// resolution is deterministic by construction, not by scan order.
+		slices.SortFunc(cands, func(a, b backendCandidate) int {
+			return strings.Compare(a.name, b.name)
+		})
+		if systemState.PreferDevelopmentBackends {
+			_, _, suffix := getFallbackTagValues(systemState)
+			var development, stable []backendCandidate
+			for _, c := range cands {
+				if !isBackendRunnable(SystemBackend{RunFile: c.runFile}) ||
+					!systemState.IsBackendCompatible(c.name, c.metadata.URI) {
+					continue
+				}
+				if strings.HasSuffix(c.name, "-"+suffix) {
+					development = append(development, c)
+				} else {
+					stable = append(stable, c)
+				}
+			}
+			// Filter only the enabled path. Partitioning preserves lexical order
+			// and lets development preference precede hardware token ranking.
+			cands = stable
+			if len(development) > 0 {
+				cands = development
+			}
+		}
 		chosen := backendCandidate{}
 		// Try preference tokens
 		for _, t := range tokens {
@@ -738,12 +1077,17 @@ func ListSystemBackends(systemState *system.SystemState) (SystemBackends, error)
 		if chosen.runFile == "" {
 			continue
 		}
-		md := metaMap[chosen.name]
+		if existing, ok := backends[alias]; ok && !existing.IsSystem && chosen.isSystem {
+			// A system-derived alias never hijacks a user-managed
+			// backend of the same name, including meta indirection.
+			continue
+		}
 		backends[alias] = SystemBackend{
 			Name:     alias,
 			RunFile:  chosen.runFile,
 			IsMeta:   false,
-			Metadata: md,
+			IsSystem: chosen.isSystem,
+			Metadata: chosen.metadata,
 		}
 	}
 

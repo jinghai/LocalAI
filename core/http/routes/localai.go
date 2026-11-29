@@ -1,10 +1,13 @@
 package routes
 
 import (
+	"context"
 	"github.com/labstack/echo/v4"
 	echomiddleware "github.com/labstack/echo/v4/middleware"
 	"github.com/mudler/LocalAI/core/application"
 	"github.com/mudler/LocalAI/core/config"
+	"github.com/mudler/LocalAI/core/gallery/remotemodel"
+	addonendpoints "github.com/mudler/LocalAI/core/http/endpoints/addons"
 	"github.com/mudler/LocalAI/core/http/endpoints/localai"
 	mcpTools "github.com/mudler/LocalAI/core/http/endpoints/mcp"
 	"github.com/mudler/LocalAI/core/http/middleware"
@@ -22,6 +25,35 @@ import (
 	echoswagger "github.com/swaggo/echo-swagger"
 )
 
+// RegisterLibrarySourceRoutes registers the library-source routes. On a
+// combined or owner process they work on the local store. On a frontend with
+// add-ons on they forward to the owner, which is the only writer, after the
+// actor middleware. On a frontend with add-ons off there is no owner to reach,
+// and they answer unavailable.
+func RegisterLibrarySourceRoutes(router *echo.Echo, app *application.Application, appConfig *config.ApplicationConfig, adminMiddleware echo.MiddlewareFunc) {
+	librarySources := localai.LibrarySourcesEndpoints{Admin: app.LibraryAdmin()}
+	mws := []echo.MiddlewareFunc{adminMiddleware}
+	if app.AddonFrontend() {
+		if !app.AddonsEnabled() {
+			refuse := middleware.LibrarySourcesOnOwner()
+			router.GET("/api/library/sources", refuse, adminMiddleware)
+			router.POST("/api/library/sources", refuse, adminMiddleware)
+			router.POST("/api/library/sources/:id/enable", refuse, adminMiddleware)
+			router.POST("/api/library/sources/:id/disable", refuse, adminMiddleware)
+			router.PUT("/api/library/sources/:id", refuse, adminMiddleware)
+			router.DELETE("/api/library/sources/:id", refuse, adminMiddleware)
+			return
+		}
+		mws = append(mws, localai.LibraryActor(app))
+	}
+	router.GET("/api/library/sources", librarySources.List(), mws...)
+	router.POST("/api/library/sources", librarySources.Add(), mws...)
+	router.POST("/api/library/sources/:id/enable", librarySources.SetEnabled(true), mws...)
+	router.POST("/api/library/sources/:id/disable", librarySources.SetEnabled(false), mws...)
+	router.PUT("/api/library/sources/:id", librarySources.Update(), mws...)
+	router.DELETE("/api/library/sources/:id", librarySources.Remove(), mws...)
+}
+
 func RegisterLocalAIRoutes(router *echo.Echo,
 	requestExtractor *middleware.RequestExtractor,
 	cl *config.ModelConfigLoader,
@@ -32,7 +64,6 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 	evaluator *templates.Evaluator,
 	app *application.Application,
 	adminMiddleware echo.MiddlewareFunc,
-	mcpJobsMw echo.MiddlewareFunc,
 	mcpMw echo.MiddlewareFunc) {
 
 	// Themed index first, then the library's wildcard for its own assets.
@@ -41,21 +72,35 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 		c.URLs = []string{"doc.json"}
 	}))
 
+	// Library sources of the add-on, backend and model kinds: the same store
+	// and functions as `local-ai library`. Administrators only.
+	RegisterLibrarySourceRoutes(router, app, appConfig, adminMiddleware)
+
+	motion := localai.NewMotionEndpoints(app)
+	router.POST("/api/motion/sessions", motion.Create)
+	router.GET("/api/motion/sessions/:id", motion.Get)
+	router.DELETE("/api/motion/sessions/:id", motion.Delete)
+	router.GET("/api/motion/sessions/:id/poses", motion.Poses)
+	router.POST("/api/motion/sessions/:id/tickets", motion.Ticket)
+
+	// Remotes: a saved address and key of another LocalAI or an
+	// OpenAI-compatible or Anthropic endpoint, whose models become entries
+	// here. Admin only. They are not part of the model gallery: a server that
+	// turns the gallery off can still connect a remote, so these routes stay
+	// outside the gallery block. The service writes model configs through the
+	// config loader and needs no gallery service. The provider is read for
+	// every request: the service is built after the routes exist and is nil
+	// when its store could not be opened.
+	registerRemoteRoutes(router, app.Remotes, adminMiddleware)
+	registerFederationRoutes(router, app.Federation, adminMiddleware)
+
 	// LocalAI API endpoints
 	if !appConfig.DisableGalleryEndpoint {
-		// Import model page
-		router.GET("/import-model", func(c echo.Context) error {
-			return c.Render(200, "views/model-editor", map[string]any{
-				"Title":                  "LocalAI - Import Model",
-				"BaseURL":                middleware.BaseURL(c),
-				"Version":                internal.PrintableVersion(),
-				"DisableRuntimeSettings": appConfig.DisableRuntimeSettings,
-			})
-		}, adminMiddleware)
-
-		// Edit model page
-		router.GET("/models/edit/:name", localai.GetEditModelPage(cl, appConfig), adminMiddleware)
-		modelGalleryEndpointService := localai.CreateModelGalleryEndpointService(appConfig.Galleries, appConfig.BackendGalleries, appConfig.SystemState, galleryService, cl)
+		// The old server-rendered import and edit pages are gone. Both URLs
+		// redirect to the React routes so bookmarks still work.
+		router.GET("/import-model", ImportModelRedirect, adminMiddleware)
+		router.GET("/models/edit/:name", EditModelRedirect, adminMiddleware)
+		modelGalleryEndpointService := localai.CreateModelGalleryEndpointService(appConfig, galleryService, cl)
 		router.POST("/models/apply", modelGalleryEndpointService.ApplyModelGalleryEndpoint(), adminMiddleware)
 		router.POST("/models/delete/:name", modelGalleryEndpointService.DeleteModelGalleryEndpoint(), adminMiddleware)
 
@@ -69,30 +114,96 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 			appConfig.SystemState,
 			galleryService,
 			app.UpgradeChecker())
-		router.POST("/backends/apply", backendGalleryEndpointService.ApplyBackendEndpoint(appConfig.SystemState), adminMiddleware)
+		router.POST("/backends/apply", backendGalleryEndpointService.ApplyBackendEndpoint(appConfig.SystemState), adminMiddleware, middleware.RequireBackendInstallEnabled(appConfig))
+		if lib := app.BackendLibrary(); lib != nil {
+			// On a frontend the owner resolves the entry and this node installs
+			// it, so the request carries the actor that the owner checks.
+			libMws := []echo.MiddlewareFunc{adminMiddleware}
+			if app.AddonFrontend() {
+				libMws = append(libMws, localai.LibraryActor(app))
+			}
+			refuseWhileRun := func() error {
+				if runs := app.UpgradeRuns(); runs != nil {
+					return runs.RefuseIfActive()
+				}
+				return nil
+			}
+			router.POST("/backends/library/install", localai.InstallBackendFromLibraryEndpoint(app.LibraryJobs(), galleryService, refuseWhileRun), append(libMws, middleware.RequireBackendInstallEnabled(appConfig))...)
+			router.GET("/backends/library/updates", localai.BackendLibraryUpdatesEndpoint(lib), libMws...)
+		} else if app.AddonFrontend() {
+			refuse := middleware.LibrarySourcesOnOwner()
+			router.POST("/backends/library/install", refuse, adminMiddleware)
+			router.GET("/backends/library/updates", refuse, adminMiddleware)
+		}
 		router.POST("/backends/delete/:name", backendGalleryEndpointService.DeleteBackendEndpoint(), adminMiddleware)
 		router.GET("/backends", backendGalleryEndpointService.ListBackendsEndpoint(), adminMiddleware)
 		router.GET("/backends/available", backendGalleryEndpointService.ListAvailableBackendsEndpoint(appConfig.SystemState, ClusterCapabilityProviderFor(app), ClusterInstalledProviderFor(app)), adminMiddleware)
-		router.GET("/backends/known", backendGalleryEndpointService.ListKnownBackendsEndpoint(appConfig.SystemState), adminMiddleware)
+		router.GET("/backends/known", backendGalleryEndpointService.ListKnownBackendsEndpoint(appConfig.SystemState, ClusterInstalledProviderFor(app)), adminMiddleware)
 		router.GET("/backends/galleries", backendGalleryEndpointService.ListBackendGalleriesEndpoint(), adminMiddleware)
 		router.GET("/backends/jobs/:uuid", backendGalleryEndpointService.GetOpStatusEndpoint(), adminMiddleware)
 		router.GET("/backends/upgrades", backendGalleryEndpointService.GetUpgradesEndpoint(), adminMiddleware)
 		router.POST("/backends/upgrades/check", backendGalleryEndpointService.CheckUpgradesEndpoint(), adminMiddleware)
-		router.POST("/backends/upgrade/:name", backendGalleryEndpointService.UpgradeBackendEndpoint(), adminMiddleware)
+		// Read model and a check that waits. The checker is nil-safe, so a
+		// server without one answers with disabled sources.
+		router.GET("/backends/updates", localai.BackendUpdatesEndpoint(app.UpgradeChecker()), adminMiddleware)
+		router.POST("/backends/updates/check", localai.CheckBackendUpdatesEndpoint(app.UpgradeChecker()), adminMiddleware)
+		runDeps := UpgradeRunDepsFor(app)
+		// The single upgrade routes start an upgrade run of one item, and
+		// keep their answer for existing clients (see BackendUpgradeViaRun).
+		router.POST("/backends/upgrade/:name", localai.BackendUpgradeViaRun(runDeps, backendGalleryEndpointService.UpgradeGuard(), backendGalleryEndpointService.UpgradeBackendEndpoint(), localai.APIBackendUpgradeAnswer), adminMiddleware, middleware.RequireBackendInstallEnabled(appConfig))
+		// Model updates: the read model and a check that waits. Models never
+		// update automatically; the check installs nothing.
+		modelUpdates := func() localai.ModelUpdatesProvider {
+			if svc := app.ModelUpdates(); svc != nil {
+				return svc
+			}
+			return nil
+		}
+		router.GET("/api/models/updates", localai.ModelUpdatesEndpoint(modelUpdates), adminMiddleware)
+		router.POST("/api/models/updates/check", localai.CheckModelUpdatesEndpoint(modelUpdates), adminMiddleware)
+		upgradeDeps := localai.ModelUpgradeDeps{Gallery: galleryService, Upgrader: app.ModelUpgrader, Updates: app.ModelUpdates, Runs: runDeps}
+		router.POST("/api/models/upgrade/:name", localai.UpgradeModelEndpoint(upgradeDeps), adminMiddleware)
+		router.POST("/api/models/:name/upgrade/retry", localai.RetryModelUpgradeEndpoint(upgradeDeps), adminMiddleware)
+		router.POST("/api/models/:name/remove-old", localai.RemoveOldModelVersionEndpoint(upgradeDeps), adminMiddleware)
+		router.PUT("/api/models/:name/hold", localai.SetModelHoldEndpoint(upgradeDeps), adminMiddleware)
+		// Upgrade runs: the server-owned update of several backends, models
+		// and add-ons as one run. Administrators only.
+		router.POST("/api/updates/runs/preview", localai.PreviewUpgradeRunEndpoint(runDeps), adminMiddleware)
+		router.POST("/api/updates/runs", localai.StartUpgradeRunEndpoint(runDeps), adminMiddleware)
+		router.GET("/api/updates/runs", localai.ListUpgradeRunsEndpoint(runDeps), adminMiddleware)
+		router.GET("/api/updates/runs/:id", localai.GetUpgradeRunEndpoint(runDeps), adminMiddleware)
+		router.POST("/api/updates/runs/:id/cancel", localai.CancelUpgradeRunEndpoint(runDeps), adminMiddleware)
+		router.POST("/api/updates/runs/:id/items/:key/cancel", localai.CancelUpgradeRunItemEndpoint(runDeps), adminMiddleware)
+		router.POST("/api/updates/runs/:id/retry", localai.RetryUpgradeRunEndpoint(runDeps), adminMiddleware)
+		router.DELETE("/api/updates/runs/:id", localai.DismissUpgradeRunEndpoint(runDeps), adminMiddleware)
+		router.POST("/api/models/:name/adopt", localai.AdoptModelEndpoint(upgradeDeps), adminMiddleware)
 		// Custom model import endpoint
-		router.POST("/models/import", localai.ImportModelEndpoint(cl, galleryService, appConfig), adminMiddleware)
+		router.POST("/models/import", localai.ImportModelEndpoint(cl, galleryService, appConfig, opcache), adminMiddleware)
 
 		// URI model import endpoint
 		router.POST("/models/import-uri", localai.ImportModelURIEndpoint(cl, appConfig, galleryService, opcache), adminMiddleware)
 
+		// Search of remote providers for models to import. Admin only, like
+		// the import it feeds: the server makes the outbound requests.
+		router.GET("/api/models/search", localai.ModelSearchEndpoint(app.ModelSearch(), cl), adminMiddleware)
+		// The sources that can be searched and which of them a person has on.
+		// An add-on can provide a source; the choice is per person.
+		router.GET("/api/models/search/sources", localai.ModelSearchSourcesEndpoint(app.ModelSearch()), adminMiddleware)
+		router.PUT("/api/models/search/sources", localai.ModelSearchSetSourcesEndpoint(app.ModelSearch()), adminMiddleware)
+		// What one search result offers, and what it would need in memory.
+		// The two make the upstream calls of a repository listing and a
+		// GGUF header read; both are cached and rate limited per process.
+		router.GET("/api/models/remote/files", localai.RemoteModelFilesEndpoint(remotemodel.Shared(), cl), adminMiddleware)
+		router.GET("/api/models/remote/estimate", localai.RemoteModelEstimateEndpoint(remotemodel.Shared()), adminMiddleware)
+
 		// Custom model edit endpoint
-		router.POST("/models/edit/:name", localai.EditModelEndpoint(cl, galleryService, appConfig, modelRevisionLifecycleFor(app)), adminMiddleware)
+		router.POST("/models/edit/:name", localai.EditModelEndpoint(cl, galleryService, appConfig, app.ModelRevisionLifecycle()), adminMiddleware)
 
 		// List model aliases endpoint
 		router.GET("/api/aliases", localai.ListAliasesEndpoint(cl), adminMiddleware)
 
 		// Toggle model enable/disable endpoint
-		router.PUT("/models/toggle-state/:name/:action", localai.ToggleStateModelEndpoint(cl, galleryService, appConfig, modelRevisionLifecycleFor(app)), adminMiddleware)
+		router.PUT("/models/toggle-state/:name/:action", localai.ToggleStateModelEndpoint(cl, galleryService, appConfig, app.ModelRevisionLifecycle()), adminMiddleware)
 
 		// Toggle model pinned status endpoint
 		router.PUT("/models/toggle-pinned/:name/:action", localai.TogglePinnedModelEndpoint(cl, appConfig, func() {
@@ -114,6 +225,12 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 		depthHandler,
 		requestExtractor.BuildFilteredFirstAvailableDefaultModel(config.BuildUsecaseFilterFn(config.FLAG_DEPTH)),
 		requestExtractor.SetModelAndConfig(func() schema.LocalAIRequest { return new(schema.DepthRequest) }))
+
+	forecastHandler := localai.ForecastEndpoint(cl, ml, appConfig)
+	router.POST("/v1/forecast",
+		forecastHandler,
+		requestExtractor.BuildFilteredFirstAvailableDefaultModel(config.BuildUsecaseFilterFn(config.FLAG_FORECAST)),
+		requestExtractor.SetModelAndConfig(func() schema.LocalAIRequest { return new(schema.ForecastRequest) }))
 
 	// Face recognition endpoints
 	faceMw := []echo.MiddlewareFunc{
@@ -171,11 +288,37 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 		return nil
 	}))
 
+	// Cancel one load attempt. Admin only. It is deliberately not in the auth
+	// RouteFeatureRegistry: that registry meters modality use, and a cancel is
+	// management, not inference.
+	router.POST("/api/models/:id/load-cancel", localai.ModelLoadCancelEndpoint(func() *nodes.LoadCancelService {
+		if d := app.Distributed(); d != nil && d.Registry != nil {
+			return &nodes.LoadCancelService{Registry: d.Registry, Stopper: d.Unloader}
+		}
+		return nil
+	}, func(id string) bool {
+		_, ok := cl.GetModelConfig(id)
+		return ok
+	}), adminMiddleware)
+
+	// Failover chains: reads and the event stream use standard auth (any
+	// authenticated caller may watch chain health); pin/unpin are admin-only
+	// since they override the routing decision for every caller of the chain.
+	fm := app.FailoverManager()
+	router.GET("/api/failover", localai.ListFailoverChainsEndpoint(fm))
+	router.GET("/api/failover/events", localai.FailoverEventsEndpoint(fm))
+	router.GET("/api/failover/:chain", localai.GetFailoverChainEndpoint(fm))
+	router.POST("/api/failover/:chain/pin", localai.PinFailoverTargetEndpoint(fm), adminMiddleware)
+	router.DELETE("/api/failover/:chain/pin", localai.UnpinFailoverTargetEndpoint(fm), adminMiddleware)
+
 	voiceProfiles := app.VoiceProfileStore()
+	// Every user with the audio speech feature creates and deletes their own
+	// profiles; the handlers apply the ownership rules (voiceprofile.Viewer),
+	// and the feature itself is checked by the RouteFeatureRegistry.
 	router.GET("/api/voice-profiles", localai.ListVoiceProfilesEndpoint(voiceProfiles))
 	router.GET("/api/voice-profiles/:id/audio", localai.ServeVoiceProfileAudioEndpoint(voiceProfiles))
-	router.POST("/api/voice-profiles", localai.CreateVoiceProfileEndpoint(voiceProfiles), adminMiddleware)
-	router.DELETE("/api/voice-profiles/:id", localai.DeleteVoiceProfileEndpoint(voiceProfiles), adminMiddleware)
+	router.POST("/api/voice-profiles", localai.CreateVoiceProfileEndpoint(voiceProfiles))
+	router.DELETE("/api/voice-profiles/:id", localai.DeleteVoiceProfileEndpoint(voiceProfiles))
 
 	ttsHandler := localai.TTSEndpoint(cl, ml, appConfig, voiceProfiles)
 	router.POST("/tts",
@@ -229,6 +372,13 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 		requestExtractor.SetModelAndConfig(func() schema.LocalAIRequest { return new(schema.VideoRequest) }))
 
 	model3dHandler := localai.Model3DEndpoint(cl, ml, appConfig)
+	router.POST("/3d/animate",
+		localai.Model3DAnimationEndpoint(ml, appConfig),
+		middleware.UsageMiddleware(app.StatsRecorder(), app.FallbackUser()),
+		echomiddleware.BodyLimit("45M"),
+		middleware.TraceMiddleware(app),
+		requestExtractor.BuildFilteredFirstAvailableDefaultModel(config.BuildUsecaseFilterFn(config.FLAG_3D_ANIMATION)),
+		requestExtractor.SetModelAndConfig(func() schema.LocalAIRequest { return new(schema.Model3DAnimationRequest) }))
 	router.POST("/3d/generations",
 		model3dHandler,
 		requestExtractor.BuildFilteredFirstAvailableDefaultModel(config.BuildUsecaseFilterFn(config.FLAG_3D)),
@@ -269,10 +419,6 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 		router.POST("/api/backend-logs/:modelId/clear", localai.ClearBackendLogsEndpoint(ml), adminMiddleware)
 		router.GET("/ws/backend-logs/:modelId", localai.BackendLogsWebSocketEndpoint(ml), adminMiddleware)
 	}
-
-	// p2p
-	router.GET("/api/p2p", localai.ShowP2PNodes(appConfig), adminMiddleware)
-	router.GET("/api/p2p/token", localai.ShowP2PToken(appConfig), adminMiddleware)
 
 	// Score (logprob over candidate continuations) — admin-only smoke-test
 	// surface for the gRPC Score primitive. Production consumers should
@@ -326,8 +472,11 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 				"config_patch":        "/api/models/config-json/:name",
 				"autocomplete":        "/api/models/config-metadata/autocomplete/:provider",
 				"vram_estimate":       "/api/models/vram-estimate",
+				"model_storage":       "/api/models/storage",
 				"model_load_status":   "/api/models/:id/load-status",
+				"model_load_cancel":   "/api/models/:id/load-cancel",
 				"tts":                 "/tts",
+				"tts_voices":          "/v1/audio/voices",
 				"voice_profiles":      "/api/voice-profiles",
 				"transcription":       "/v1/audio/transcriptions",
 				"image_generation":    "/v1/images/generations",
@@ -345,6 +494,7 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 					"transcription":        "/v1/audio/transcriptions",
 					"diarization":          "/v1/audio/diarization",
 					"sound_classification": "/v1/audio/classification",
+					"tts_voices":           "/v1/audio/voices",
 					"image_generation":     "/v1/images/generations",
 				},
 				"config_management": map[string]string{
@@ -356,6 +506,7 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 				},
 				"model_management": map[string]string{
 					"list_gallery": "/models/available",
+					"storage":      "/api/models/storage",
 					"install":      "/models/apply",
 					"delete":       "/models/delete/:name",
 					"edit":         "/models/edit/:name",
@@ -363,9 +514,12 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 					"reload":       "/models/reload",
 					"list_aliases": "/api/aliases",
 					"load_status":  "/api/models/:id/load-status",
+					"load_cancel":  "/api/models/:id/load-cancel",
 				},
+				// #nosec G101 -- route paths, not credentials.
 				"ai_functions": map[string]string{
 					"tts":            "/tts",
+					"tts_voices":     "/v1/audio/voices",
 					"voice_profiles": "/api/voice-profiles",
 					"vad":            "/vad",
 					"video":          "/video",
@@ -373,6 +527,8 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 					"detection":      "/v1/detection",
 					"tokenize":       "/v1/tokenize",
 					"detokenize":     "/v1/detokenize",
+					"slots_save":     "/v1/slots/save",
+					"slots_restore":  "/v1/slots/restore",
 				},
 				"monitoring": monitoringRoutes,
 				"mcp": map[string]string{
@@ -382,13 +538,11 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 					"resources":        "/v1/mcp/resources/:model",
 				},
 				"p2p": map[string]string{
-					"nodes": "/api/p2p",
-					"token": "/api/p2p/token",
-				},
-				"agents": map[string]string{
-					"tasks":   "/api/agent/tasks",
-					"jobs":    "/api/agent/jobs",
-					"execute": "/api/agent/jobs/execute",
+					"status":        "/api/p2p/status",
+					"invites":       "/api/p2p/invites",
+					"devices":       "/api/p2p/devices",
+					"relays":        "/api/p2p/relays",
+					"split_workers": "/api/p2p/split-workers",
 				},
 				"settings": map[string]string{
 					"get":    "/api/settings",
@@ -400,6 +554,20 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 					"find":   "/stores/find",
 					"delete": "/stores/delete",
 				},
+				"chats": map[string]string{
+					"conversations": "/api/chats",
+					"agents":        "/api/chats/agents",
+					"triggers":      "/api/chats/triggers",
+					"connectors":    "/api/chats/connectors",
+				},
+				"agent_jobs": map[string]string{
+					"tasks":   "/api/agent/tasks",
+					"jobs":    "/api/agent/jobs",
+					"execute": "/api/agent/jobs/execute",
+				},
+				"collections": map[string]string{
+					"collections": "/api/collections",
+				},
 				"docs": map[string]string{
 					"swagger":      "/swagger/index.html",
 					"instructions": "/api/instructions",
@@ -409,11 +577,16 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 				"config_metadata": true,
 				"config_patch":    true,
 				"vram_estimate":   true,
+				"model_storage":   true,
+				"backend_install": !appConfig.DisableBackendInstall,
 				"mcp":             !appConfig.DisableMCP,
-				"agents":          appConfig.AgentPool.Enabled,
-				"p2p":             appConfig.P2PToken != "",
+				"p2p":             app != nil && app.P2PEnabled(),
 				"tracing":         true,
+				"chats":           app != nil && app.StudioService() != nil,
+				"agent_jobs":      app != nil && app.StudioJobs() != nil,
+				"collections":     appConfig.Collections.Enabled,
 				"voice_profiles":  true,
+				"tts_voices":      true,
 			},
 		})
 	})
@@ -422,18 +595,15 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 	router.GET("/api/instructions", localai.ListAPIInstructionsEndpoint())
 	router.GET("/api/instructions/:name", localai.GetAPIInstructionEndpoint())
 
-	router.GET("/api/features", func(c echo.Context) error {
-		return c.JSON(200, map[string]bool{
-			"agents":            appConfig.AgentPool.Enabled,
-			"mcp":               !appConfig.DisableMCP,
-			"fine_tuning":       true,
-			"quantization":      true,
-			"distributed":       appConfig.Distributed.Enabled,
-			"localai_assistant": !appConfig.DisableLocalAIAssistant && app.LocalAIAssistant() != nil,
-		})
-	})
+	RegisterFeatureRoutes(router, appConfig, app)
 
-	router.GET("/system", localai.SystemInformations(cl, ml, appConfig), adminMiddleware)
+	router.GET("/system", localai.SystemInformations(cl, ml, appConfig, monitoring.NewLocalProcessSampler(), func(ctx context.Context) ([]nodes.NodeModel, error) {
+		// Resolved per request: distributed services are wired during startup.
+		if d := app.Distributed(); d != nil && d.Registry != nil {
+			return d.Registry.ListAllLoadedModels(ctx)
+		}
+		return nil, nil
+	}), adminMiddleware)
 
 	// misc
 	tokenizeHandler := localai.TokenizeEndpoint(cl, ml, appConfig)
@@ -448,6 +618,19 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 		requestExtractor.BuildFilteredFirstAvailableDefaultModel(config.BuildUsecaseFilterFn(config.FLAG_TOKENIZE)),
 		requestExtractor.SetModelAndConfig(func() schema.LocalAIRequest { return new(schema.DetokenizeRequest) }))
 
+	// Slot prompt-cache save and restore (llama-cpp). Admin only: it writes
+	// files on the host that runs the backend.
+	router.POST("/v1/slots/save",
+		localai.SlotCacheSaveEndpoint(ml, appConfig),
+		adminMiddleware,
+		requestExtractor.BuildFilteredFirstAvailableDefaultModel(config.BuildUsecaseFilterFn(config.FLAG_CHAT)),
+		requestExtractor.SetModelAndConfig(func() schema.LocalAIRequest { return new(schema.SlotCacheRequest) }))
+	router.POST("/v1/slots/restore",
+		localai.SlotCacheRestoreEndpoint(ml, appConfig),
+		adminMiddleware,
+		requestExtractor.BuildFilteredFirstAvailableDefaultModel(config.BuildUsecaseFilterFn(config.FLAG_CHAT)),
+		requestExtractor.SetModelAndConfig(func() schema.LocalAIRequest { return new(schema.SlotCacheRequest) }))
+
 	// MCP endpoint - supports both streaming and non-streaming modes
 	// Note: streaming mode is NOT compatible with the OpenAI apis. We have a set which streams more states.
 	if evaluator != nil && !appConfig.DisableMCP {
@@ -455,11 +638,11 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 			compressionservice.CounterFunc(tokens.CountMessages),
 			compressionservice.NewInferenceSummarizer(cl, ml, appConfig),
 		)
-		var mcpNATS mcpTools.MCPNATSClient
+		var agentControl mcpTools.AgentControl
 		if d := app.Distributed(); d != nil {
-			mcpNATS = d.Nats
+			agentControl = d.AgentControl
 		}
-		mcpStreamHandler := localai.MCPEndpoint(cl, ml, evaluator, appConfig, mcpNATS, chatCompressor)
+		mcpStreamHandler := localai.MCPEndpoint(cl, ml, evaluator, appConfig, agentControl, chatCompressor)
 		mcpStreamMiddleware := []echo.MiddlewareFunc{
 			requestExtractor.BuildFilteredFirstAvailableDefaultModel(config.BuildUsecaseFilterFn(config.FLAG_CHAT)),
 			requestExtractor.SetModelAndConfig(func() schema.LocalAIRequest { return new(schema.OpenAIRequest) }),
@@ -478,7 +661,7 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 		router.POST("/mcp/chat/completions", mcpStreamHandler, mcpStreamMiddleware...)
 
 		// MCP server listing endpoint
-		router.GET("/v1/mcp/servers/:model", localai.MCPServersEndpoint(cl, appConfig, mcpNATS), mcpMw)
+		router.GET("/v1/mcp/servers/:model", localai.MCPServersEndpoint(cl, appConfig, agentControl), mcpMw)
 
 		// MCP prompts endpoints
 		router.GET("/v1/mcp/prompts/:model", localai.MCPPromptsEndpoint(cl, appConfig), mcpMw)
@@ -493,22 +676,43 @@ func RegisterLocalAIRoutes(router *echo.Echo,
 		router.POST("/api/cors-proxy", localai.CORSProxyEndpoint(appConfig), mcpMw)
 		router.OPTIONS("/api/cors-proxy", localai.CORSProxyOptionsEndpoint())
 	}
+}
 
-	// Agent job routes (MCP CI Jobs — requires MCP to be enabled)
-	if app != nil && app.AgentJobService() != nil && !appConfig.DisableMCP {
-		router.POST("/api/agent/tasks", localai.CreateTaskEndpoint(app), mcpJobsMw)
-		router.PUT("/api/agent/tasks/:id", localai.UpdateTaskEndpoint(app), mcpJobsMw)
-		router.DELETE("/api/agent/tasks/:id", localai.DeleteTaskEndpoint(app), mcpJobsMw)
-		router.GET("/api/agent/tasks", localai.ListTasksEndpoint(app), mcpJobsMw)
-		router.GET("/api/agent/tasks/:id", localai.GetTaskEndpoint(app), mcpJobsMw)
+// registerRemoteRoutes mounts the eight remote routes, each behind
+// adminMiddleware.
+func registerRemoteRoutes(router *echo.Echo, get localai.RemotesProvider, adminMiddleware echo.MiddlewareFunc) {
+	router.POST("/api/remotes/test", localai.CheckRemoteEndpoint(get), adminMiddleware)
+	router.POST("/api/remotes", localai.CreateRemoteEndpoint(get), adminMiddleware)
+	router.GET("/api/remotes", localai.ListRemotesEndpoint(get), adminMiddleware)
+	router.GET("/api/remotes/:id", localai.GetRemoteEndpoint(get), adminMiddleware)
+	router.PATCH("/api/remotes/:id", localai.UpdateRemoteEndpoint(get), adminMiddleware)
+	router.DELETE("/api/remotes/:id", localai.DeleteRemoteEndpoint(get), adminMiddleware)
+	router.POST("/api/remotes/:id/refresh", localai.RefreshRemoteEndpoint(get), adminMiddleware)
+	router.POST("/api/remotes/:id/adopt", localai.AdoptRemoteModelsEndpoint(get), adminMiddleware)
+}
 
-		router.POST("/api/agent/jobs/execute", localai.ExecuteJobEndpoint(app), mcpJobsMw)
-		router.GET("/api/agent/jobs/:id", localai.GetJobEndpoint(app), mcpJobsMw)
-		router.GET("/api/agent/jobs", localai.ListJobsEndpoint(app), mcpJobsMw)
-		router.POST("/api/agent/jobs/:id/cancel", localai.CancelJobEndpoint(app), mcpJobsMw)
-		router.DELETE("/api/agent/jobs/:id", localai.DeleteJobEndpoint(app), mcpJobsMw)
+// registerFederationRoutes mounts the six federation routes, each behind
+// adminMiddleware.
+func registerFederationRoutes(router *echo.Echo, get localai.FederationProvider, adminMiddleware echo.MiddlewareFunc) {
+	router.GET("/api/federation", localai.GetFederationEndpoint(get), adminMiddleware)
+	router.POST("/api/federation/groups", localai.CreateFederationGroupEndpoint(get), adminMiddleware)
+	router.GET("/api/federation/groups/:name", localai.GetFederationGroupEndpoint(get), adminMiddleware)
+	router.PATCH("/api/federation/groups/:name", localai.UpdateFederationGroupEndpoint(get), adminMiddleware)
+	router.DELETE("/api/federation/groups/:name", localai.DeleteFederationGroupEndpoint(get), adminMiddleware)
+	router.POST("/api/federation/groups/:name/drain", localai.DrainFederationMemberEndpoint(get), adminMiddleware)
+}
 
-		router.POST("/api/agent/tasks/:name/execute", localai.ExecuteTaskByNameEndpoint(app), mcpJobsMw)
+// UpgradeRunDepsFor wires the upgrade run routes to the service of app. The
+// service is read at each request; a nil app or service answers unavailable
+// (and the single upgrade routes keep their direct path).
+func UpgradeRunDepsFor(app *application.Application) localai.UpgradeRunDeps {
+	if app == nil {
+		return localai.UpgradeRunDeps{}
 	}
-
+	return localai.UpgradeRunDeps{
+		Runs: app.UpgradeRuns,
+		Principal: func(c echo.Context) string {
+			return addonendpoints.RunPrincipal(c, app.AuthDB(), app.AddonOwnershipMode())
+		},
+	}
 }

@@ -72,6 +72,7 @@ var _ = Describe("runtime settings registry", func() {
 		src.Threads = 7
 		src.ContextSize = 8192
 		src.ArtifactDownloadConcurrency = 6
+		src.MaxConcurrentBackendOperations = 3
 		src.VRAMBudget = "12GiB"
 		src.F16 = true
 		src.Debug = true
@@ -82,26 +83,24 @@ var _ = Describe("runtime settings registry", func() {
 		src.CORS = true
 		src.DisableCSRF = true
 		src.CORSAllowOrigins = "https://example.com"
-		src.P2PToken = "tok"
-		src.P2PNetworkID = "netid"
-		src.Federated = true
+		src.P2P = P2PSettings{
+			Mode: "share", DisablePublicDHT: true, NoRelayPaired: true, RelayMode: "on", RelayRateLimit: 65536, DisableMDNS: true,
+			BootstrapPeers: []string{"/ip4/192.0.2.1/tcp/4001/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN"},
+			Relays:         []P2PRelay{{ID: "r1", Addr: "/ip4/192.0.2.2/tcp/4001/p2p/12D3KooWDpJ7As7BWAwRMfu1VU2WCqNjvq387JEYKDBj4kx6nXTN", Label: "home"}},
+		}
 		src.Galleries = []Gallery{{Name: "g1", URL: "https://g1"}}
 		src.BackendGalleries = []Gallery{{Name: "b1", URL: "https://b1"}}
 		src.AutoloadGalleries = true
 		src.AutoloadBackendGalleries = true
-		src.AgentJobRetentionDays = 9
 		src.OpenResponsesStoreTTL = time.Hour
-		src.AgentPool.Enabled = false
-		src.AgentPool.DefaultModel = "dm"
-		src.AgentPool.EmbeddingModel = "em"
-		src.AgentPool.MaxChunkingSize = 123
-		src.AgentPool.ChunkOverlap = 12
-		src.AgentPool.EnableLogs = true
-		src.AgentPool.CollectionDBPath = "/tmp/c.db"
-		src.AgentPool.VectorEngine = "postgres"
-		src.AgentPool.DatabaseURL = "postgres://x"
-		src.AgentPool.AgentHubURL = "https://hub"
-		src.DisableLocalAIAssistant = true
+		src.Collections.Enabled = false
+		src.Collections.DefaultModel = "dm"
+		src.Collections.EmbeddingModel = "em"
+		src.Collections.MaxChunkingSize = 123
+		src.Collections.ChunkOverlap = 12
+		src.Collections.CollectionDBPath = "/tmp/c.db"
+		src.Collections.VectorEngine = "postgres"
+		src.Collections.DatabaseURL = "postgres://x"
 		src.Distributed.DiskHeadroomDisabled = true
 		src.Branding = BrandingConfig{
 			InstanceName: "n", InstanceTagline: "t",
@@ -126,18 +125,16 @@ var _ = Describe("ApplyRuntimeSettingsAtStartup", func() {
 	It("applies persisted values whose non-zero defaults broke the old == 0 guards", func() {
 		// Regression pins for the silent startup losses on master:
 		// lru_eviction_max_retries (default 30), tracing_max_items (1024),
-		// agent_job_retention_days (30), memory_reclaimer_threshold (0.95).
+		// memory_reclaimer_threshold (0.95).
 		o := DefaultRuntimeBaseline()
-		retries, items, days, thr := 99, 4096, 7, 0.5
+		retries, items, thr := 99, 4096, 0.5
 		o.ApplyRuntimeSettingsAtStartup(&RuntimeSettings{
 			LRUEvictionMaxRetries:    &retries,
 			TracingMaxItems:          &items,
-			AgentJobRetentionDays:    &days,
 			MemoryReclaimerThreshold: &thr,
 		})
 		Expect(o.LRUEvictionMaxRetries).To(Equal(99))
 		Expect(o.TracingMaxItems).To(Equal(4096))
-		Expect(o.AgentJobRetentionDays).To(Equal(7))
 		Expect(o.MemoryReclaimerThreshold).To(Equal(0.5))
 	})
 

@@ -23,10 +23,23 @@ var (
 	// ErrModelNotFound reports that a model is not loaded. Exported so HTTP
 	// handlers can map it to 404 instead of a blanket 500.
 	ErrModelNotFound = errors.New("model not found")
+	// ErrBackendNotFound means the backend to load is not installed.
+	ErrBackendNotFound = errors.New("backend not found")
 	// ErrModelBusy indicates that a graceful shutdown context ended while
 	// requests were still in flight.
 	ErrModelBusy = errors.New("model is still busy")
 )
+
+// processLauncher starts a backend process.
+// Implementations are selected by build tag: processLauncherWindows on
+// Windows, processLauncherOther everywhere else.
+type processLauncher interface {
+	launch(proc *process.Process, runtime *backendProcessRuntime, processName string, processArgs []string, workDir string, env []string) error
+}
+
+// backendProcessLauncher is the platform-specific process launcher. It is
+// initialized by the platform-specific newLauncher() function.
+var backendProcessLauncher processLauncher = newLauncher()
 
 const (
 	gracefulShutdownTimeout = 30 * time.Second
@@ -164,28 +177,42 @@ func (ml *ModelLoader) deleteProcess(ctx context.Context, s string, force bool) 
 		// at a known-unreachable worker, while the distributed registry remains
 		// the source of truth for anything that is still running remotely.
 		store.Delete(s)
+		if wd != nil {
+			wd.Untrack(model.address)
+		}
 		return unloadErr
 	}
 
 	// Mark the stop as intentional so the exit-watcher logs it as an
 	// expected stop, not a crash (signal-terminated children report -1).
 	ml.stoppingProcs.Store(process, struct{}{})
-	err := process.Stop()
-	if err != nil {
+	var localErr error
+	if err := process.Stop(); err != nil {
 		xlog.Error("(deleteProcess) error while deleting process", "error", err, "model", s)
-		if !process.IsAlive() {
+		if !ProcessAlive(process) {
 			// A concurrently crashed/already-reaped process can no longer own
 			// resources even if Stop could not read or signal its PID.
 			store.Delete(s)
 			ml.cleanupProcessRuntime(process)
-			return nil
+		} else {
+			localErr = err
 		}
-		return err
+	} else {
+		store.Delete(s)
+		ml.cleanupProcessRuntime(process)
 	}
 
-	store.Delete(s)
-	ml.cleanupProcessRuntime(process)
-	return nil
+	// A model can be resident on this frontend and on workers at the same
+	// time. Always attempt the remote half after the local half so a failure in
+	// either location does not leave the other placements running.
+	var remoteErr error
+	if remoteUnloader != nil {
+		remoteErr = unloadRemote(ctx, remoteUnloader, s, force)
+		if remoteErr != nil {
+			remoteErr = fmt.Errorf("unloading remote placements for model %q: %w", s, remoteErr)
+		}
+	}
+	return errors.Join(localErr, remoteErr)
 }
 func (ml *ModelLoader) StopGRPC(filter GRPCProcessFilter) error {
 	var err error = nil
@@ -239,7 +266,7 @@ func (ml *ModelLoader) startProcess(grpcProcess, id string, serverAddress string
 	if fi, err := os.Stat(grpcProcess); err == nil {
 		if fi.Mode()&0111 == 0 {
 			xlog.Debug("Process is not executable. Making it executable.", "process", grpcProcess)
-			if err := os.Chmod(grpcProcess, 0700); err != nil {
+			if err := os.Chmod(grpcProcess, 0700); err != nil { // #nosec G302 -- the backend binary must be executable; 0700 gives it to the owner only
 				return nil, err
 			}
 		}
@@ -254,6 +281,21 @@ func (ml *ModelLoader) startProcess(grpcProcess, id string, serverAddress string
 		return nil, err
 	}
 
+	// Include --addr in processArgs so the launcher passes it to the backend
+	// process. On Windows resolveLauncher also rewrites --addr <addr> to
+	// --addr=<addr>.
+	processArgs := append(args, []string{"--addr", serverAddress}...)
+
+	// The gallery contract names a run.sh stub as the backend entrypoint. On a
+	// Windows host that stub cannot run (no POSIX shell), so resolveLauncher
+	// substitutes the bundled run.ps1 through the system PowerShell; elsewhere
+	// it returns the stub and its arguments unchanged. See
+	// process_launcher_windows.go / process_launcher_other.go.
+	processName, processArgs, err := resolveLauncher(grpcProcess, workDir, processArgs)
+	if err != nil {
+		return nil, err
+	}
+
 	runtime, err := newBackendProcessRuntime()
 	if err != nil {
 		return nil, err
@@ -262,11 +304,10 @@ func (ml *ModelLoader) startProcess(grpcProcess, id string, serverAddress string
 	env := backendTempEnvironment(os.Environ(), runtime.tempDir)
 	// Vulkan backends are self-contained: they bundle their own loader and
 	// Mesa driver .so files in lib/ plus the matching ICD manifests in
-	// vulkan/icd.d/. Point the loader at those manifests so it doesn't rely on
+	// vulkan/icd.d/. Add those manifests to the loader's search so it doesn't rely on
 	// the runtime base image shipping a Vulkan driver (it carries the
 	// SYCL/Level-Zero stack instead, so the default ICD search path is empty
 	// and the GPU would silently fall back to CPU). No-op for other backends.
-	env = append(env, vulkanICDEnv(workDir)...)
 
 	// Resolve and own the state directory here rather than through
 	// process.WithTemporaryStateDir(). process.New applies its options but
@@ -284,12 +325,21 @@ func (ml *ModelLoader) startProcess(grpcProcess, id string, serverAddress string
 		}
 	}
 
+	env = withNodeEnv(env, ml.nodeBackendEnv())
+
+	env = vulkanICDEnv(workDir, env)
+	// Platform hook: on Windows this puts the backend's lib directory on PATH.
+	env = prepareBackendEnv(workDir, env)
+
 	grpcControlProcess := process.New(
 		process.WithStateDir(stateDir),
-		process.WithName(filepath.Base(grpcProcess)),
-		process.WithArgs(append(args, []string{"--addr", serverAddress}...)...),
+		process.WithName(processName),
+		process.WithArgs(processArgs...),
 		process.WithEnvironment(env...),
 		process.WithWorkDir(workDir),
+		// Windows only, ignored elsewhere: Stop ends the whole process tree and
+		// the tree dies with LocalAI.
+		process.WithJobObject(true),
 	)
 
 	if ml.wd != nil {
@@ -297,7 +347,11 @@ func (ml *ModelLoader) startProcess(grpcProcess, id string, serverAddress string
 		ml.wd.AddAddressModelMap(serverAddress, id)
 	}
 
-	if err := grpcControlProcess.Run(); err != nil {
+	// Run() starts the process. On Windows WithJobObject above makes the
+	// library create it suspended inside a kill-on-close job, so the whole
+	// tree is owned before it runs.
+	if err := backendProcessLauncher.launch(grpcControlProcess, runtime, processName, processArgs, workDir, env); err != nil {
+		ml.untrackProcess(grpcControlProcess)
 		runtime.cleanup()
 		return grpcControlProcess, err
 	}
@@ -305,13 +359,13 @@ func (ml *ModelLoader) startProcess(grpcProcess, id string, serverAddress string
 
 	xlog.Debug("GRPC Service state dir", "dir", grpcControlProcess.StateDir())
 
-	signals.RegisterGracefulTerminationHandler(func() {
+	unregisterTermination := registerTermination(func() {
 		// StopAllGRPC (the deleteProcess path) is registered earlier and runs
 		// first for store-tracked backends, stopping this process and removing
 		// its pidfile. Calling Stop again then fails with "failed to read PID".
 		// Skip when it's already gone; this handler still covers processes that
 		// StopAllGRPC doesn't track (e.g. worker-supervised backends).
-		if !grpcControlProcess.IsAlive() {
+		if !ProcessAlive(grpcControlProcess) {
 			return
 		}
 		ml.stoppingProcs.Store(grpcControlProcess, struct{}{})
@@ -327,9 +381,10 @@ func (ml *ModelLoader) startProcess(grpcProcess, id string, serverAddress string
 			return
 		}
 		for line := range t.Lines {
-			xlog.Debug("GRPC stderr", "id", strings.Join([]string{id, serverAddress}, "-"), "line", line.Text)
+			text := ml.outputLine(id, line.Text)
+			xlog.Debug("GRPC stderr", "id", strings.Join([]string{id, serverAddress}, "-"), "line", text)
 			if ml.backendLogs != nil && ml.backendLoggingEnabled.Load() {
-				ml.backendLogs.AppendLine(id, "stderr", line.Text)
+				ml.backendLogs.AppendLine(id, "stderr", text)
 			}
 		}
 	}()
@@ -340,9 +395,10 @@ func (ml *ModelLoader) startProcess(grpcProcess, id string, serverAddress string
 			return
 		}
 		for line := range t.Lines {
-			xlog.Debug("GRPC stdout", "id", strings.Join([]string{id, serverAddress}, "-"), "line", line.Text)
+			text := ml.outputLine(id, line.Text)
+			xlog.Debug("GRPC stdout", "id", strings.Join([]string{id, serverAddress}, "-"), "line", text)
 			if ml.backendLogs != nil && ml.backendLoggingEnabled.Load() {
-				ml.backendLogs.AppendLine(id, "stdout", line.Text)
+				ml.backendLogs.AppendLine(id, "stdout", text)
 			}
 		}
 	}()
@@ -354,6 +410,9 @@ func (ml *ModelLoader) startProcess(grpcProcess, id string, serverAddress string
 	// whether the child is alive.
 	go func() {
 		<-grpcControlProcess.Done()
+		// The process is gone: nothing to stop at termination any more.
+		unregisterTermination()
+		ml.untrackProcess(grpcControlProcess)
 		// LoadAndDelete both reads the intentional-stop marker and frees the
 		// map entry so it doesn't accumulate across the process's lifetime.
 		_, intentional := ml.stoppingProcs.LoadAndDelete(grpcControlProcess)
@@ -382,15 +441,49 @@ func (ml *ModelLoader) startProcess(grpcProcess, id string, serverAddress string
 		}
 		runtime.cleanupScratch()
 		close(runtime.diagnosticsDone)
+		if !intentional {
+			ml.forgetExitedProcess(id, grpcControlProcess)
+		}
 	}()
 
 	return grpcControlProcess, nil
+}
+
+// NoteIntentionalStop marks a process that its owner is about to stop on
+// purpose, so its exit is logged as a stop and not as a crash. Callers that stop
+// a process directly, without going through the loader, use it.
+func (ml *ModelLoader) NoteIntentionalStop(proc *process.Process) {
+	if ml != nil && proc != nil {
+		ml.stoppingProcs.Store(proc, struct{}{})
+	}
+}
+
+// forgetExitedProcess drops the model store entry of a backend that exited on
+// its own, so it is no longer reported as loaded. It shares the lifecycle lock
+// with loading and shutdown and matches the process identity, so a late exit
+// notification cannot remove a replacement loaded under the same id.
+func (ml *ModelLoader) forgetExitedProcess(id string, p *process.Process) {
+	release := ml.operations.acquire(id, true)
+	defer release()
+	ml.mu.Lock()
+	store := ml.store
+	hooks := append([]ModelUnloadHook(nil), ml.onUnloadHooks...)
+	ml.mu.Unlock()
+	if m, ok := store.Get(id); !ok || m.Process() != p {
+		return
+	}
+	for _, hook := range hooks {
+		hook(id)
+	}
+	store.Delete(id)
+	ml.cleanupProcessRuntime(p)
 }
 
 func (ml *ModelLoader) cleanupProcessRuntime(process *process.Process) {
 	if process == nil {
 		return
 	}
+	ml.untrackProcess(process)
 	value, ok := ml.processRuntimes.LoadAndDelete(process)
 	if !ok {
 		return
@@ -402,6 +495,22 @@ func (ml *ModelLoader) cleanupProcessRuntime(process *process.Process) {
 	}()
 }
 
+// Use the current watchdog because settings updates can replace it while a
+// backend is running. Match the process identity so a late exit notification
+// cannot remove a replacement that happens to reuse the same address.
+func (ml *ModelLoader) untrackProcess(p *process.Process) {
+	ml.mu.Lock()
+	wd := ml.wd
+	ml.mu.Unlock()
+	if wd != nil {
+		wd.untrackProcess(p)
+	}
+}
+
+// registerTermination registers the stop of a backend process at
+// termination; a test replaces it to count the live registrations.
+var registerTermination = signals.RegisterGracefulTerminationHandler
+
 // CleanupProcessRuntime releases state and scratch owned by a process started
 // through StartProcess. Callers that supervise processes outside ModelLoader's
 // model store must invoke it after they have consumed exit diagnostics.
@@ -409,19 +518,15 @@ func (ml *ModelLoader) CleanupProcessRuntime(process *process.Process) {
 	ml.cleanupProcessRuntime(process)
 }
 
-// vulkanICDEnv returns environment overrides that point the Vulkan loader at
-// the ICD manifests a backend bundles in <workDir>/vulkan/icd.d. Vulkan
-// backends ship a self-contained stack — their own loader and Mesa driver .so
-// files in lib/ (resolved via the LD_LIBRARY_PATH that run.sh sets) plus the
-// matching ICD manifests — so the loader must be told where those manifests
-// live; its default search path (/usr/share/vulkan/icd.d, /etc/vulkan/icd.d)
-// is empty on the runtime base image. Returns nil when the directory holds no
-// manifests (CPU/CUDA/SYCL builds), leaving the host's Vulkan setup untouched.
-func vulkanICDEnv(workDir string) []string {
+// vulkanICDEnv adds the backend's manifests to the Vulkan loader's search path.
+// Do not replace the system manifests: NVIDIA's host-matched ICD is provided
+// by the container runtime, not bundled with our Mesa drivers.
+// CPU/CUDA/SYCL builds have no bundled manifests and leave the host untouched.
+func vulkanICDEnv(workDir string, env []string) []string {
 	icdDir := filepath.Join(workDir, "vulkan", "icd.d")
 	entries, err := os.ReadDir(icdDir)
 	if err != nil {
-		return nil
+		return env
 	}
 
 	manifests := make([]string, 0, len(entries))
@@ -432,14 +537,22 @@ func vulkanICDEnv(workDir string) []string {
 		manifests = append(manifests, filepath.Join(icdDir, e.Name()))
 	}
 	if len(manifests) == 0 {
-		return nil
+		return env
 	}
 
-	list := strings.Join(manifests, string(os.PathListSeparator))
-	// VK_DRIVER_FILES is the current loader variable; VK_ICD_FILENAMES is its
-	// deprecated alias, set too so older bundled loaders still pick it up.
-	return []string{
-		"VK_DRIVER_FILES=" + list,
-		"VK_ICD_FILENAMES=" + list,
+	const key = "VK_ADD_DRIVER_FILES="
+	merged := make([]string, 0, len(env)+1)
+	for _, entry := range env {
+		if value, ok := strings.CutPrefix(entry, key); ok {
+			if value != "" {
+				manifests = append(manifests, value)
+			}
+		} else {
+			merged = append(merged, entry)
+		}
 	}
+	list := strings.Join(manifests, string(os.PathListSeparator))
+	// Explicit VK_DRIVER_FILES/VK_ICD_FILENAMES supplied by the operator take
+	// precedence over this additive path, as defined by the bundled loader.
+	return append(merged, key+list)
 }

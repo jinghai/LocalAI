@@ -15,6 +15,8 @@ import (
 	mcpTools "github.com/mudler/LocalAI/core/http/endpoints/mcp"
 	openaiEndpoint "github.com/mudler/LocalAI/core/http/endpoints/openai"
 	"github.com/mudler/LocalAI/core/http/middleware"
+	"github.com/mudler/LocalAI/core/http/sse"
+	"github.com/mudler/LocalAI/core/privacy"
 	"github.com/mudler/LocalAI/core/schema"
 	"github.com/mudler/LocalAI/core/templates"
 	"github.com/mudler/LocalAI/pkg/functions"
@@ -31,7 +33,7 @@ import (
 // @Param request body schema.OpenResponsesRequest true "Request body"
 // @Success 200 {object} schema.ORResponseResource "Response"
 // @Router /v1/responses [post]
-func ResponsesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator *templates.Evaluator, appConfig *config.ApplicationConfig, natsClient mcpTools.MCPNATSClient) echo.HandlerFunc {
+func ResponsesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator *templates.Evaluator, appConfig *config.ApplicationConfig, agentControl mcpTools.AgentControl) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		createdAt := time.Now().Unix()
 		responseID := fmt.Sprintf("resp_%s", uuid.New().String())
@@ -57,6 +59,15 @@ func ResponsesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, eval
 		if input.Store != nil && !*input.Store {
 			shouldStore = false
 		}
+		// A zero-retention request keeps no response, so it cannot point at
+		// one either: a kept chain would be content held for later. It is
+		// refused rather than answered without the earlier turns.
+		if !privacy.Allows(c.Request().Context(), privacy.StoreConversation) {
+			if input.PreviousResponseID != "" {
+				return sendOpenResponsesError(c, 400, "invalid_request", "previous_response_id is not available in a zero-retention incognito conversation: send the whole conversation as input", "previous_response_id")
+			}
+			shouldStore = false
+		}
 
 		// Handle previous_response_id if provided.
 		var messages []schema.Message
@@ -72,7 +83,7 @@ func ResponsesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, eval
 		}
 
 		// Convert Open Responses input to internal Messages
-		newMessages, err := convertORInputToMessages(input.Input, cfg)
+		newMessages, err := convertORInputToMessages(input.Input, cfg, ownerFromContext(c))
 		if err != nil {
 			return sendOpenResponsesError(c, 400, "invalid_request", fmt.Sprintf("failed to parse input: %v", err), "")
 		}
@@ -93,6 +104,12 @@ func ResponsesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, eval
 			funcs, shouldUseFn = convertORToolsToFunctions(input, cfg)
 		}
 
+		// Add-on tools need a per-request actor and the host broker; this
+		// surface does not serve them and says so.
+		if mcpTools.AddonToolsFromMetadata(input.Metadata) {
+			return mcpTools.RejectAddonTools(c)
+		}
+
 		// MCP injection: prompts, resources, and tools
 		mcpServers := mcpTools.MCPServersFromMetadata(input.Metadata)
 		mcpPromptName, mcpPromptArgs := mcpTools.MCPPromptFromMetadata(input.Metadata)
@@ -108,11 +125,11 @@ func ResponsesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, eval
 				if !hasMCPRequest {
 					enabledServers = nil // backward compat: auto-activate all servers
 				}
-				mcpExecutor = mcpTools.NewToolExecutor(c.Request().Context(), natsClient, cfg.Name, remote, stdio, enabledServers)
+				mcpExecutor = mcpTools.NewToolExecutor(c.Request().Context(), agentControl, cfg.MCPSessionKey(), remote, stdio, enabledServers)
 
 				// Prompt and resource injection (pre-processing step — resolves locally regardless of distributed mode)
 				if hasMCPRequest {
-					namedSessions, sessErr := mcpTools.NamedSessionsFromMCPConfig(cfg.Name, remote, stdio, mcpServers)
+					namedSessions, sessErr := mcpTools.NamedSessionsFromMCPConfig(cfg.MCPSessionKey(), remote, stdio, mcpServers)
 					if sessErr == nil && len(namedSessions) > 0 {
 						mcpCtx, _ := mcpTools.InjectMCPContext(c.Request().Context(), namedSessions, mcpPromptName, mcpPromptArgs, mcpResourceURIs)
 						if mcpCtx != nil {
@@ -204,8 +221,8 @@ func ResponsesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, eval
 			}
 
 			// Generate grammar to constrain model output to valid function calls
-			jsStruct := funcsWithNoAction.ToJSONStructure(cfg.FunctionsConfig.FunctionNameKey, cfg.FunctionsConfig.FunctionNameKey)
-			g, err := jsStruct.Grammar(cfg.FunctionsConfig.GrammarOptions()...)
+			jsStruct := cfg.FunctionsConfig.ToJSONStructure(funcsWithNoAction)
+			g, err := cfg.SchemaGrammar(jsStruct)
 			if err == nil {
 				cfg.Grammar = g
 				xlog.Debug("Open Responses - Generated grammar for function calling")
@@ -216,7 +233,7 @@ func ResponsesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, eval
 
 		// Template the prompt
 		predInput := evaluator.TemplateMessages(*openAIReq, openAIReq.Messages, cfg, funcs, shouldUseFn)
-		xlog.Debug("Open Responses - Prompt (after templating)", "prompt", predInput)
+		xlog.Debug("Open Responses - Prompt (after templating)", "prompt", privacy.Redact(c.Request().Context(), predInput))
 
 		// Handle background mode
 		isBackground := input.Background != nil && *input.Background
@@ -242,7 +259,7 @@ func ResponsesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, eval
 				defer bgCancel()
 
 				// Update status to in_progress
-				store.UpdateStatus(responseID, schema.ORStatusInProgress, nil)
+				_ = store.UpdateStatus(responseID, schema.ORStatusInProgress, nil)
 
 				var finalResponse *schema.ORResponseResource
 				var bgErr error
@@ -258,13 +275,13 @@ func ResponsesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, eval
 				if bgErr != nil {
 					xlog.Error("Background response failed", "response_id", responseID, "error", bgErr)
 					now := time.Now().Unix()
-					store.UpdateStatus(responseID, schema.ORStatusFailed, &now)
+					_ = store.UpdateStatus(responseID, schema.ORStatusFailed, &now)
 					return
 				}
 
 				// Update final response in store
 				if finalResponse != nil {
-					store.UpdateResponse(responseID, finalResponse)
+					_ = store.UpdateResponse(responseID, finalResponse)
 				}
 			}()
 
@@ -276,12 +293,13 @@ func ResponsesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, eval
 			return handleOpenResponsesStream(c, responseID, createdAt, input, cfg, ml, cl, appConfig, predInput, openAIReq, funcs, shouldUseFn, shouldStore, mcpExecutor, evaluator)
 		}
 
-		return handleOpenResponsesNonStream(c, responseID, createdAt, input, cfg, ml, cl, appConfig, predInput, openAIReq, funcs, shouldUseFn, shouldStore, mcpExecutor, evaluator, 0)
+		return handleOpenResponsesNonStream(c, responseID, createdAt, input, cfg, ml, cl, appConfig, predInput, openAIReq, funcs, shouldUseFn, shouldStore, mcpExecutor, evaluator, 0, nil)
 	}
 }
 
-// convertORInputToMessages converts Open Responses input to internal Messages
-func convertORInputToMessages(input any, cfg *config.ModelConfig) ([]schema.Message, error) {
+// convertORInputToMessages converts Open Responses input to internal Messages.
+// An item_reference resolves only to an item of a response callerID may read.
+func convertORInputToMessages(input any, cfg *config.ModelConfig, callerID string) ([]schema.Message, error) {
 	var messages []schema.Message
 
 	switch v := input.(type) {
@@ -354,7 +372,7 @@ func convertORInputToMessages(input any, cfg *config.ModelConfig) ([]schema.Mess
 				}
 
 				store := GetGlobalStore()
-				item, responseID, err := store.FindItem(itemID)
+				item, responseID, err := store.FindItem(itemID, callerID)
 				if err != nil {
 					return nil, fmt.Errorf("item not found: %s (from response %s): %w", itemID, responseID, err)
 				}
@@ -401,6 +419,8 @@ func convertORReasoningItemToMessage(itemMap map[string]any) (schema.Message, er
 func convertORFunctionCallItemToMessage(itemMap map[string]any) (schema.Message, error) {
 	callID, _ := itemMap["call_id"].(string)
 	name, _ := itemMap["name"].(string)
+	namespace, _ := itemMap["namespace"].(string)
+	name = responsesToolName(namespace, name)
 	arguments, _ := itemMap["arguments"].(string)
 	if callID == "" {
 		callID = fmt.Sprintf("call_%s", name)
@@ -464,9 +484,10 @@ func convertORItemToMessage(item *schema.ORItemField, responseID string) (schema
 		reasoning := extractReasoningContentFromORItem(item)
 		return schema.Message{Role: "assistant", Reasoning: stringPtr(reasoning)}, nil
 	case "function_call":
+		name := responsesToolName(item.Namespace, item.Name)
 		callID := item.CallID
 		if callID == "" {
-			callID = fmt.Sprintf("call_%s", item.Name)
+			callID = fmt.Sprintf("call_%s", name)
 		}
 		return schema.Message{
 			Role: "assistant",
@@ -474,7 +495,7 @@ func convertORItemToMessage(item *schema.ORItemField, responseID string) (schema
 				Index:        0,
 				ID:           callID,
 				Type:         "function",
-				FunctionCall: schema.FunctionCall{Name: item.Name, Arguments: item.Arguments},
+				FunctionCall: schema.FunctionCall{Name: name, Arguments: item.Arguments},
 			}},
 		}, nil
 	default:
@@ -582,7 +603,7 @@ func resolvePreviousResponseMessagesFromSources(sources []previousResponseStoreS
 	var messages []schema.Message
 	for i := len(chain) - 1; i >= 0; i-- {
 		entry := chain[i]
-		inputMessages, err := convertORInputToMessages(entry.request.Input, cfg)
+		inputMessages, err := convertORInputToMessages(entry.request.Input, cfg, callerID)
 		if err != nil {
 			return nil, false, fmt.Errorf("failed to convert previous input for %s: %w", entry.id, err)
 		}
@@ -627,11 +648,11 @@ func convertOROutputItemsToMessages(outputItems []schema.ORItemField) ([]schema.
 					Index:        0,
 					ID:           item.CallID,
 					Type:         "function",
-					FunctionCall: schema.FunctionCall{Name: item.Name, Arguments: item.Arguments},
+					FunctionCall: schema.FunctionCall{Name: responsesToolName(item.Namespace, item.Name), Arguments: item.Arguments},
 				}},
 			}
 			if msg.ToolCalls[0].ID == "" {
-				msg.ToolCalls[0].ID = fmt.Sprintf("call_%s", item.Name)
+				msg.ToolCalls[0].ID = fmt.Sprintf("call_%s", msg.ToolCalls[0].FunctionCall.Name)
 			}
 			messages = append(messages, msg)
 		case "function_call_output":
@@ -647,6 +668,7 @@ func convertOROutputItemsToMessages(outputItems []schema.ORItemField) ([]schema.
 			messages = append(messages, schema.Message{
 				Role:          "tool",
 				Name:          item.CallID,
+				ToolCallID:    item.CallID,
 				Content:       outputStr,
 				StringContent: outputStr,
 			})
@@ -748,7 +770,7 @@ func convertORMessageItem(itemMap map[string]any, cfg *config.ModelConfig) (sche
 
 			partType, _ := partMap["type"].(string)
 			switch partType {
-			case "input_text":
+			case "input_text", "output_text":
 				if text, ok := partMap["text"].(string); ok {
 					textContent += text
 				}
@@ -838,7 +860,8 @@ func convertORToolsToFunctions(input *schema.OpenResponsesRequest, cfg *config.M
 	}
 
 	var funcs functions.Functions
-	for _, tool := range input.Tools {
+	flattened, _ := flattenNamespaceTools(input.Tools)
+	for _, tool := range flattened {
 		if tool.Type == "function" {
 			// Skip if not in allowed list (when allowed_tools is specified)
 			if len(allowedSet) > 0 && !allowedSet[tool.Name] {
@@ -869,7 +892,8 @@ func convertORToolsToFunctions(input *schema.OpenResponsesRequest, cfg *config.M
 		case map[string]any:
 			if tcType, ok := tc["type"].(string); ok && tcType == "function" {
 				if name, ok := tc["name"].(string); ok {
-					cfg.SetFunctionCallNameString(name)
+					namespace, _ := tc["namespace"].(string)
+					cfg.SetFunctionCallNameString(responsesToolName(namespace, name))
 				}
 			}
 		}
@@ -914,7 +938,7 @@ func handleBackgroundNonStream(ctx context.Context, store *ResponseStore, respon
 
 		// Populate openAIReq fields for ComputeChoices
 		openAIReq.Tools = convertORToolsToOpenAIFormat(input.Tools)
-		openAIReq.ToolsChoice = input.ToolChoice
+		openAIReq.ToolsChoice = toolChoiceForModel(input.ToolChoice)
 		if input.TopLogprobs != nil && *input.TopLogprobs > 0 {
 			openAIReq.TopLogprobs = input.TopLogprobs
 			openAIReq.Logprobs = schema.LogprobsValue{Enabled: true}
@@ -1095,9 +1119,11 @@ func handleBackgroundNonStream(ctx context.Context, store *ResponseStore, respon
 
 // handleBackgroundStream handles background streaming responses with event buffering
 func handleBackgroundStream(ctx context.Context, store *ResponseStore, responseID string, createdAt int64, input *schema.OpenResponsesRequest, cfg *config.ModelConfig, ml *model.ModelLoader, cl *config.ModelConfigLoader, appConfig *config.ApplicationConfig, predInput string, openAIReq *schema.OpenAIRequest, funcs functions.Functions, shouldUseFn bool, shouldStore bool, mcpExecutor mcpTools.ToolExecutor, evaluator *templates.Evaluator) (*schema.ORResponseResource, error) {
+	// Calls to namespace members leave with their namespace and name restored.
+	toolNames := namespacedToolNames(input.Tools)
 	// Populate openAIReq fields for ComputeChoices
 	openAIReq.Tools = convertORToolsToOpenAIFormat(input.Tools)
-	openAIReq.ToolsChoice = input.ToolChoice
+	openAIReq.ToolsChoice = toolChoiceForModel(input.ToolChoice)
 	if input.TopLogprobs != nil && *input.TopLogprobs > 0 {
 		openAIReq.TopLogprobs = input.TopLogprobs
 		openAIReq.Logprobs = schema.LogprobsValue{Enabled: true}
@@ -1108,7 +1134,7 @@ func handleBackgroundStream(ctx context.Context, store *ResponseStore, responseI
 
 	// Emit response.created
 	responseCreated := buildORResponse(responseID, createdAt, nil, schema.ORStatusInProgress, input, []schema.ORItemField{}, nil, shouldStore)
-	bufferEvent(store, responseID, &schema.ORStreamEvent{
+	bufferEvent(store, responseID, toolNames, &schema.ORStreamEvent{
 		Type:           "response.created",
 		SequenceNumber: sequenceNumber,
 		Response:       responseCreated,
@@ -1116,7 +1142,7 @@ func handleBackgroundStream(ctx context.Context, store *ResponseStore, responseI
 	sequenceNumber++
 
 	// Emit response.in_progress
-	bufferEvent(store, responseID, &schema.ORStreamEvent{
+	bufferEvent(store, responseID, toolNames, &schema.ORStreamEvent{
 		Type:           "response.in_progress",
 		SequenceNumber: sequenceNumber,
 		Response:       responseCreated,
@@ -1153,7 +1179,7 @@ func handleBackgroundStream(ctx context.Context, store *ResponseStore, responseI
 			Role:    "assistant",
 			Content: []schema.ORContentPart{},
 		}
-		bufferEvent(store, responseID, &schema.ORStreamEvent{
+		bufferEvent(store, responseID, toolNames, &schema.ORStreamEvent{
 			Type:           "response.output_item.added",
 			SequenceNumber: sequenceNumber,
 			OutputIndex:    &outputIndex,
@@ -1164,7 +1190,7 @@ func handleBackgroundStream(ctx context.Context, store *ResponseStore, responseI
 		// Emit content_part.added
 		currentContentIndex := 0
 		emptyPart := makeOutputTextPart("")
-		bufferEvent(store, responseID, &schema.ORStreamEvent{
+		bufferEvent(store, responseID, toolNames, &schema.ORStreamEvent{
 			Type:           "response.content_part.added",
 			SequenceNumber: sequenceNumber,
 			ItemID:         currentMessageID,
@@ -1185,7 +1211,7 @@ func handleBackgroundStream(ctx context.Context, store *ResponseStore, responseI
 			accumulatedText += token
 
 			// Buffer text delta
-			bufferEvent(store, responseID, &schema.ORStreamEvent{
+			bufferEvent(store, responseID, toolNames, &schema.ORStreamEvent{
 				Type:           "response.output_text.delta",
 				SequenceNumber: sequenceNumber,
 				ItemID:         currentMessageID,
@@ -1248,7 +1274,7 @@ func handleBackgroundStream(ctx context.Context, store *ResponseStore, responseI
 
 			if hasMCPCalls {
 				// Close the current message
-				bufferEvent(store, responseID, &schema.ORStreamEvent{
+				bufferEvent(store, responseID, toolNames, &schema.ORStreamEvent{
 					Type: "response.output_text.done", SequenceNumber: sequenceNumber,
 					ItemID: currentMessageID, OutputIndex: &outputIndex,
 					ContentIndex: &currentContentIndex, Text: strPtr(accumulatedText),
@@ -1256,7 +1282,7 @@ func handleBackgroundStream(ctx context.Context, store *ResponseStore, responseI
 				})
 				sequenceNumber++
 				textPart := makeOutputTextPart(accumulatedText)
-				bufferEvent(store, responseID, &schema.ORStreamEvent{
+				bufferEvent(store, responseID, toolNames, &schema.ORStreamEvent{
 					Type: "response.content_part.done", SequenceNumber: sequenceNumber,
 					ItemID: currentMessageID, OutputIndex: &outputIndex,
 					ContentIndex: &currentContentIndex, Part: &textPart,
@@ -1266,7 +1292,7 @@ func handleBackgroundStream(ctx context.Context, store *ResponseStore, responseI
 					Type: "message", ID: currentMessageID, Status: "completed",
 					Role: "assistant", Content: []schema.ORContentPart{textPart},
 				}
-				bufferEvent(store, responseID, &schema.ORStreamEvent{
+				bufferEvent(store, responseID, toolNames, &schema.ORStreamEvent{
 					Type: "response.output_item.done", SequenceNumber: sequenceNumber,
 					OutputIndex: &outputIndex, Item: completedMsg,
 				})
@@ -1284,12 +1310,12 @@ func handleBackgroundStream(ctx context.Context, store *ResponseStore, responseI
 						Type: "function_call", ID: tc.ID, Status: "completed",
 						CallID: tc.ID, Name: tc.FunctionCall.Name, Arguments: tc.FunctionCall.Arguments,
 					}
-					bufferEvent(store, responseID, &schema.ORStreamEvent{
+					bufferEvent(store, responseID, toolNames, &schema.ORStreamEvent{
 						Type: "response.output_item.added", SequenceNumber: sequenceNumber,
 						OutputIndex: &outputIndex, Item: functionCallItem,
 					})
 					sequenceNumber++
-					bufferEvent(store, responseID, &schema.ORStreamEvent{
+					bufferEvent(store, responseID, toolNames, &schema.ORStreamEvent{
 						Type: "response.output_item.done", SequenceNumber: sequenceNumber,
 						OutputIndex: &outputIndex, Item: functionCallItem,
 					})
@@ -1314,12 +1340,12 @@ func handleBackgroundStream(ctx context.Context, store *ResponseStore, responseI
 						Type: "function_call_output", ID: fmt.Sprintf("fco_%s", uuid.New().String()),
 						Status: "completed", CallID: tc.ID, Output: toolResult,
 					}
-					bufferEvent(store, responseID, &schema.ORStreamEvent{
+					bufferEvent(store, responseID, toolNames, &schema.ORStreamEvent{
 						Type: "response.output_item.added", SequenceNumber: sequenceNumber,
 						OutputIndex: &outputIndex, Item: outputItem,
 					})
 					sequenceNumber++
-					bufferEvent(store, responseID, &schema.ORStreamEvent{
+					bufferEvent(store, responseID, toolNames, &schema.ORStreamEvent{
 						Type: "response.output_item.done", SequenceNumber: sequenceNumber,
 						OutputIndex: &outputIndex, Item: outputItem,
 					})
@@ -1332,7 +1358,7 @@ func handleBackgroundStream(ctx context.Context, store *ResponseStore, responseI
 
 		// No MCP tools — close the message and break
 		streamEventLogprobs := convertLogprobsForStreaming(lastLogprobs)
-		bufferEvent(store, responseID, &schema.ORStreamEvent{
+		bufferEvent(store, responseID, toolNames, &schema.ORStreamEvent{
 			Type:           "response.output_text.done",
 			SequenceNumber: sequenceNumber,
 			ItemID:         currentMessageID,
@@ -1344,7 +1370,7 @@ func handleBackgroundStream(ctx context.Context, store *ResponseStore, responseI
 		sequenceNumber++
 
 		textPart := makeOutputTextPartWithLogprobs(accumulatedText, lastLogprobs)
-		bufferEvent(store, responseID, &schema.ORStreamEvent{
+		bufferEvent(store, responseID, toolNames, &schema.ORStreamEvent{
 			Type:           "response.content_part.done",
 			SequenceNumber: sequenceNumber,
 			ItemID:         currentMessageID,
@@ -1361,7 +1387,7 @@ func handleBackgroundStream(ctx context.Context, store *ResponseStore, responseI
 			Role:    "assistant",
 			Content: []schema.ORContentPart{makeOutputTextPartWithLogprobs(accumulatedText, lastLogprobs)},
 		}
-		bufferEvent(store, responseID, &schema.ORStreamEvent{
+		bufferEvent(store, responseID, toolNames, &schema.ORStreamEvent{
 			Type:           "response.output_item.done",
 			SequenceNumber: sequenceNumber,
 			OutputIndex:    &outputIndex,
@@ -1382,7 +1408,7 @@ func handleBackgroundStream(ctx context.Context, store *ResponseStore, responseI
 	}, shouldStore)
 
 	// Emit response.completed
-	bufferEvent(store, responseID, &schema.ORStreamEvent{
+	bufferEvent(store, responseID, toolNames, &schema.ORStreamEvent{
 		Type:           "response.completed",
 		SequenceNumber: sequenceNumber,
 		Response:       response,
@@ -1392,15 +1418,15 @@ func handleBackgroundStream(ctx context.Context, store *ResponseStore, responseI
 }
 
 // bufferEvent stores an SSE event in the response store for streaming resume
-func bufferEvent(store *ResponseStore, responseID string, event *schema.ORStreamEvent) {
-	normalizeORStreamEvent(event)
+func bufferEvent(store *ResponseStore, responseID string, toolNames map[string]namespacedTool, event *schema.ORStreamEvent) {
+	normalizeORStreamEvent(event, toolNames)
 	if err := store.AppendEvent(responseID, event); err != nil {
 		xlog.Error("Failed to buffer event", "response_id", responseID, "error", err)
 	}
 }
 
 // handleOpenResponsesNonStream handles non-streaming responses
-func handleOpenResponsesNonStream(c echo.Context, responseID string, createdAt int64, input *schema.OpenResponsesRequest, cfg *config.ModelConfig, ml *model.ModelLoader, cl *config.ModelConfigLoader, appConfig *config.ApplicationConfig, predInput string, openAIReq *schema.OpenAIRequest, funcs functions.Functions, shouldUseFn bool, shouldStore bool, mcpExecutor mcpTools.ToolExecutor, evaluator *templates.Evaluator, mcpIteration int) error {
+func handleOpenResponsesNonStream(c echo.Context, responseID string, createdAt int64, input *schema.OpenResponsesRequest, cfg *config.ModelConfig, ml *model.ModelLoader, cl *config.ModelConfigLoader, appConfig *config.ApplicationConfig, predInput string, openAIReq *schema.OpenAIRequest, funcs functions.Functions, shouldUseFn bool, shouldStore bool, mcpExecutor mcpTools.ToolExecutor, evaluator *templates.Evaluator, mcpIteration int, mcpTrail []schema.ORItemField) error {
 	mcpMaxIterations := 10
 	if cfg.Agent.MaxIterations > 0 {
 		mcpMaxIterations = cfg.Agent.MaxIterations
@@ -1410,7 +1436,7 @@ func handleOpenResponsesNonStream(c echo.Context, responseID string, createdAt i
 	}
 	// Populate openAIReq fields for ComputeChoices
 	openAIReq.Tools = convertORToolsToOpenAIFormat(input.Tools)
-	openAIReq.ToolsChoice = input.ToolChoice
+	openAIReq.ToolsChoice = toolChoiceForModel(input.ToolChoice)
 	if input.TopLogprobs != nil && *input.TopLogprobs > 0 {
 		openAIReq.TopLogprobs = input.TopLogprobs
 		openAIReq.Logprobs = schema.LogprobsValue{Enabled: true}
@@ -1440,12 +1466,20 @@ func handleOpenResponsesNonStream(c echo.Context, responseID string, createdAt i
 		template = predInput
 	}
 	thinkingStartToken := reason.DetectThinkingStartToken(template, &cfg.ReasoningConfig)
+	if cfg.TemplateConfig.UseTokenizerTemplate {
+		thinkingStartToken = reason.DetectThinkingStartTokenInTemplate(template, &cfg.ReasoningConfig)
+	}
 
 	// Extract reasoning from result before cleaning
 	reasoningContent, cleanedResult := reason.ExtractReasoningComplete(result, thinkingStartToken, cfg.ReasoningConfig)
 
-	// Parse tool calls if using functions
-	var outputItems []schema.ORItemField
+	// Parse tool calls if using functions.
+	// Start from the items of earlier MCP iterations: each iteration recurses,
+	// so without carrying them over the final response (and the stored copy
+	// that previous_response_id replays) would hold only the last answer and
+	// the follow-up turn would no longer see which tools ran and what they
+	// returned. The background path keeps them the same way.
+	outputItems := append([]schema.ORItemField(nil), mcpTrail...)
 	var toolCalls []schema.ToolCall
 
 	// Add reasoning item if reasoning was found (reasoning comes first per spec)
@@ -1554,7 +1588,7 @@ func handleOpenResponsesNonStream(c echo.Context, responseID string, createdAt i
 
 				// Re-template and re-run inference
 				predInput = evaluator.TemplateMessages(*openAIReq, openAIReq.Messages, cfg, funcs, shouldUseFn)
-				return handleOpenResponsesNonStream(c, responseID, createdAt, input, cfg, ml, cl, appConfig, predInput, openAIReq, funcs, shouldUseFn, shouldStore, mcpExecutor, evaluator, mcpIteration+1)
+				return handleOpenResponsesNonStream(c, responseID, createdAt, input, cfg, ml, cl, appConfig, predInput, openAIReq, funcs, shouldUseFn, shouldStore, mcpExecutor, evaluator, mcpIteration+1, outputItems)
 			}
 		}
 
@@ -1680,6 +1714,8 @@ func handleOpenResponsesNonStream(c echo.Context, responseID string, createdAt i
 
 // handleOpenResponsesStream handles streaming responses
 func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int64, input *schema.OpenResponsesRequest, cfg *config.ModelConfig, ml *model.ModelLoader, cl *config.ModelConfigLoader, appConfig *config.ApplicationConfig, predInput string, openAIReq *schema.OpenAIRequest, funcs functions.Functions, shouldUseFn bool, shouldStore bool, mcpExecutor mcpTools.ToolExecutor, evaluator *templates.Evaluator) error {
+	// Calls to namespace members leave with their namespace and name restored.
+	toolNames := namespacedToolNames(input.Tools)
 	c.Response().Header().Set("Content-Type", "text/event-stream")
 	c.Response().Header().Set("Cache-Control", "no-cache")
 	c.Response().Header().Set("Connection", "keep-alive")
@@ -1688,7 +1724,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 
 	// Emit response.created - use helper to create response with all required fields
 	responseCreated := buildORResponse(responseID, createdAt, nil, "in_progress", input, []schema.ORItemField{}, nil, shouldStore)
-	sendSSEEvent(c, &schema.ORStreamEvent{
+	sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 		Type:           "response.created",
 		SequenceNumber: sequenceNumber,
 		Response:       responseCreated,
@@ -1696,7 +1732,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 	sequenceNumber++
 
 	// Emit response.in_progress
-	sendSSEEvent(c, &schema.ORStreamEvent{
+	sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 		Type:           "response.in_progress",
 		SequenceNumber: sequenceNumber,
 		Response:       responseCreated,
@@ -1705,7 +1741,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 
 	// Populate openAIReq fields for ComputeChoices
 	openAIReq.Tools = convertORToolsToOpenAIFormat(input.Tools)
-	openAIReq.ToolsChoice = input.ToolChoice
+	openAIReq.ToolsChoice = toolChoiceForModel(input.ToolChoice)
 	if input.TopLogprobs != nil && *input.TopLogprobs > 0 {
 		openAIReq.TopLogprobs = input.TopLogprobs
 		openAIReq.Logprobs = schema.LogprobsValue{Enabled: true}
@@ -1720,11 +1756,13 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 		template = predInput
 	}
 	thinkingStartToken := reason.DetectThinkingStartToken(template, &cfg.ReasoningConfig)
+	if cfg.TemplateConfig.UseTokenizerTemplate {
+		thinkingStartToken = reason.DetectThinkingStartTokenInTemplate(template, &cfg.ReasoningConfig)
+	}
 
 	// Track state for streaming
 	var currentMessageID string
 	var currentContentIndex int
-	var accumulatedText string
 	var lastEmittedToolCallCount int
 	outputIndex := 0
 	inToolCallMode := false
@@ -1737,6 +1775,13 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 
 	// Collect all output items for storage
 	var collectedOutputItems []schema.ORItemField
+	// Items of finished MCP iterations (reasoning, function_call,
+	// function_call_output) in the order they happened. They are streamed as
+	// output_item events, but response.completed and the stored response are
+	// rebuilt from the last iteration only, so they would otherwise be lost
+	// for clients that rebuild history from the completed response and for
+	// previous_response_id replay.
+	var mcpTrailItems []schema.ORItemField
 
 	if shouldUseFn {
 		mcpStreamMaxIterations := 10
@@ -1768,30 +1813,31 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 
 			// For tool calls, we need to track accumulated result and parse incrementally
 			// We'll handle this differently - track the full result and parse tool calls
-			accumulatedResult := ""
+			var accumulatedResult functions.StreamOutput
+			// toolParser keeps its parse work across tokens; it finds what a
+			// parse of the whole output finds.
+			toolParser := functions.NewStreamToolCallParser(cfg.FunctionsConfig)
 			tokenCallback := func(token string, tokenUsage backend.TokenUsage) bool {
-				accumulatedResult += token
-				accumulatedText += token
+				accumulatedResult.Write(token)
+				toolParser.Write(token)
 
-				// Try to parse tool calls incrementally
-				cleanedResult := functions.CleanupLLMResult(accumulatedResult, cfg.FunctionsConfig)
-
-				// Determine XML format from config
-				var xmlFormat *functions.XMLToolCallFormat
-				if cfg.FunctionsConfig.XMLFormat != nil {
-					xmlFormat = cfg.FunctionsConfig.XMLFormat
-				} else if cfg.FunctionsConfig.XMLFormatPreset != "" {
-					xmlFormat = functions.GetXMLFormatPreset(cfg.FunctionsConfig.XMLFormatPreset)
+				// Try to parse tool calls incrementally. Until the output can
+				// hold one, both parses find none.
+				mayHoldToolCall := accumulatedResult.MayHoldPartialToolCall(cfg.FunctionsConfig)
+				var cleanedResult string
+				var partialResults []functions.FuncCallResults
+				var parseErr error
+				if mayHoldToolCall {
+					cleanedResult = toolParser.Cleaned()
+					// Try XML parsing first
+					partialResults, parseErr = toolParser.ParseXML()
 				}
-
-				// Try XML parsing first
-				partialResults, parseErr := functions.ParseXMLIterative(cleanedResult, xmlFormat, true)
 				if parseErr == nil && len(partialResults) > lastEmittedToolCallCount {
 					// New tool calls detected
 					if !inToolCallMode && currentMessageID != "" {
 						// Close the current message content part
 						textPart := makeOutputTextPart(functions.ParseTextContent(cleanedResult, cfg.FunctionsConfig))
-						sendSSEEvent(c, &schema.ORStreamEvent{
+						sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 							Type:           "response.content_part.done",
 							SequenceNumber: sequenceNumber,
 							ItemID:         currentMessageID,
@@ -1818,7 +1864,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 							Name:      tc.Name,
 							Arguments: "",
 						}
-						sendSSEEvent(c, &schema.ORStreamEvent{
+						sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 							Type:           "response.output_item.added",
 							SequenceNumber: sequenceNumber,
 							OutputIndex:    &outputIndex,
@@ -1828,7 +1874,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 
 						// Emit arguments delta
 						if tc.Arguments != "" {
-							sendSSEEvent(c, &schema.ORStreamEvent{
+							sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 								Type:           "response.function_call_arguments.delta",
 								SequenceNumber: sequenceNumber,
 								ItemID:         toolCallID,
@@ -1838,7 +1884,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 							sequenceNumber++
 
 							// Emit arguments done
-							sendSSEEvent(c, &schema.ORStreamEvent{
+							sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 								Type:           "response.function_call_arguments.done",
 								SequenceNumber: sequenceNumber,
 								ItemID:         toolCallID,
@@ -1850,7 +1896,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 							// Emit function_call item done
 							functionCallItem.Status = "completed"
 							functionCallItem.Arguments = tc.Arguments
-							sendSSEEvent(c, &schema.ORStreamEvent{
+							sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 								Type:           "response.output_item.done",
 								SequenceNumber: sequenceNumber,
 								OutputIndex:    &outputIndex,
@@ -1867,49 +1913,41 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 					return true
 				}
 
-				// Try JSON parsing as fallback
-				jsonResults, jsonErr := functions.ParseJSONIterative(cleanedResult, true)
-				if jsonErr == nil && len(jsonResults) > lastEmittedToolCallCount {
+				// Only completed JSON calls can be emitted as completed SSE items.
+				var jsonResults []functions.FuncCallResults
+				if mayHoldToolCall {
+					objects, _ := toolParser.ParseJSON(false)
+					jsonResults = streamingJSONToolCalls(objects)
+				}
+				if len(jsonResults) > lastEmittedToolCallCount {
 					for i := lastEmittedToolCallCount; i < len(jsonResults); i++ {
-						jsonObj := jsonResults[i]
-						if name, ok := jsonObj["name"].(string); ok && name != "" {
-							args := "{}"
-							if argsVal, ok := jsonObj["arguments"]; ok {
-								if argsStr, ok := argsVal.(string); ok {
-									args = argsStr
-								} else {
-									argsBytes, _ := json.Marshal(argsVal)
-									args = string(argsBytes)
-								}
-							}
+						tc := jsonResults[i]
+						toolCallID := fmt.Sprintf("fc_%s", uuid.New().String())
+						outputIndex++
 
-							toolCallID := fmt.Sprintf("fc_%s", uuid.New().String())
-							outputIndex++
-
-							functionCallItem := &schema.ORItemField{
-								Type:      "function_call",
-								ID:        toolCallID,
-								Status:    "completed",
-								CallID:    toolCallID,
-								Name:      name,
-								Arguments: args,
-							}
-							sendSSEEvent(c, &schema.ORStreamEvent{
-								Type:           "response.output_item.added",
-								SequenceNumber: sequenceNumber,
-								OutputIndex:    &outputIndex,
-								Item:           functionCallItem,
-							})
-							sequenceNumber++
-
-							sendSSEEvent(c, &schema.ORStreamEvent{
-								Type:           "response.output_item.done",
-								SequenceNumber: sequenceNumber,
-								OutputIndex:    &outputIndex,
-								Item:           functionCallItem,
-							})
-							sequenceNumber++
+						functionCallItem := &schema.ORItemField{
+							Type:      "function_call",
+							ID:        toolCallID,
+							Status:    "completed",
+							CallID:    toolCallID,
+							Name:      tc.Name,
+							Arguments: tc.Arguments,
 						}
+						sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
+							Type:           "response.output_item.added",
+							SequenceNumber: sequenceNumber,
+							OutputIndex:    &outputIndex,
+							Item:           functionCallItem,
+						})
+						sequenceNumber++
+
+						sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
+							Type:           "response.output_item.done",
+							SequenceNumber: sequenceNumber,
+							OutputIndex:    &outputIndex,
+							Item:           functionCallItem,
+						})
+						sequenceNumber++
 					}
 					lastEmittedToolCallCount = len(jsonResults)
 					c.Response().Flush()
@@ -1941,7 +1979,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 								ID:     currentReasoningID,
 								Status: "in_progress",
 							}
-							sendSSEEvent(c, &schema.ORStreamEvent{
+							sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 								Type:           "response.output_item.added",
 								SequenceNumber: sequenceNumber,
 								OutputIndex:    &outputIndex,
@@ -1952,7 +1990,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 							// Emit content_part.added for reasoning
 							currentReasoningContentIndex = 0
 							emptyPart := makeOutputTextPart("")
-							sendSSEEvent(c, &schema.ORStreamEvent{
+							sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 								Type:           "response.content_part.added",
 								SequenceNumber: sequenceNumber,
 								ItemID:         currentReasoningID,
@@ -1965,7 +2003,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 
 						// Emit reasoning delta if there's new content
 						if reasoningDelta != "" {
-							sendSSEEvent(c, &schema.ORStreamEvent{
+							sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 								Type:           "response.output_text.delta",
 								SequenceNumber: sequenceNumber,
 								ItemID:         currentReasoningID,
@@ -1992,7 +2030,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 								Role:    "assistant",
 								Content: []schema.ORContentPart{},
 							}
-							sendSSEEvent(c, &schema.ORStreamEvent{
+							sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 								Type:           "response.output_item.added",
 								SequenceNumber: sequenceNumber,
 								OutputIndex:    &outputIndex,
@@ -2003,7 +2041,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 							// Emit content_part.added
 							currentContentIndex = 0
 							emptyPart := makeOutputTextPart("")
-							sendSSEEvent(c, &schema.ORStreamEvent{
+							sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 								Type:           "response.content_part.added",
 								SequenceNumber: sequenceNumber,
 								ItemID:         currentMessageID,
@@ -2015,7 +2053,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 						}
 
 						// Emit text delta
-						sendSSEEvent(c, &schema.ORStreamEvent{
+						sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 							Type:           "response.output_text.delta",
 							SequenceNumber: sequenceNumber,
 							ItemID:         currentMessageID,
@@ -2038,7 +2076,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 			choices, ccTokenUsage, chatDeltas, err := openaiEndpoint.ComputeChoices(openAIReq, predInput, cfg, cl, appConfig, ml, ccCb, tokenCallback)
 			if err != nil {
 				xlog.Error("Open Responses stream model inference failed", "error", err)
-				sendSSEEvent(c, &schema.ORStreamEvent{
+				sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 					Type:           "error",
 					SequenceNumber: sequenceNumber,
 					Error: &schema.ORErrorPayload{
@@ -2049,7 +2087,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 				sequenceNumber++
 				responseFailed := responseCreated
 				responseFailed.Status = "failed"
-				sendSSEEvent(c, &schema.ORStreamEvent{
+				sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 					Type:           "response.failed",
 					SequenceNumber: sequenceNumber,
 					Response:       responseFailed,
@@ -2088,7 +2126,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 			// Close reasoning item if it exists and wasn't closed yet
 			if currentReasoningID != "" && finalReasoning != "" {
 				// Emit output_text.done for reasoning
-				sendSSEEvent(c, &schema.ORStreamEvent{
+				sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 					Type:           "response.output_text.done",
 					SequenceNumber: sequenceNumber,
 					ItemID:         currentReasoningID,
@@ -2101,7 +2139,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 
 				// Emit content_part.done for reasoning
 				reasoningPart := makeOutputTextPart(finalReasoning)
-				sendSSEEvent(c, &schema.ORStreamEvent{
+				sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 					Type:           "response.content_part.done",
 					SequenceNumber: sequenceNumber,
 					ItemID:         currentReasoningID,
@@ -2118,7 +2156,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 					Status:  "completed",
 					Content: []schema.ORContentPart{reasoningPart},
 				}
-				sendSSEEvent(c, &schema.ORStreamEvent{
+				sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 					Type:           "response.output_item.done",
 					SequenceNumber: sequenceNumber,
 					OutputIndex:    &outputIndex,
@@ -2199,6 +2237,15 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 					assistantMsg := schema.Message{Role: "assistant", Content: result, ToolCalls: schemaToolCalls}
 					openAIReq.Messages = append(openAIReq.Messages, assistantMsg)
 
+					if currentReasoningID != "" && finalReasoning != "" {
+						mcpTrailItems = append(mcpTrailItems, schema.ORItemField{
+							Type:    "reasoning",
+							ID:      currentReasoningID,
+							Status:  "completed",
+							Content: []schema.ORContentPart{makeOutputTextPart(finalReasoning)},
+						})
+					}
+
 					for idx, tc := range toolCalls {
 						tcID := schemaToolCalls[idx].ID
 
@@ -2208,17 +2255,18 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 							Type: "function_call", ID: tcID, Status: "completed",
 							CallID: tcID, Name: tc.Name, Arguments: tc.Arguments,
 						}
-						sendSSEEvent(c, &schema.ORStreamEvent{
+						sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 							Type: "response.output_item.added", SequenceNumber: sequenceNumber,
 							OutputIndex: &outputIndex, Item: functionCallItem,
 						})
 						sequenceNumber++
-						sendSSEEvent(c, &schema.ORStreamEvent{
+						sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 							Type: "response.output_item.done", SequenceNumber: sequenceNumber,
 							OutputIndex: &outputIndex, Item: functionCallItem,
 						})
 						sequenceNumber++
 						collectedOutputItems = append(collectedOutputItems, *functionCallItem)
+						mcpTrailItems = append(mcpTrailItems, *functionCallItem)
 
 						if mcpExecutor == nil || !mcpExecutor.IsTool(tc.Name) {
 							continue
@@ -2243,20 +2291,26 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 							Type: "function_call_output", ID: fmt.Sprintf("fco_%s", uuid.New().String()),
 							Status: "completed", CallID: tcID, Output: toolResult,
 						}
-						sendSSEEvent(c, &schema.ORStreamEvent{
+						sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 							Type: "response.output_item.added", SequenceNumber: sequenceNumber,
 							OutputIndex: &outputIndex, Item: outputItem,
 						})
 						sequenceNumber++
-						sendSSEEvent(c, &schema.ORStreamEvent{
+						sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 							Type: "response.output_item.done", SequenceNumber: sequenceNumber,
 							OutputIndex: &outputIndex, Item: outputItem,
 						})
 						sequenceNumber++
 						collectedOutputItems = append(collectedOutputItems, *outputItem)
+						mcpTrailItems = append(mcpTrailItems, *outputItem)
 					}
 					c.Response().Flush()
 					xlog.Debug("MCP streaming tools executed, re-running inference", "iteration", mcpStreamIter)
+					// These items are already in the trail. The loop can end at
+					// the iteration limit without another inference to reset them.
+					toolCalls = nil
+					currentReasoningID, finalReasoning = "", ""
+					currentMessageID, textContent = "", ""
 					continue // next MCP stream iteration
 				}
 			}
@@ -2273,7 +2327,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 			// Close message if we have text content
 			if currentMessageID != "" && textContent != "" && !inToolCallMode {
 				// Emit output_text.done
-				sendSSEEvent(c, &schema.ORStreamEvent{
+				sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 					Type:           "response.output_text.done",
 					SequenceNumber: sequenceNumber,
 					ItemID:         currentMessageID,
@@ -2286,7 +2340,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 
 				// Emit content_part.done (with actual logprobs)
 				textPart := makeOutputTextPartWithLogprobs(textContent, lastStreamLogprobs)
-				sendSSEEvent(c, &schema.ORStreamEvent{
+				sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 					Type:           "response.content_part.done",
 					SequenceNumber: sequenceNumber,
 					ItemID:         currentMessageID,
@@ -2304,7 +2358,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 					Role:    "assistant",
 					Content: []schema.ORContentPart{makeOutputTextPartWithLogprobs(textContent, lastStreamLogprobs)},
 				}
-				sendSSEEvent(c, &schema.ORStreamEvent{
+				sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 					Type:           "response.output_item.done",
 					SequenceNumber: sequenceNumber,
 					OutputIndex:    &outputIndex,
@@ -2330,7 +2384,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 					Name:      tc.Name,
 					Arguments: tc.Arguments,
 				}
-				sendSSEEvent(c, &schema.ORStreamEvent{
+				sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 					Type:           "response.output_item.added",
 					SequenceNumber: sequenceNumber,
 					OutputIndex:    &outputIndex,
@@ -2338,7 +2392,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 				})
 				sequenceNumber++
 
-				sendSSEEvent(c, &schema.ORStreamEvent{
+				sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 					Type:           "response.output_item.done",
 					SequenceNumber: sequenceNumber,
 					OutputIndex:    &outputIndex,
@@ -2353,8 +2407,9 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 			break // no MCP tools to execute, exit loop
 		} // end MCP stream iteration loop
 
-		// Build final response with all items (include reasoning first, then messages, then tool calls)
-		var allOutputItems []schema.ORItemField
+		// Build final response with all items: the MCP trail of earlier
+		// iterations first, then this iteration's reasoning, message and tool calls.
+		allOutputItems := append([]schema.ORItemField(nil), mcpTrailItems...)
 		// Add reasoning item if it exists
 		if currentReasoningID != "" && finalReasoning != "" {
 			allOutputItems = append(allOutputItems, schema.ORItemField{
@@ -2398,7 +2453,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 			},
 		}, shouldStore)
 
-		sendSSEEvent(c, &schema.ORStreamEvent{
+		sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 			Type:           "response.completed",
 			SequenceNumber: sequenceNumber,
 			Response:       responseCompleted,
@@ -2418,6 +2473,8 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 	}
 
 	// Non-tool-call streaming path
+	messageOutputIndex := outputIndex
+	var reasoningOutputIndex int
 	// Emit output_item.added for message
 	currentMessageID = fmt.Sprintf("msg_%s", uuid.New().String())
 	messageItem := &schema.ORItemField{
@@ -2427,10 +2484,10 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 		Role:    "assistant",
 		Content: []schema.ORContentPart{},
 	}
-	sendSSEEvent(c, &schema.ORStreamEvent{
+	sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 		Type:           "response.output_item.added",
 		SequenceNumber: sequenceNumber,
-		OutputIndex:    &outputIndex,
+		OutputIndex:    &messageOutputIndex,
 		Item:           messageItem,
 	})
 	sequenceNumber++
@@ -2438,11 +2495,11 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 	// Emit content_part.added
 	currentContentIndex = 0
 	emptyTextPart := makeOutputTextPart("")
-	sendSSEEvent(c, &schema.ORStreamEvent{
+	sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 		Type:           "response.content_part.added",
 		SequenceNumber: sequenceNumber,
 		ItemID:         currentMessageID,
-		OutputIndex:    &outputIndex,
+		OutputIndex:    &messageOutputIndex,
 		ContentIndex:   &currentContentIndex,
 		Part:           &emptyTextPart,
 	})
@@ -2450,8 +2507,6 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 
 	// Stream text deltas with reasoning extraction
 	tokenCallback := func(token string, tokenUsage backend.TokenUsage) bool {
-		accumulatedText += token
-
 		var reasoningDelta, contentDelta string
 		goReasoning, goContent := extractor.ProcessToken(token)
 
@@ -2465,20 +2520,21 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 		}
 
 		// Handle reasoning item
-		if extractor.Reasoning() != "" {
+		if extractor.Reasoning() != "" || reasoningDelta != "" {
 			// Check if we need to create reasoning item
 			if currentReasoningID == "" {
 				outputIndex++
+				reasoningOutputIndex = outputIndex
 				currentReasoningID = fmt.Sprintf("reasoning_%s", uuid.New().String())
 				reasoningItem := &schema.ORItemField{
 					Type:   "reasoning",
 					ID:     currentReasoningID,
 					Status: "in_progress",
 				}
-				sendSSEEvent(c, &schema.ORStreamEvent{
+				sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 					Type:           "response.output_item.added",
 					SequenceNumber: sequenceNumber,
-					OutputIndex:    &outputIndex,
+					OutputIndex:    &reasoningOutputIndex,
 					Item:           reasoningItem,
 				})
 				sequenceNumber++
@@ -2486,11 +2542,11 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 				// Emit content_part.added for reasoning
 				currentReasoningContentIndex = 0
 				emptyPart := makeOutputTextPart("")
-				sendSSEEvent(c, &schema.ORStreamEvent{
+				sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 					Type:           "response.content_part.added",
 					SequenceNumber: sequenceNumber,
 					ItemID:         currentReasoningID,
-					OutputIndex:    &outputIndex,
+					OutputIndex:    &reasoningOutputIndex,
 					ContentIndex:   &currentReasoningContentIndex,
 					Part:           &emptyPart,
 				})
@@ -2499,11 +2555,11 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 
 			// Emit reasoning delta if there's new content
 			if reasoningDelta != "" {
-				sendSSEEvent(c, &schema.ORStreamEvent{
+				sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 					Type:           "response.output_text.delta",
 					SequenceNumber: sequenceNumber,
 					ItemID:         currentReasoningID,
-					OutputIndex:    &outputIndex,
+					OutputIndex:    &reasoningOutputIndex,
 					ContentIndex:   &currentReasoningContentIndex,
 					Delta:          strPtr(reasoningDelta),
 					Logprobs:       emptyLogprobs(),
@@ -2516,11 +2572,11 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 		// Only emit message content if there's actual content (not just reasoning)
 		if contentDelta != "" {
 			// Emit text delta
-			sendSSEEvent(c, &schema.ORStreamEvent{
+			sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 				Type:           "response.output_text.delta",
 				SequenceNumber: sequenceNumber,
 				ItemID:         currentMessageID,
-				OutputIndex:    &outputIndex,
+				OutputIndex:    &messageOutputIndex,
 				ContentIndex:   &currentContentIndex,
 				Delta:          strPtr(contentDelta),
 				Logprobs:       emptyLogprobs(),
@@ -2538,7 +2594,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 	noToolChoices, noToolTokenUsage, noToolChatDeltas, err := openaiEndpoint.ComputeChoices(openAIReq, predInput, cfg, cl, appConfig, ml, noToolCb, tokenCallback)
 	if err != nil {
 		xlog.Error("Open Responses stream model inference failed", "error", err)
-		sendSSEEvent(c, &schema.ORStreamEvent{
+		sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 			Type:           "error",
 			SequenceNumber: sequenceNumber,
 			Error: &schema.ORErrorPayload{
@@ -2549,7 +2605,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 		sequenceNumber++
 		responseFailed := responseCreated
 		responseFailed.Status = "failed"
-		sendSSEEvent(c, &schema.ORStreamEvent{
+		sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 			Type:           "response.failed",
 			SequenceNumber: sequenceNumber,
 			Response:       responseFailed,
@@ -2585,11 +2641,11 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 	// Close reasoning item if it exists and wasn't closed yet
 	if currentReasoningID != "" && finalReasoning != "" {
 		// Emit output_text.done for reasoning
-		sendSSEEvent(c, &schema.ORStreamEvent{
+		sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 			Type:           "response.output_text.done",
 			SequenceNumber: sequenceNumber,
 			ItemID:         currentReasoningID,
-			OutputIndex:    &outputIndex,
+			OutputIndex:    &reasoningOutputIndex,
 			ContentIndex:   &currentReasoningContentIndex,
 			Text:           strPtr(finalReasoning),
 			Logprobs:       emptyLogprobs(),
@@ -2598,11 +2654,11 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 
 		// Emit content_part.done for reasoning
 		reasoningPart := makeOutputTextPart(finalReasoning)
-		sendSSEEvent(c, &schema.ORStreamEvent{
+		sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 			Type:           "response.content_part.done",
 			SequenceNumber: sequenceNumber,
 			ItemID:         currentReasoningID,
-			OutputIndex:    &outputIndex,
+			OutputIndex:    &reasoningOutputIndex,
 			ContentIndex:   &currentReasoningContentIndex,
 			Part:           &reasoningPart,
 		})
@@ -2615,10 +2671,10 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 			Status:  "completed",
 			Content: []schema.ORContentPart{reasoningPart},
 		}
-		sendSSEEvent(c, &schema.ORStreamEvent{
+		sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 			Type:           "response.output_item.done",
 			SequenceNumber: sequenceNumber,
-			OutputIndex:    &outputIndex,
+			OutputIndex:    &reasoningOutputIndex,
 			Item:           reasoningItem,
 		})
 		sequenceNumber++
@@ -2648,11 +2704,11 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 	mcpStreamLogprobs := convertLogprobsForStreaming(noToolLogprobs)
 
 	// Emit output_text.done
-	sendSSEEvent(c, &schema.ORStreamEvent{
+	sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 		Type:           "response.output_text.done",
 		SequenceNumber: sequenceNumber,
 		ItemID:         currentMessageID,
-		OutputIndex:    &outputIndex,
+		OutputIndex:    &messageOutputIndex,
 		ContentIndex:   &currentContentIndex,
 		Text:           strPtr(result),
 		Logprobs:       logprobsPtr(mcpStreamLogprobs),
@@ -2661,11 +2717,11 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 
 	// Emit content_part.done (with actual logprobs)
 	resultPart := makeOutputTextPartWithLogprobs(result, noToolLogprobs)
-	sendSSEEvent(c, &schema.ORStreamEvent{
+	sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 		Type:           "response.content_part.done",
 		SequenceNumber: sequenceNumber,
 		ItemID:         currentMessageID,
-		OutputIndex:    &outputIndex,
+		OutputIndex:    &messageOutputIndex,
 		ContentIndex:   &currentContentIndex,
 		Part:           &resultPart,
 	})
@@ -2674,10 +2730,10 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 	// Emit output_item.done (with actual logprobs)
 	messageItem.Status = "completed"
 	messageItem.Content = []schema.ORContentPart{makeOutputTextPartWithLogprobs(result, noToolLogprobs)}
-	sendSSEEvent(c, &schema.ORStreamEvent{
+	sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 		Type:           "response.output_item.done",
 		SequenceNumber: sequenceNumber,
-		OutputIndex:    &outputIndex,
+		OutputIndex:    &messageOutputIndex,
 		Item:           messageItem,
 	})
 	sequenceNumber++
@@ -2697,14 +2753,14 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 			Name:      fc.Name,
 			Arguments: fc.Arguments,
 		}
-		sendSSEEvent(c, &schema.ORStreamEvent{
+		sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 			Type:           "response.output_item.added",
 			SequenceNumber: sequenceNumber,
 			OutputIndex:    &outputIndex,
 			Item:           functionCallItem,
 		})
 		sequenceNumber++
-		sendSSEEvent(c, &schema.ORStreamEvent{
+		sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 			Type:           "response.output_item.done",
 			SequenceNumber: sequenceNumber,
 			OutputIndex:    &outputIndex,
@@ -2717,34 +2773,9 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 	// Emit response.completed
 	now := time.Now().Unix()
 
-	// Collect final output items (reasoning first, then messages, then tool calls)
-	var finalOutputItems []schema.ORItemField
-	// Add reasoning item if it exists
-	if currentReasoningID != "" && finalReasoning != "" {
-		finalOutputItems = append(finalOutputItems, schema.ORItemField{
-			Type:    "reasoning",
-			ID:      currentReasoningID,
-			Status:  "completed",
-			Content: []schema.ORContentPart{makeOutputTextPart(finalReasoning)},
-		})
-	}
-	// Add message item
-	if len(collectedOutputItems) > 0 {
-		// Use collected items (may include reasoning already)
-		for _, item := range collectedOutputItems {
-			if item.Type == "message" {
-				finalOutputItems = append(finalOutputItems, item)
-			}
-		}
-	} else {
-		finalOutputItems = append(finalOutputItems, *messageItem)
-	}
-	// Add function_call items from fallback
-	for _, item := range collectedOutputItems {
-		if item.Type == "function_call" {
-			finalOutputItems = append(finalOutputItems, item)
-		}
-	}
+	// The final output array must use the indices announced in the stream.
+	// The message is opened first, followed by reasoning and fallback calls.
+	finalOutputItems := append([]schema.ORItemField{*messageItem}, collectedOutputItems...)
 	responseCompleted := buildORResponse(responseID, createdAt, &now, "completed", input, finalOutputItems, &schema.ORUsage{
 		InputTokens:  noToolTokenUsage.Prompt,
 		OutputTokens: noToolTokenUsage.Completion,
@@ -2753,7 +2784,7 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 			ReasoningTokens: reasoningTokens,
 		},
 	}, shouldStore)
-	sendSSEEvent(c, &schema.ORStreamEvent{
+	sendSSEEvent(c, toolNames, &schema.ORStreamEvent{
 		Type:           "response.completed",
 		SequenceNumber: sequenceNumber,
 		Response:       responseCompleted,
@@ -2773,21 +2804,20 @@ func handleOpenResponsesStream(c echo.Context, responseID string, createdAt int6
 }
 
 // sendSSEEvent sends a Server-Sent Event
-func sendSSEEvent(c echo.Context, event *schema.ORStreamEvent) {
-	normalizeORStreamEvent(event)
-	data, err := json.Marshal(event)
-	if err != nil {
+func sendSSEEvent(c echo.Context, toolNames map[string]namespacedTool, event *schema.ORStreamEvent) {
+	normalizeORStreamEvent(event, toolNames)
+	if err := sse.WriteEvent(c.Response().Writer, event.Type, event); errors.Is(err, sse.ErrEncode) {
 		xlog.Error("Failed to marshal SSE event", "error", err)
-		return
 	}
-	fmt.Fprintf(c.Response().Writer, "event: %s\ndata: %s\n\n", event.Type, string(data))
 }
 
-// normalizeORStreamEvent ensures required fields like Summary are never null.
-func normalizeORStreamEvent(event *schema.ORStreamEvent) {
+// normalizeORStreamEvent ensures required fields like Summary are never null
+// and gives a call to a namespace tool its namespace back.
+func normalizeORStreamEvent(event *schema.ORStreamEvent, toolNames map[string]namespacedTool) {
 	if event.Item != nil && event.Item.Summary == nil {
 		event.Item.Summary = []schema.ORContentPart{}
 	}
+	restoreToolNamespace(event.Item, toolNames)
 }
 
 // getTopLogprobs returns the top_logprobs value, defaulting to 0 if nil
@@ -2871,10 +2901,12 @@ func buildORResponse(responseID string, createdAt int64, completedAt *int64, sta
 	}
 
 	// Ensure Summary is never null on any output item
+	toolNames := namespacedToolNames(input.Tools)
 	for i := range outputItems {
 		if outputItems[i].Summary == nil {
 			outputItems[i].Summary = []schema.ORContentPart{}
 		}
+		restoreToolNamespace(&outputItems[i], toolNames)
 	}
 
 	// Ensure tools is never null - always an array
@@ -3034,12 +3066,124 @@ func sendOpenResponsesError(c echo.Context, statusCode int, errorType, message, 
 	return c.JSON(statusCode, errorResp)
 }
 
+// Clients such as Codex group tools in "namespace" entries (one per MCP
+// server) and route a returned call by its (namespace, name) pair. The model
+// only sees functions, so namespace members are flattened to
+// "ns_{namespace}___{name}", the form llama.cpp's server uses. The returned
+// calls are mapped back through the request's own tools, not by parsing the
+// name: a namespace can end in "_" or contain "___", and a plain function can
+// itself be called "ns_x___y".
+const (
+	responsesNamespacePrefix    = "ns_"
+	responsesNamespaceSeparator = "___"
+)
+
+// namespacedTool is the (namespace, name) pair a flattened tool name stands for.
+type namespacedTool struct {
+	Namespace string
+	Name      string
+}
+
+// responsesToolName flattens a namespaced tool name. It returns name unchanged
+// when namespace is empty.
+func responsesToolName(namespace, name string) string {
+	if namespace == "" {
+		return name
+	}
+	return responsesNamespacePrefix + namespace + responsesNamespaceSeparator + name
+}
+
+// flattenNamespaceTools replaces each namespace entry with its function
+// members under their flattened names, and returns the map from each
+// flattened name back to its namespace and name. A flattened name must be
+// unique: a member whose flattened name is already the name of a plain tool,
+// or of an earlier member, is skipped, so a call is never ambiguous.
+func flattenNamespaceTools(tools []schema.ORFunctionTool) ([]schema.ORFunctionTool, map[string]namespacedTool) {
+	taken := make(map[string]bool, len(tools))
+	for _, t := range tools {
+		if t.Type != "namespace" {
+			taken[t.Name] = true
+		}
+	}
+
+	result := make([]schema.ORFunctionTool, 0, len(tools))
+	var names map[string]namespacedTool
+	for _, t := range tools {
+		if t.Type != "namespace" {
+			result = append(result, t)
+			continue
+		}
+		for _, member := range t.Tools {
+			if t.Name == "" || member.Type != "function" || member.Name == "" {
+				xlog.Debug("Open Responses: dropping namespace member the model cannot call", "namespace", t.Name, "type", member.Type, "name", member.Name)
+				continue
+			}
+			flat := responsesToolName(t.Name, member.Name)
+			if taken[flat] {
+				xlog.Warn("Open Responses: skipping namespace member, its flattened name is already in use", "namespace", t.Name, "name", member.Name, "flattened", flat)
+				continue
+			}
+			taken[flat] = true
+			if names == nil {
+				names = make(map[string]namespacedTool)
+			}
+			names[flat] = namespacedTool{Namespace: t.Name, Name: member.Name}
+			member.Name = flat
+			result = append(result, member)
+		}
+	}
+	return result, names
+}
+
+// namespacedToolNames returns the map from flattened name to (namespace,
+// name) for the namespace tools of a request.
+func namespacedToolNames(tools []schema.ORFunctionTool) map[string]namespacedTool {
+	_, names := flattenNamespaceTools(tools)
+	return names
+}
+
+// restoreToolNamespace gives a function_call item for a namespace member its
+// namespace and name back. Names not in names are left as they are.
+func restoreToolNamespace(item *schema.ORItemField, names map[string]namespacedTool) {
+	if item == nil || item.Type != "function_call" || item.Namespace != "" {
+		return
+	}
+	if tool, ok := names[item.Name]; ok {
+		item.Namespace, item.Name = tool.Namespace, tool.Name
+	}
+}
+
+// toolChoiceForModel rewrites a tool_choice that names a namespaced function
+// to the flattened name the model was offered. Any other value is returned as
+// it is.
+func toolChoiceForModel(toolChoice any) any {
+	tc, ok := toolChoice.(map[string]any)
+	if !ok {
+		return toolChoice
+	}
+	namespace, _ := tc["namespace"].(string)
+	name, _ := tc["name"].(string)
+	if namespace == "" || name == "" {
+		return toolChoice
+	}
+	rewritten := make(map[string]any, len(tc))
+	for k, v := range tc {
+		if k != "namespace" {
+			rewritten[k] = v
+		}
+	}
+	rewritten["name"] = responsesToolName(namespace, name)
+	return rewritten
+}
+
 // convertORToolsToOpenAIFormat converts only tools that have an equivalent in
 // the OpenAI-compatible function-tool representation. Native Responses tools
-// such as web_search and namespace must not be rewritten as functions.
+// such as web_search must not be rewritten as functions; namespace entries
+// contribute their function members under flattened names.
 func convertORToolsToOpenAIFormat(orTools []schema.ORFunctionTool) []functions.Tool {
 	result := make([]functions.Tool, 0, len(orTools))
-	for _, t := range orTools {
+	flattened, _ := flattenNamespaceTools(orTools)
+	for _, t := range flattened {
 		if t.Type != "function" {
 			continue
 		}
@@ -3129,15 +3273,24 @@ func GetResponseEndpoint() func(c echo.Context) error {
 
 // handleStreamResume handles resuming a streaming response from a specific sequence number
 func handleStreamResume(c echo.Context, store *ResponseStore, responseID string, stored *StoredResponse, startingAfter int) error {
-	// The resume buffer is process-local by design (see ErrResponseNotLocal), so
-	// a resume that the load balancer routed to a replica which is not
-	// generating this response cannot be served here. Say that plainly: a
-	// truthful error lets the caller retry against the right replica, whereas
-	// replaying an empty buffer would look like a stream that simply ended.
-	if stored.Remote {
+	// Without a database the resume buffer is process-local by design (see
+	// ErrResponseNotLocal), so a resume that the load balancer routed to a
+	// replica which is not generating this response cannot be served here. Say
+	// that plainly: a truthful error lets the caller retry against the right
+	// replica, whereas replaying an empty buffer would look like a stream that
+	// simply ended. With a database every replica reads the events from it.
+	if stored.Remote && !store.Durable() {
 		return sendOpenResponsesError(c, 409, "invalid_request_error",
 			fmt.Sprintf("response %s is being generated on another replica (%s) and its stream cannot be resumed here; poll GET /v1/responses/%s instead, or route the resume with session affinity", responseID, stored.OwnerReplica, responseID),
 			"stream")
+	}
+
+	// The status is read before the events: the producer writes the last event
+	// before it sets an end status, so an end status seen first means the
+	// events read next are complete.
+	status, err := store.statusOf(responseID)
+	if err != nil {
+		return sendOpenResponsesError(c, 404, "not_found", fmt.Sprintf("response not found: %s", responseID), "id")
 	}
 
 	// Fetch buffered events before committing to an SSE response so an
@@ -3161,21 +3314,16 @@ func handleStreamResume(c echo.Context, store *ResponseStore, responseID string,
 
 	// Send all buffered events
 	for _, event := range events {
-		fmt.Fprintf(c.Response().Writer, "event: %s\ndata: %s\n\n", event.EventType, string(event.Data))
+		_, _ = fmt.Fprintf(c.Response().Writer, "event: %s\ndata: %s\n\n", event.EventType, string(event.Data))
 		c.Response().Flush()
 	}
 
-	// Get the current status
-	stored.mu.RLock()
-	status := stored.Response.Status
-	stored.mu.RUnlock()
-
 	// If response is still in progress, subscribe to new events
 	if status == schema.ORStatusQueued || status == schema.ORStatusInProgress {
-		eventsChan, err := store.GetEventsChan(responseID)
+		eventsChan, err := store.SubscribeEvents(c.Request().Context(), responseID)
 		if err != nil {
 			// Response might have completed, just finish
-			fmt.Fprintf(c.Response().Writer, "data: [DONE]\n\n")
+			_, _ = fmt.Fprintf(c.Response().Writer, "data: [DONE]\n\n")
 			c.Response().Flush()
 			return nil
 		}
@@ -3186,6 +3334,28 @@ func handleStreamResume(c echo.Context, store *ResponseStore, responseID string,
 			lastSeq = events[len(events)-1].SequenceNumber
 		}
 
+		// drain sends what is new and reports whether the response has ended.
+		drain := func() bool {
+			status, serr := store.statusOf(responseID)
+			newEvents, err := store.GetEventsAfter(responseID, lastSeq)
+			if err == nil {
+				for _, event := range newEvents {
+					_, _ = fmt.Fprintf(c.Response().Writer, "event: %s\ndata: %s\n\n", event.EventType, string(event.Data))
+					c.Response().Flush()
+					lastSeq = event.SequenceNumber
+				}
+			}
+			if serr != nil {
+				return true
+			}
+			if status != schema.ORStatusQueued && status != schema.ORStatusInProgress {
+				_, _ = fmt.Fprintf(c.Response().Writer, "data: [DONE]\n\n")
+				c.Response().Flush()
+				return true
+			}
+			return false
+		}
+
 		// Wait for new events or completion
 		for {
 			select {
@@ -3193,36 +3363,12 @@ func handleStreamResume(c echo.Context, store *ResponseStore, responseID string,
 				// Client disconnected
 				return nil
 			case <-eventsChan:
-				// New events available
-				newEvents, err := store.GetEventsAfter(responseID, lastSeq)
-				if err != nil {
-					break
-				}
-				for _, event := range newEvents {
-					fmt.Fprintf(c.Response().Writer, "event: %s\ndata: %s\n\n", event.EventType, string(event.Data))
-					c.Response().Flush()
-					lastSeq = event.SequenceNumber
-				}
-
-				// Check if response is now complete
-				stored.mu.RLock()
-				status = stored.Response.Status
-				stored.mu.RUnlock()
-
-				if status != schema.ORStatusQueued && status != schema.ORStatusInProgress {
-					fmt.Fprintf(c.Response().Writer, "data: [DONE]\n\n")
-					c.Response().Flush()
+				if drain() {
 					return nil
 				}
 			case <-time.After(30 * time.Second):
-				// Timeout - send keepalive or check status
-				stored.mu.RLock()
-				status = stored.Response.Status
-				stored.mu.RUnlock()
-
-				if status != schema.ORStatusQueued && status != schema.ORStatusInProgress {
-					fmt.Fprintf(c.Response().Writer, "data: [DONE]\n\n")
-					c.Response().Flush()
+				// Timeout - check status
+				if drain() {
 					return nil
 				}
 			}
@@ -3230,7 +3376,7 @@ func handleStreamResume(c echo.Context, store *ResponseStore, responseID string,
 	}
 
 	// Response already complete
-	fmt.Fprintf(c.Response().Writer, "data: [DONE]\n\n")
+	_, _ = fmt.Fprintf(c.Response().Writer, "data: [DONE]\n\n")
 	c.Response().Flush()
 	return nil
 }

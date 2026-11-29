@@ -1,18 +1,31 @@
 package localai
 
 import (
+	"context"
+	"strconv"
+
 	"github.com/labstack/echo/v4"
 	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/schema"
+	"github.com/mudler/LocalAI/core/services/monitoring"
+	"github.com/mudler/LocalAI/core/services/nodes"
 	"github.com/mudler/LocalAI/pkg/model"
+	"github.com/mudler/LocalAI/pkg/xsysinfo"
+	"github.com/mudler/xlog"
 )
 
-// SystemInformations returns the system informations
+// RemoteLoadedModelsFunc lists the models loaded on distributed workers. It is
+// nil, or returns nil, when the instance is not distributed.
+type RemoteLoadedModelsFunc func(ctx context.Context) ([]nodes.NodeModel, error)
+
+// SystemInformations returns the system informations. In distributed mode the
+// loaded models include those held by workers, so clients see a model as
+// loaded even when no backend process runs on this host.
 // @Summary Show the LocalAI instance information
 // @Tags monitoring
 // @Success 200 {object} schema.SystemInformationResponse "Response"
 // @Router /system [get]
-func SystemInformations(cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig *config.ApplicationConfig) echo.HandlerFunc {
+func SystemInformations(cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig *config.ApplicationConfig, sampler *monitoring.LocalProcessSampler, remoteLoaded RemoteLoadedModelsFunc) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		availableBackends := []string{}
 		loadedModels := ml.ListLoadedModels()
@@ -24,6 +37,7 @@ func SystemInformations(cl *config.ModelConfigLoader, ml *model.ModelLoader, app
 		}
 
 		sysmodels := []schema.SysInfoModel{}
+		live := map[int32]struct{}{}
 		for _, m := range loadedModels {
 			entry := schema.SysInfoModel{ID: m.ID}
 			// The loader tracks only the ID. Which engine is serving a model is
@@ -32,7 +46,45 @@ func SystemInformations(cl *config.ModelConfigLoader, ml *model.ModelLoader, app
 			if cfg, ok := cl.GetModelConfig(m.ID); ok {
 				entry.Backend = cfg.Backend
 			}
+			if pid, ok := localPID(m); ok && sampler != nil {
+				live[pid] = struct{}{}
+				if proc, err := sampler.Sample(pid); err == nil {
+					entry.Process = proc
+				}
+			}
+			if pid, ok := localPID(m); ok {
+				if used, ok := xsysinfo.ProcessVRAM(int(pid)); ok {
+					entry.SizeVRAM = &used
+				}
+			}
 			sysmodels = append(sysmodels, entry)
+		}
+		if sampler != nil {
+			sampler.Retain(live)
+		}
+		if remoteLoaded != nil {
+			remote, err := remoteLoaded(c.Request().Context())
+			if err != nil {
+				xlog.Warn("Could not list models loaded on workers", "error", err)
+			}
+			seen := make(map[string]struct{}, len(sysmodels))
+			for _, m := range sysmodels {
+				seen[m.ID] = struct{}{}
+			}
+			for _, nm := range remote {
+				if nm.State != "loaded" {
+					continue
+				}
+				if _, dup := seen[nm.ModelName]; dup {
+					continue
+				}
+				seen[nm.ModelName] = struct{}{}
+				entry := schema.SysInfoModel{ID: nm.ModelName}
+				if cfg, ok := cl.GetModelConfig(nm.ModelName); ok {
+					entry.Backend = cfg.Backend
+				}
+				sysmodels = append(sysmodels, entry)
+			}
 		}
 		return c.JSON(200,
 			schema.SystemInformationResponse{
@@ -41,4 +93,18 @@ func SystemInformations(cl *config.ModelConfigLoader, ml *model.ModelLoader, app
 			},
 		)
 	}
+}
+
+// localPID is the PID of the backend process this host started for m. A model
+// served by a remote worker, or through an external gRPC address, has none.
+func localPID(m *model.Model) (int32, bool) {
+	p := m.Process()
+	if p == nil {
+		return 0, false
+	}
+	pid, err := strconv.ParseInt(p.CurrentPID(), 10, 32)
+	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	return int32(pid), true
 }

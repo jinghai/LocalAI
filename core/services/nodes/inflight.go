@@ -2,6 +2,7 @@ package nodes
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -56,6 +57,13 @@ func NewInFlightTrackingClient(inner grpc.Backend, registry InFlightTracker, nod
 	}
 }
 
+// Unwrap returns the client that this one decorates, so that a caller can ask it
+// why a dial failed. See grpc.BackendUnwrapper.
+func (c *InFlightTrackingClient) Unwrap() grpc.Backend {
+	backend, _ := c.ControlBackend.(grpc.Backend)
+	return backend
+}
+
 // OnFirstComplete registers a callback that fires once after the first tracked
 // inference call completes. This is used to release the initial in-flight
 // reservation (set during model load) after the triggering request finishes,
@@ -72,7 +80,9 @@ func (c *InFlightTrackingClient) track(ctx context.Context) func() {
 	return func() {
 		decCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		c.registry.DecrementInFlight(decCtx, c.nodeID, c.modelName, c.replicaIndex)
+		if err := c.registry.DecrementInFlight(decCtx, c.nodeID, c.modelName, c.replicaIndex); err != nil {
+			xlog.Warn("Failed to decrement in-flight counter", "node", c.nodeID, "model", c.modelName, "error", err)
+		}
 		// Release the initial reservation after the first inference call completes
 		if c.onFirstComplete != nil {
 			c.firstOnce.Do(c.onFirstComplete)
@@ -150,6 +160,12 @@ func (c *InFlightTrackingClient) GenerateVideo(ctx context.Context, in *pb.Gener
 	return res, c.reconcile(err)
 }
 
+func (c *InFlightTrackingClient) Animate3D(ctx context.Context, in *pb.Animate3DRequest, opts ...ggrpc.CallOption) (*pb.Result, error) {
+	defer c.track(ctx)()
+	res, err := c.inner.Animate3D(ctx, in, opts...)
+	return res, c.reconcile(err)
+}
+
 func (c *InFlightTrackingClient) Generate3D(ctx context.Context, in *pb.Generate3DRequest, opts ...ggrpc.CallOption) (*pb.Result, error) {
 	defer c.track(ctx)()
 	res, err := c.inner.Generate3D(ctx, in, opts...)
@@ -193,6 +209,12 @@ func (c *InFlightTrackingClient) Detect(ctx context.Context, in *pb.DetectOption
 func (c *InFlightTrackingClient) Depth(ctx context.Context, in *pb.DepthRequest, opts ...ggrpc.CallOption) (*pb.DepthResponse, error) {
 	defer c.track(ctx)()
 	res, err := c.inner.Depth(ctx, in, opts...)
+	return res, c.reconcile(err)
+}
+
+func (c *InFlightTrackingClient) Forecast(ctx context.Context, in *pb.ForecastRequest, opts ...ggrpc.CallOption) (*pb.ForecastResponse, error) {
+	defer c.track(ctx)()
+	res, err := c.inner.Forecast(ctx, in, opts...)
 	return res, c.reconcile(err)
 }
 
@@ -288,3 +310,12 @@ func (c *InFlightTrackingClient) AudioTransform(ctx context.Context, in *pb.Audi
 // the done() func tied to stream close, which the Backend interface doesn't surface
 // here. If they ever need tracking, move them to grpc.InferenceBackend - the build
 // will then force an explicit wrapper here.
+
+func (c *InFlightTrackingClient) TTSLive(ctx context.Context, in *pb.TTSRequest, text <-chan string, fn func([]byte) error) error {
+	defer c.track(ctx)()
+	live, ok := c.inner.(grpc.TTSLiveBackend)
+	if !ok {
+		return fmt.Errorf("backend does not support incremental text TTS")
+	}
+	return c.reconcile(live.TTSLive(ctx, in, text, fn))
+}

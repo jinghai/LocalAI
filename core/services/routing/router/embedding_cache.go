@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mudler/LocalAI/core/backend"
+	"github.com/mudler/LocalAI/core/privacy"
 	"github.com/mudler/xlog"
 )
 
@@ -108,7 +109,7 @@ func NewEmbeddingCacheClassifier(inner Classifier, embedder backend.Embedder, st
 // probe embeds the most recent turns that fit instead of a caller-chosen size.
 // nil tokenizer / non-positive context leaves trimming off. Returns the
 // receiver for chaining at construction.
-func (c *EmbeddingCacheClassifier) WithTokenTrim(tokenize func(string) (int, error), maxContextTokens int) *EmbeddingCacheClassifier {
+func (c *EmbeddingCacheClassifier) WithTokenTrim(tokenize Tokenizer, maxContextTokens int) *EmbeddingCacheClassifier {
 	c.budget = &lazyBudget{tokenize: tokenize, maxContext: maxContextTokens}
 	return c
 }
@@ -138,9 +139,20 @@ func (c *EmbeddingCacheClassifier) Stats() EmbeddingCacheStats {
 }
 
 func (c *EmbeddingCacheClassifier) Classify(ctx context.Context, p Probe) (Decision, error) {
+	if err := ctx.Err(); err != nil {
+		return Decision{}, err
+	}
+	images, err := p.HasImages(ctx)
+	if err != nil {
+		return Decision{}, err
+	}
+	// Text embeddings cannot distinguish images; neither read nor populate cache.
+	if images {
+		return c.inner.Classify(ctx, p)
+	}
 	start := time.Now()
 
-	vec, err := c.embedder.Embed(ctx, trimmedProbeText(p, c.budget, identityRender))
+	vec, err := c.embedder.Embed(ctx, trimmedProbeText(ctx, p, c.budget, identityRender))
 	if err != nil {
 		c.embedderErrors.Add(1)
 		xlog.Warn("router: embedding cache embed failed", "error", err)
@@ -188,6 +200,12 @@ func (c *EmbeddingCacheClassifier) Classify(ctx context.Context, p Probe) (Decis
 	// clearly committed.
 	if decision.Score < c.confidenceThreshold {
 		c.lowConfidence.Add(1)
+		return decision, nil
+	}
+
+	// The vector is derived from the prompt: a zero-retention request reads
+	// the cache but adds nothing to it.
+	if !privacy.Allows(ctx, privacy.StoreContent) {
 		return decision, nil
 	}
 

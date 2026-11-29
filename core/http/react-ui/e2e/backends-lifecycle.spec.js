@@ -1,4 +1,5 @@
 import { test, expect } from './coverage-fixtures.js'
+import { mockReadModel } from './operate-fixtures.js'
 
 const catalogBackends = [
   {
@@ -65,7 +66,7 @@ const upgrades = {
 }
 
 async function mockBackendLifecycle(page) {
-  await page.route('**/api/backends/upgrades', route => route.fulfill({ json: upgrades }))
+  await mockReadModel(page, upgrades)
   await page.route('**/api/backends?*', route => route.fulfill({
     json: { backends: catalogBackends },
   }))
@@ -107,7 +108,9 @@ test.describe('Backends lifecycle page', () => {
 
     await page.getByRole('textbox', { name: /search installed backends/i }).fill('llama')
     await expect(page).toHaveURL(/[?&]q=llama(?:&|$)/)
-    await page.getByRole('tab', { name: /user/i }).click()
+    // The state filter is in the Filters menu.
+    await page.getByTestId('backends-filters').click()
+    await page.getByRole('radio', { name: /user/i }).check()
     await expect(page).toHaveURL(/[?&]state=user(?:&|$)/)
   })
 
@@ -116,13 +119,24 @@ test.describe('Backends lifecycle page', () => {
 
     await expect(page.getByRole('link', { name: 'Installed', exact: true })).toHaveAttribute('aria-current', 'page')
     await expect(page.getByRole('textbox', { name: /search installed backends/i })).toHaveValue('llama')
-    await expect(page.getByRole('tab', { name: /updates/i })).toHaveAttribute('aria-selected', 'true')
-    await expect(page.locator('[data-testid="backends-installed-pane"]')).toContainText('llama-cpp')
+    // The state from the URL shows as an active filter and is the checked option.
+    await expect(page.getByRole('button', { name: 'Remove filter: Updates' })).toBeVisible()
+    await page.getByTestId('backends-filters').click()
+    await expect(page.getByRole('radio', { name: /updates/i })).toBeChecked()
+    await page.keyboard.press('Escape')
+    // The open row is the one in the URL.
+    await expect(backendRow(page, 'llama-cpp')).toHaveAttribute('data-selected', 'true')
+    await expect(page.locator('[data-testid="backends-installed-pane"]')).toContainText('v1.1.0')
     await expect(page).toHaveURL(/[?&]target=worker-1(?:&|$)/)
 
     await page.getByRole('link', { name: 'Catalog', exact: true }).click()
     await expect(page).toHaveURL(/[?&]target=worker-1(?:&|$)/)
     await expect(page.getByText(/installing only on GPU worker/i)).toBeVisible()
+    // The row opened from the URL; a click closes it and a second one opens it.
+    // Neither touches the scope.
+    await backendRow(page, 'llama-cpp').click()
+    await expect(page).not.toHaveURL(/[?&]backend=/)
+    await expect(page).toHaveURL(/[?&]target=worker-1(?:&|$)/)
     await backendRow(page, 'llama-cpp').click()
     await expect(page).toHaveURL(/[?&]backend=llama-cpp(?:&|$)/)
     await expect(page).toHaveURL(/[?&]target=worker-1(?:&|$)/)
@@ -136,8 +150,9 @@ test.describe('Backends lifecycle page', () => {
     })
     await page.goto('/app/backends?view=installed&backend=llama-cpp')
 
-    await expect(page.getByRole('button', { name: /upgrade to v1\.1\.0/i })).toBeVisible()
-    await page.getByRole('button', { name: 'Actions for llama-cpp' }).click()
+    // Update is the row's action (the open row no longer repeats it).
+    await expect(backendRow(page, 'llama-cpp').getByRole('link', { name: 'Review the update of llama-cpp' })).toBeVisible()
+    await page.getByRole('button', { name: 'Actions for llama-cpp', exact: true }).click()
     const reinstall = page.getByRole('menuitem', { name: 'Reinstall backend' })
     await expect(reinstall).toBeVisible()
     await reinstall.click()
@@ -147,8 +162,12 @@ test.describe('Backends lifecycle page', () => {
   test('keeps Reinstall beside Upgrade for an installed backend in Catalog', async ({ page }) => {
     await page.goto('/app/backends?view=catalog&backend=llama-cpp')
 
-    await expect(page.locator('button[title^="Upgrade to"]')).toBeVisible()
-    await expect(page.locator('button[title="Reinstall"]')).toBeVisible()
+    // The same row actions as in Installed: Update in the row, Reinstall and
+    // Delete in its menu.
+    await expect(backendRow(page, 'llama-cpp').getByRole('link', { name: 'Review the update of llama-cpp' })).toBeVisible()
+    await page.getByRole('button', { name: 'Actions for llama-cpp', exact: true }).click()
+    await expect(page.getByRole('menuitem', { name: 'Reinstall backend' })).toBeVisible()
+    await expect(page.getByRole('menuitem', { name: 'Delete backend' })).toBeVisible()
   })
 
   test('shows a backend action failure inline with the selected backend', async ({ page }) => {
@@ -158,51 +177,11 @@ test.describe('Backends lifecycle page', () => {
     }))
     await page.goto('/app/backends?view=installed&backend=llama-cpp')
 
-    await page.getByRole('button', { name: 'Actions for llama-cpp' }).click()
+    await page.getByRole('button', { name: 'Actions for llama-cpp', exact: true }).click()
     await page.getByRole('menuitem', { name: 'Reinstall backend' }).click()
 
     const detail = page.locator('[data-testid="backends-installed-pane"]')
     await expect(detail.getByRole('alert')).toContainText('registry unavailable')
-  })
-
-  test('shows Upgrade All failures in the rendered global inline error', async ({ page }) => {
-    await page.route('**/api/backends/upgrade/llama-cpp', route => route.fulfill({
-      status: 500,
-      json: { error: 'upgrade registry unavailable' },
-    }))
-    await page.goto('/app/backends?view=installed')
-
-    await page.getByRole('button', { name: /upgrade all/i }).click()
-
-    await expect(page.getByRole('alert')).toContainText('upgrade registry unavailable')
-  })
-
-  test('continues Upgrade All after an earlier backend fails', async ({ page }) => {
-    let laterUpgradeRequests = 0
-    await page.route('**/api/backends/upgrades', route => route.fulfill({
-      json: {
-        ...upgrades,
-        'llama-cpp-cuda12': {
-          backend_name: 'llama-cpp-cuda12',
-          installed_version: '1.0.0',
-          available_version: '1.1.0',
-        },
-      },
-    }))
-    await page.route('**/api/backends/upgrade/llama-cpp', route => route.fulfill({
-      status: 500,
-      json: { error: 'first registry unavailable' },
-    }))
-    await page.route('**/api/backends/upgrade/llama-cpp-cuda12', route => {
-      laterUpgradeRequests += 1
-      return route.fulfill({ json: { status: 'ok' } })
-    })
-    await page.goto('/app/backends?view=installed')
-
-    await page.getByRole('button', { name: /upgrade all/i }).click()
-
-    await expect(page.getByRole('alert')).toContainText('first registry unavailable')
-    await expect.poll(() => laterUpgradeRequests).toBe(1)
   })
 
   test('refetches term-sensitive Catalog results after Installed changes and browser history', async ({ page }) => {
@@ -255,8 +234,11 @@ test.describe('Backends lifecycle page', () => {
     await expect(backendRow(page, 'llama-cpp-cuda12')).toHaveCount(0)
     await expect(backendRow(page, 'llama-cpp-development')).toHaveCount(0)
 
-    await page.getByText(/variants \(1\)/i).click()
-    await page.getByText(/development \(1\)/i).click()
+    // Both are in the Filters menu, each with the number it hides.
+    await page.getByTestId('backends-filters').click()
+    await expect(page.getByRole('checkbox', { name: /variant builds 1/i })).not.toBeChecked()
+    await page.getByRole('checkbox', { name: /variant builds/i }).check()
+    await page.getByRole('checkbox', { name: /development builds 1/i }).check()
     await expect(backendRow(page, 'llama-cpp-cuda12')).toBeVisible()
     await expect(backendRow(page, 'llama-cpp-development')).toBeVisible()
   })
@@ -269,7 +251,7 @@ test.describe('Backends lifecycle page', () => {
     })
     await page.goto('/app/backends?view=installed&backend=llama-cpp')
 
-    await page.getByRole('button', { name: 'Actions for llama-cpp' }).click()
+    await page.getByRole('button', { name: 'Actions for llama-cpp', exact: true }).click()
     await page.getByRole('menuitem', { name: 'Delete backend' }).click()
     await expect(page.getByRole('alertdialog')).toContainText('Delete backend llama-cpp?')
     expect(deleteRequests).toBe(0)
@@ -278,18 +260,23 @@ test.describe('Backends lifecycle page', () => {
     await expect.poll(() => deleteRequests).toBe(1)
   })
 
-  test('narrow detail Back restores focus to the originating backend', async ({ page }) => {
+  test('on a phone a backend opens in place and closes again, with its action in reach', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 800 })
     await page.goto('/app/backends?view=installed')
 
     const backend = backendRow(page, 'llama-cpp')
-    await backend.click()
-    await expect(page.locator('[data-testid="backends-installed-pane"]')).toContainText('llama-cpp')
-    await expect(backend).not.toBeVisible()
-
-    await page.locator('[data-testid="backends-installed-back"]').click()
-
     await expect(backend).toBeVisible()
-    await expect(backend).toBeFocused()
+    // The row is a card: name, state and the action, no sideways scroll.
+    await expect(backend.getByRole('link', { name: 'Review the update of llama-cpp' })).toBeVisible()
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+    expect(overflow).toBeLessThanOrEqual(1)
+
+    await backend.click()
+    await expect(backend).toHaveAttribute('data-selected', 'true')
+    await expect(page.locator('[data-testid="backends-installed-pane"]')).toContainText('v1.1.0')
+    await expect(backend).toBeVisible()
+
+    await backend.getByRole('button', { name: /Hide details for llama-cpp/ }).click()
+    await expect(page.locator('[data-testid="backends-installed-pane"]')).toHaveCount(0)
   })
 })

@@ -1,86 +1,4 @@
 {
-  "activity": {
-    "title": "Activity",
-    "supporting": "Installs, downloads and removals on this instance.",
-    "hide": "Hide",
-    "moveToHistory": "Move to history",
-    "moreCount": "{{count}} more",
-    "waitingForInstaller": "waiting for the installer",
-    "progressLabel": "Progress for {{name}}",
-    "toNode": "to {{node}}",
-    "nodesDone": "{{done}} of {{total}} nodes done",
-    "timeLeft": "{{value}} left",
-    "cancel": "Cancel",
-    "cancelLabel": "Cancel {{name}}",
-    "pause": "Pause",
-    "pauseLabel": "Pause {{name}} and keep downloaded data",
-    "retry": "Retry",
-    "retryLabel": "Retry {{name}}",
-    "nodeCount": "{{count}} nodes",
-    "showNodes": "Show {{count}} nodes",
-    "hideNodes": "Hide per-node detail",
-    "node": {
-      "done": "Done",
-      "failed": "Failed",
-      "queued": "Queued",
-      "workerBusy": "Worker busy",
-      "downloading": "Downloading"
-    },
-    "kind": {
-      "model": "model",
-      "backend": "backend"
-    },
-    "verb": {
-      "installing": "Installing {{kind}}",
-      "installed": "Installed {{kind}}",
-      "removed": "Removed {{kind}}",
-      "staged": "Staged model",
-      "failed": "Couldn't install {{kind}}",
-      "queued": "Queued",
-      "staging": "Staging model",
-      "removing": "Removing {{kind}}",
-      "failedRemoval": "Couldn't remove {{kind}}",
-      "failedStaging": "Couldn't stage model"
-    },
-    "phase": {
-      "resolving": "Resolving files",
-      "downloading": "Downloading",
-      "verifying": "Verifying",
-      "committing": "Finalizing",
-      "persisting": "Saving configuration"
-    },
-    "clearHistory": "Clear history",
-    "inProgress": "In progress",
-    "needsAttention": "Needs attention",
-    "record": "Record",
-    "historyNote": "Keeps the last 50 operations. History is in memory and resets when LocalAI restarts.",
-    "emptyTitle": "No operations since startup",
-    "emptyBody": "Model and backend installs appear here while they run and stay as a record afterwards. History is kept in memory, so it resets when LocalAI restarts.",
-    "browseModels": "Browse models",
-    "viewInModels": "View in Models",
-    "viewInBackends": "View in Backends",
-    "rowInstalled": "installed in {{duration}}",
-    "rowFailed": "failed: {{error}}",
-    "rowCancelled": "cancelled",
-    "rowRemoved": "removed",
-    "retryFailed": "Retry failed: {{message}}",
-    "filter": {
-      "all": "All",
-      "models": "Models",
-      "backends": "Backends",
-      "cluster": "Cluster"
-    },
-    "summaryRunning_one": "{{count}} operation running.",
-    "summaryRunning_other": "{{count}} operations running.",
-    "summaryFailed_one": "{{count}} operation needs attention.",
-    "summaryFailed_other": "{{count}} operations need attention.",
-    "summaryQuiet_one": "Nothing running. {{count}} operation since startup.",
-    "summaryQuiet_other": "Nothing running. {{count}} operations since startup.",
-    "summaryIdle": "Nothing running.",
-    "emptyFiltered": "No operations match this filter.",
-    "showAll": "Show all",
-    "rowInstalledPlain": "installed"
-  },
   "manage": {
     "title": "Sistema",
     "subtitle": "Gestisci modelli e backend installati"
@@ -90,6 +8,7 @@
     "subtitle": "Configura le impostazioni runtime di LocalAI",
     "saved": "Impostazioni salvate con successo",
     "saveFailed": "Salvataggio fallito: {{message}}",
+    "memoryConflict": "Le impostazioni di memoria sono state cambiate altrove dopo il caricamento di questa pagina. La pagina mostra ora i valori in vigore. Applica di nuovo la modifica.",
     "loadFailed": "Caricamento impostazioni fallito: {{message}}",
     "sections": {
       "branding": "Branding",
@@ -107,7 +26,84 @@
       "assistant": "LocalAI Assistant",
       "distributed": "Distribuito",
       "responses": "Risposte"
-    }
+    },
+    "loadFailedTitle": "Impossibile caricare le impostazioni.",
+    "egress": {
+      "title": "Rete dei comandi",
+      "intro": "I comandi eseguiti in isolamento raggiungono la rete solo tramite un proxy che chiede a LocalAI di ogni connessione. Qui sotto imposti il limite, il preset di una nuova chat, le porte, i registri aggiuntivi e la durata del registro; ogni persona sceglie il preset di ogni chat nel suo menu Strumenti, fino al limite, e consente un host bloccato da una scheda.",
+      "serves": "I comandi girano isolati nell’add-on {{name}}",
+      "servesHost": "I comandi girano su questa macchina tramite {{name}}",
+      "servesNone": "Nessun add-on esegue ancora comandi",
+      "hostNote": "Il backend host esegue i comandi su questa macchina con la sua rete: queste impostazioni non si applicano.",
+      "counts": "Ultime 24 ore: {{allowed}} consentite, {{blocked}} bloccate.",
+      "private": "Consenti alle regole di un amministratore di raggiungere reti private",
+      "privateWarning": "Un host consentito da un amministratore può allora raggiungere indirizzi della tua rete. Un preset da solo non lo fa mai; gli indirizzi dei metadati cloud e del server restano rifiutati.",
+      "typePhrase": "Per attivarlo, scrivi: {{phrase}}",
+      "registries": "Registri di pacchetti ({{count}})",
+      "showAudit": "Mostra il registro",
+      "hideAudit": "Nascondi il registro",
+      "loadFailed": "Impossibile leggere le impostazioni di rete dei comandi",
+      "audit": {
+        "verdict": "Esito",
+        "host": "Host",
+        "user": "Utente",
+        "at": "Quando",
+        "reason": "Motivo",
+        "bytes": "Byte inviati / ricevuti",
+        "refresh": "Aggiorna",
+        "empty": "Nessuna richiesta corrisponde.",
+        "loadFailed": "Impossibile leggere il registro",
+        "verdicts": {
+          "any": "Qualsiasi esito",
+          "allow": "Consentita",
+          "block": "Bloccata",
+          "done": "Conclusa"
+        }
+      }
+    },
+    "addons": {
+      "title": "Add-on",
+      "hint": "Le impostazioni portate dagli add-on",
+      "intro": "Ogni add-on tiene le sue impostazioni nella propria pagina, nella scheda Impostazioni dei suoi dettagli. Aprine uno per cambiarle.",
+      "off": "Disattivato. Attivalo per cambiarne le impostazioni.",
+      "open": "Apri le impostazioni",
+      "openNamed": "Apri le impostazioni di {{name}}",
+      "count_one": "{{count}} add-on con impostazioni",
+      "count_other": "{{count}} add-on con impostazioni"
+    },
+    "hosts": {
+      "add": "Aggiungi",
+      "listLabel": "Host sempre consentiti",
+      "remove": "Rimuovi {{host}}",
+      "empty": "Nessun host. Scrivi un nome host, oppure host:porta per fissare la porta.",
+      "hint": "Solo nomi esatti. Aggiungi :porta per consentire una sola porta; altrimenti valgono le porte di rete dei comandi.",
+      "count": "{{n}}/{{max}}",
+      "errors": {
+        "empty": "Scrivi un nome host.",
+        "wildcard": "\"{{value}}\": scrivi un nome host esatto, non un pattern.",
+        "shape": "\"{{value}}\" non è un nome host. Scrivi solo l'host, senza schema né percorso.",
+        "port": "\"{{value}}\": la porta deve essere da 1 a 65535, e 22 e 25 sono sempre rifiutate.",
+        "private": "\"{{value}}\" è un indirizzo privato o locale. Attiva prima l'interruttore della rete privata.",
+        "numeric": "\"{{value}}\": scrivi un indirizzo IP come quattro numeri decimali.",
+        "duplicate": "\"{{value}}\" è già nell'elenco.",
+        "full": "L'elenco contiene al massimo {{max}} host."
+      }
+    },
+    "network": {
+      "title": "Rete dei comandi",
+      "where": "{{name}} tiene nella sua pagina le impostazioni di rete dei comandi che esegue."
+    },
+    "autoUpgradeAddons": "Aggiorna gli add-on automaticamente",
+    "addonUpdates": {
+      "label": "Aggiornamenti degli add-on",
+      "note": "Il proprietario degli add-on applica questa impostazione. Le nuove generazioni possono eseguire codice.",
+      "unavailable": "Impostazioni del proprietario non disponibili o cambiate: {{message}}",
+      "reload": "Ricarica e ribasa le modifiche",
+      "retry": "Riprova la stessa operazione",
+      "policy": "Criterio del proprietario · revisione {{revision}}",
+      "apply": "Applica l'impostazione di aggiornamento"
+    },
+    "memoryCluster": "Vale per ogni nodo worker. Per impostare un valore diverso su un nodo, usa la pagina Nodi."
   },
   "backends": {
     "lifecycle": {
@@ -186,29 +182,167 @@
     "title": "Tracce",
     "subtitle": "Visualizza richieste API, risposte e operazioni dei backend registrate"
   },
-  "nodes": {
-    "title": "Nodi distribuiti",
-    "subtitle": "Gestisci i nodi worker dei backend e degli agenti"
-  },
-  "scheduling": {
-    "title": "Pianificazione",
-    "subtitle": "Regole di posizionamento dei modelli e delle repliche nel cluster"
-  },
-  "p2p": {
-    "title": "Calcolo AI distribuito",
-    "subtitle": "Scala i tuoi carichi di lavoro AI su più dispositivi con la distribuzione peer-to-peer"
-  },
   "users": {
     "title": "Utenti",
-    "subtitle": "Gestisci utenti registrati, ruoli e inviti"
+    "subtitle": "Persone che possono accedere e cosa può usare ciascuna.",
+    "invite": "Invita qualcuno",
+    "summary": {
+      "label": "Utenti in sintesi",
+      "total": "Utenti",
+      "totalUnit": "in totale",
+      "active": "Attivi",
+      "activeUnit": "possono accedere",
+      "waiting": "In attesa di approvazione",
+      "waitingUnit": "registrazioni",
+      "admins": "Amministratori",
+      "adminsUnit": "su {{count}}"
+    },
+    "filters": {
+      "label": "Filtra utenti",
+      "all": "Tutti",
+      "pending": "In attesa",
+      "admins": "Amministratori",
+      "disabled": "Disattivati",
+      "inactive": "Inattivi da 30+ giorni"
+    },
+    "popover": {
+      "signIn": "Metodo di accesso",
+      "access": "Accesso",
+      "any": "Qualsiasi",
+      "custom": "Accesso personalizzato"
+    },
+    "search": {
+      "label": "Cerca per nome o e-mail",
+      "placeholder": "Cerca nome o e-mail"
+    },
+    "sort": {
+      "label": "Ordina",
+      "name": "Nome",
+      "role": "Ruolo",
+      "status": "Stato",
+      "provider": "Accesso",
+      "lastActive": "Ultima attività",
+      "keys": "Chiavi API"
+    },
+    "refresh": "Aggiorna utenti",
+    "loading": "Caricamento utenti",
+    "region": "Utenti",
+    "caption": "Utenti con ruolo, accesso, stato, ultima attività e chiavi API",
+    "columns": {
+      "user": "Utente",
+      "role": "Ruolo",
+      "access": "Accesso",
+      "status": "Stato",
+      "lastActive": "Ultima attività",
+      "keys": "Chiavi",
+      "actions": "Azioni"
+    },
+    "role": {
+      "admin": "amministratore",
+      "user": "utente"
+    },
+    "state": {
+      "active": "Attivo",
+      "pending": "In attesa",
+      "disabled": "Disattivato"
+    },
+    "access": {
+      "all": "Accesso completo",
+      "default": "Accesso predefinito",
+      "models_one": "solo {{count}} modello",
+      "models_other": "solo {{count}} modelli",
+      "more_one": "{{count}} funzione in più",
+      "more_other": "{{count}} funzioni in più",
+      "fewer_one": "{{count}} funzione in meno",
+      "fewer_other": "{{count}} funzioni in meno",
+      "limits_one": "{{count}} limite",
+      "limits_other": "{{count}} limiti"
+    },
+    "noName": "(senza nome)",
+    "you": "tu",
+    "created": "Creato il {{date}}",
+    "never": "Mai",
+    "approve": "Approva utente",
+    "approveShort": "Approva",
+    "enable": "Attiva",
+    "disable": "Disattiva utente",
+    "disableFor": "Disattiva {{name}}",
+    "editAccessFor": "Modifica accesso di {{name}}",
+    "actionsFor": "Azioni per {{name}}",
+    "showing": "Mostrati {{shown}} di {{total}}.",
+    "cancel": "Annulla",
+    "undo": "Annulla operazione",
+    "dismiss": "Chiudi",
+    "menu": {
+      "editAccess": "Modifica accesso",
+      "makeAdmin": "Rendi amministratore",
+      "makeUser": "Rendi utente",
+      "resetPassword": "Reimposta password",
+      "delete": "Elimina…"
+    },
+    "sheet": {
+      "account": "Account",
+      "activity": "Attività",
+      "apiKeys": "Chiavi API",
+      "defaultOn": "Attivo di default per gli utenti",
+      "defaultOnHint": "Salvato subito. Vale per ogni utente il cui accesso non imposta questa funzione.",
+      "followsDefault": "Questo utente segue il default.",
+      "explicit": "Impostato per questo utente: una modifica del default non si applica.",
+      "useDefault": "Usa il default",
+      "useDefaultFor": "Usa il default per {{feature}}"
+    },
+    "empty": {
+      "title": "Nessun utente",
+      "body": "Gli utenti compaiono qui quando si registrano o accettano un invito."
+    },
+    "noMatch": {
+      "title": "Nessun utente corrispondente",
+      "body": "Prova una ricerca o un filtro diversi.",
+      "clear": "Rimuovi filtri"
+    },
+    "error": {
+      "title": "Impossibile caricare gli utenti.",
+      "stale": "Impossibile raggiungere il server.",
+      "staleNote": "L'elenco qui sotto risale a {{when}}."
+    },
+    "toast": {
+      "approved": "{{name}} approvato",
+      "disabled": "{{name}} disattivato",
+      "approveFailed": "Approvazione utente non riuscita: {{message}}",
+      "disableFailed": "Disattivazione utente non riuscita: {{message}}",
+      "disabledUndo": "{{name}} disattivato. Annulla lo riattiva.",
+      "restored": "{{name}} è di nuovo attivo",
+      "restoreFailed": "Ripristino utente non riuscito: {{message}}",
+      "roleChanged": "{{name}} è ora {{role}}",
+      "roleFailed": "Aggiornamento del ruolo non riuscito: {{message}}",
+      "deleted": "Utente eliminato",
+      "deleteFailed": "Eliminazione utente non riuscita: {{message}}",
+      "passwordReset": "Password reimpostata per {{name}}",
+      "resetFailed": "Reimpostazione password non riuscita: {{message}}",
+      "defaultOn": "La funzione ora è attiva di default per gli utenti.",
+      "defaultOff": "La funzione ora è disattivata di default per gli utenti.",
+      "defaultFailed": "Impossibile cambiare il default: {{message}}"
+    },
+    "reset": {
+      "title": "Reimposta password",
+      "description": "Imposta una nuova password per {{name}}. Tutte le sessioni esistenti verranno invalidate.",
+      "label": "Nuova password",
+      "placeholder": "Nuova password (minimo 12 caratteri)",
+      "confirm": "Reimposta password",
+      "busy": "Reimpostazione…",
+      "anyway": "Usa comunque questa password"
+    },
+    "delete": {
+      "title": "Elimina utente",
+      "description": "Vengono eliminate anche le sue sessioni e le chiavi API. L'operazione non può essere annullata.",
+      "type": "Scrivi <n>{{name}}</n> per confermare",
+      "confirm": "Elimina",
+      "busy": "Eliminazione…"
+    }
   },
   "usage": {
     "title": "Utilizzo",
     "subtitle": "Statistiche di utilizzo dei token API"
-  },
-  "explorer": {
-    "title": "Esplora risorse",
-    "subtitle": "Sfoglia file e configurazioni"
   },
   "operate": {
     "overview": {
@@ -252,7 +386,142 @@
         "p95": "p95 latency",
         "quiet": "No requests served in this window yet.",
         "host": "Host memory"
+      },
+      "running": {
+        "heading": "In esecuzione",
+        "cluster": "Modelli in esecuzione",
+        "clusterSummary": "Repliche caricate nel cluster, nella pagina Nodi"
       }
     }
+  },
+  "localMachine": {
+    "title": "Questa macchina",
+    "subtitle": "Modelli caricati su questa istanza di LocalAI e la capacità dell'host che utilizzano.",
+    "scaleOut": "Aggiungi macchine",
+    "hideScaleOut": "Nascondi configurazione"
+  },
+  "settingsTools": {
+    "intro": "Le chat hanno alcuni strumenti integrati che un componente può sostituire. Quando il componente è installato, in esecuzione e acceso per una chat, la chat usa lo strumento del componente, con lo stesso nome.",
+    "empty": "Su questo server non ci sono strumenti integrati da gestire.",
+    "loadFailed": "Impossibile leggere gli strumenti integrati",
+    "switch": "Attivo",
+    "byBuiltin": "Integrato",
+    "byAddon": "Componente: {{name}}",
+    "byNone": "Spento",
+    "unavailable": "Questo server non può eseguirlo: {{reason}}.",
+    "replaceExplain": "Questi componenti sostituiscono {{tool}}: quello scelto lo fornisce in ogni chat in cui è acceso e in esecuzione, e quello integrato viene nascosto. Solo uno può essere attivo. Finché non scegli, lo fornisce quello installato per primo.",
+    "defaultInstalledFirst": "Predefinito: installato per primo",
+    "installedOn": "Installato {{when}}",
+    "choose_one": "{{count}} componente sostituisce {{tool}}: scegli quale usare.",
+    "choose_other": "{{count}} componenti sostituiscono {{tool}}: scegli quale usare.",
+    "labels": {
+      "bash": "Comandi (bash)",
+      "web_search": "Ricerca web",
+      "web_fetch": "Leggi pagine web",
+      "list_agents": "Agenti salvati",
+      "localai_client": "Strumenti client di LocalAI",
+      "localai_admin": "Strumenti di amministrazione di LocalAI"
+    },
+    "descriptions": {
+      "bash": "Esegue comandi e codice per le chat direttamente su questa macchina quando nessun componente fornisce bash. Un componente che esegue comandi isolati lo sostituisce.",
+      "web_search": "Cerca sul web per le chat senza chiave (DuckDuckGo, poi Brave Search, poi Bing), oppure con la tua istanza SearXNG se è impostata.",
+      "web_fetch": "Legge per le chat una pagina o un file web pubblico dal suo indirizzo. Gli indirizzi della tua rete sono rifiutati se non li consenti.",
+      "list_agents": "Permette a una chat di elencare gli agenti salvati dell'utente e di avviarne uno come sotto-agente. Ogni chat lo attiva dal suo menu Strumenti.",
+      "localai_client": "Permette alle chat di eseguire i modelli installati qui per immagini, voce, suoni, video, embedding e rilevamento, entro i permessi di ogni utente.",
+      "localai_admin": "Permette alle chat degli amministratori di gestire questo server: modelli, backend, impostazioni e stato. Ogni chat, o agente salvato, lo attiva."
+    },
+    "bash": {
+      "switch": "Consenti alle chat di eseguire comandi su questa macchina",
+      "modeLegend": "Chi può eseguire comandi",
+      "ask": "Chiedi ogni volta.",
+      "askHint": "Solo le chat degli amministratori lo ricevono, e ogni comando attende il loro sì nella chat.",
+      "on": "Consenti a tutti.",
+      "onHint": "Le chat di tutti gli utenti eseguono comandi qui senza chiedere, anche le esecuzioni pianificate e i sotto-agenti.",
+      "default": "Non impostato: vale il predefinito ({{mode}}).",
+      "warning": "I comandi vengono eseguiti come l'utente di LocalAI, senza isolamento e con la rete di questa macchina: possono leggere ciò che LocalAI può leggere e raggiungere internet, la tua rete e l'API di LocalAI. Ogni comando viene registrato. Installa un componente che isoli i comandi."
+    },
+    "modes": {
+      "off": "spento",
+      "ask": "chiedi ogni volta",
+      "on": "consentito a tutti"
+    },
+    "skillsTitle": "Skill sostituite dai componenti",
+    "skillsIntro": "Un componente può sostituire una skill integrata con la propria, scritta per i suoi strumenti. Se più componenti sostituiscono la stessa, scegli quale usare.",
+    "skillLabel": "Skill {{skill}}",
+    "skillNotRunning": "Il componente scelto non è in esecuzione: si usa la skill integrata.",
+    "toolNotRunning": "Il componente che sostituisce questo strumento non è in esecuzione: si usa lo strumento integrato.",
+    "stopped": "fermo",
+    "webTest": {
+      "intro": "Esegue una ricerca con ogni provider delle impostazioni salvate e mostra cosa ha fatto ciascuno. Applica prima le modifiche.",
+      "queryLabel": "Ricerca",
+      "run": "Prova la ricerca",
+      "running": "Prova in corso…",
+      "answered": "Le chat ricevono i risultati di {{host}}.",
+      "noneAnswered": "Nessun provider ha risposto.",
+      "failed": "Impossibile eseguire la prova: {{error}}",
+      "results_one": "{{count}} risultato",
+      "results_other": "{{count}} risultati",
+      "outcomes": {
+        "ok": "Funziona",
+        "no_results": "Nessun risultato",
+        "challenged": "Controllo anti-bot",
+        "blocked": "Bloccato",
+        "timeout": "Troppo lento",
+        "error": "Errore",
+        "skipped": "Saltato"
+      }
+    },
+    "addonSettings": "Impostazioni di {{name}}"
+  },
+  "invites": {
+    "title": "Invita qualcuno",
+    "description": "Crea un link che permette a una persona di registrarsi. Il link funziona fino alla scadenza.",
+    "close": "Chiudi",
+    "lifetime": "Il nuovo link di invito è valido per",
+    "life": {
+      "24": "1 giorno",
+      "168": "7 giorni",
+      "720": "30 giorni"
+    },
+    "generate": "Genera link di invito",
+    "created": "Link di invito creato",
+    "createFailed": "Creazione invito non riuscita: {{message}}",
+    "copiedToast": "URL di invito copiato negli appunti",
+    "copyFailed": "Copia dell'URL non riuscita",
+    "copyUrl": "Copia URL di invito",
+    "copy": "Copia",
+    "revoked": "Invito revocato",
+    "revokeFailed": "Revoca invito non riuscita: {{message}}",
+    "loading": "Caricamento inviti",
+    "loadFailed": "Impossibile caricare gli inviti.",
+    "region": "Inviti",
+    "caption": "Link di invito con chi li ha creati e chi li ha usati",
+    "empty": {
+      "title": "Nessun link di invito.",
+      "body": "Generane uno per far registrare qualcuno."
+    },
+    "columns": {
+      "link": "Link di invito",
+      "createdBy": "Creato da",
+      "usedBy": "Usato da",
+      "expires": "Scade",
+      "actions": "Azioni"
+    },
+    "state": {
+      "open": "Disponibile",
+      "used": "Usato",
+      "expired": "Scaduto"
+    },
+    "revoke": "Revoca",
+    "revokeTitle": "Revoca invito",
+    "revokeDialog": {
+      "title": "Revoca invito",
+      "description": "Il link smette di funzionare subito. Chi si è già registrato con questo link mantiene il proprio account.",
+      "body": "Revocare il link di invito che inizia con {{prefix}}?"
+    }
+  },
+  "apiKeys": {
+    "title": "Chiavi API",
+    "subtitle": "Le tue chiavi per i programmi che chiamano questo server."
   }
 }

@@ -8,10 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/mudler/LocalAI/core/config"
+	"github.com/mudler/LocalAI/core/priority"
+	"github.com/mudler/LocalAI/core/privacy"
+	"github.com/mudler/LocalAI/core/promptcache"
 	"github.com/mudler/LocalAI/core/trace"
 	"github.com/mudler/LocalAI/pkg/downloader"
 	pb "github.com/mudler/LocalAI/pkg/grpc/proto"
@@ -224,7 +228,28 @@ func ModelOptions(c config.ModelConfig, so *config.ApplicationConfig, opts ...mo
 	c.Threads = &threads
 
 	grpcOpts := grpcModelOpts(c, so.SystemState.Model.ModelsPath)
+	// The disk prompt cache settings are global and change at runtime: they
+	// reach the backend at load, and an option of the model wins.
+	pcCfg := so.PromptCache
+	if pcCfg.UserQuotaMiB == 0 && so.PromptCacheAutoQuota != nil {
+		if q := so.PromptCacheAutoQuota(); q > 0 {
+			pcCfg.UserQuotaMiB = int(max(q>>20, 1))
+		}
+	}
+	grpcOpts.Options = config.WithPromptCacheDiskOptions(grpcOpts.Options, c.Backend, pcCfg)
 	defOpts = append(defOpts, model.WithLoadGRPCLoadModelOpts(grpcOpts))
+	if c.IsRemoteProxy() && c.Proxy.Remote != "" {
+		// The model loader runs this finalizer only for a load in this
+		// process, never on a cache hit. In distributed mode the loader hands
+		// the options to the router without it: the router resolves the key
+		// with LoadOptionsFinalizer when it sends a load to a worker, so a
+		// request for a loaded model costs no key lookup and the options that
+		// the node registry stores never hold the key.
+		remote := c.Proxy.Remote
+		defOpts = append(defOpts, model.WithLoadGRPCOptionsFinalizer(func(ctx context.Context, o *pb.ModelOptions) error {
+			return applyProxyRemoteKey(ctx, remote, o)
+		}))
+	}
 
 	defOpts = append(defOpts, model.EnableParallelRequests)
 
@@ -285,6 +310,42 @@ func EffectiveContextSize(c config.ModelConfig) int {
 		return *c.ContextSize
 	}
 	return DefaultContextSize
+}
+
+// EffectiveRequestContextSize is the most tokens one request can use. It
+// differs from EffectiveContextSize only for llama.cpp with parallel slots and
+// the KV cache not unified ("kv_unified:false"): llama.cpp then gives each slot
+// n_ctx/n_parallel, padded up to a multiple of 256 (llama-context.cpp). With the
+// unified cache (the grpc-server default) every slot may use all of n_ctx.
+//
+// Clients read this through /v1/models/capabilities to budget a request, so it
+// must be the per-request limit, not the size of the whole KV cache.
+func EffectiveRequestContextSize(c config.ModelConfig) int {
+	ctx := EffectiveContextSize(c)
+	parallel, unified := 1, true
+	for _, o := range c.Options {
+		k, v, ok := strings.Cut(o, ":")
+		if !ok {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		switch k {
+		case "parallel", "n_parallel":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				parallel = n
+			}
+		case "kv_unified", "unified_kv":
+			switch v {
+			case "false", "0", "no", "off", "disabled":
+				unified = false
+			}
+		}
+	}
+	if unified || parallel <= 1 {
+		return ctx
+	}
+	const pad = 256
+	return (ctx/parallel + pad - 1) / pad * pad
 }
 
 // localGPU resolves the device that will run the model, for single-pass batch
@@ -390,17 +451,17 @@ func grpcModelOpts(c config.ModelConfig, modelPath string) *pb.ModelOptions {
 		reranking = *c.Reranking
 	}
 
-	mmap := false
-	if c.MMap != nil {
-		mmap = *c.MMap
-	}
+	// An unset mmap goes out as true, the historic default, so backends that
+	// do not read MMapManaged load as before; llama-cpp reads MMapManaged and
+	// lets llama.cpp choose the load mode instead.
+	mmap, mmapManaged := mmapOption(c)
 
 	// Intel SYCL backend has issues with mmap enabled
 	// See: https://github.com/mudler/LocalAI/issues/9012
 	// Automatically disable mmap for Intel SYCL backends
 	if c.Backend != "" {
 		if strings.Contains(strings.ToLower(c.Backend), "intel") || strings.Contains(strings.ToLower(c.Backend), "sycl") {
-			mmap = false
+			mmap, mmapManaged = false, false
 			xlog.Info("Auto-disabling mmap for Intel SYCL backend", "backend", c.Backend)
 		}
 	}
@@ -456,9 +517,11 @@ func grpcModelOpts(c config.ModelConfig, modelPath string) *pb.ModelOptions {
 		EnableScore:          c.HasUsecases(config.FLAG_SCORE),
 		CLIPSkip:             int32(c.Diffusers.ClipSkip),
 		ControlNet:           c.Diffusers.ControlNet,
+		OriginalConfigFile:   c.Diffusers.OriginalConfigFile,
 		ContextSize:          int32(ctxSize),
 		Seed:                 getSeed(c),
 		NBatch:               int32(b),
+		BatchManaged:         c.BatchIsManaged(),
 		NoMulMatQ:            c.NoMulMatQ,
 		DraftModel:           c.DraftModel,
 		AudioPath:            c.AudioPath,
@@ -497,6 +560,7 @@ func grpcModelOpts(c config.ModelConfig, modelPath string) *pb.ModelOptions {
 		LowVRAM:             lowVRAM,
 		NGPULayers:          int32(nGPULayers),
 		MMap:                mmap,
+		MMapManaged:         mmapManaged,
 		MainGPU:             c.MainGPU,
 		Threads:             int32(*c.Threads),
 		TensorSplit:         c.TensorSplit,
@@ -504,16 +568,25 @@ func grpcModelOpts(c config.ModelConfig, modelPath string) *pb.ModelOptions {
 		Tokenizer: c.Tokenizer,
 	}
 
-	if c.Backend == "cloud-proxy" {
+	if c.IsRemoteProxy() {
 		opts.Proxy = &pb.ProxyOptions{
 			UpstreamUrl:           c.Proxy.UpstreamURL,
 			Mode:                  c.Proxy.Mode,
 			Provider:              c.Proxy.Provider,
+			ApiKey:                c.Proxy.APIKey,
 			ApiKeyEnv:             c.Proxy.APIKeyEnv,
 			ApiKeyFile:            c.Proxy.APIKeyFile,
 			UpstreamModel:         c.Proxy.UpstreamModel,
 			RequestTimeoutSeconds: int32(c.Proxy.RequestTimeoutSeconds),
 			CachePrompt:           c.Proxy.CachePrompt,
+		}
+		// localai-proxy calls a LocalAI that knows the model by name, so an
+		// unset upstream_model means this config's name, the same derivation
+		// failover.UpstreamModel uses. Not for cloud-proxy: its translate mode
+		// falls back to parameters.model and passthrough keeps the client's
+		// model when upstream_model is empty.
+		if c.Backend == model.LocalAIProxyBackend && opts.Proxy.UpstreamModel == "" {
+			opts.Proxy.UpstreamModel = c.Name
 		}
 	}
 
@@ -538,6 +611,103 @@ func grpcModelOpts(c config.ModelConfig, modelPath string) *pb.ModelOptions {
 	}
 
 	return opts
+}
+
+// applyProxyRemoteKey sets the upstream key of a remote in the
+// load options. In distributed mode the backend runs on a worker that cannot
+// read the remote store, so the frontend passes the key itself. The key is
+// bound to the address of the remote: options whose upstream_url is not
+// below it get no key and the load fails.
+func applyProxyRemoteKey(ctx context.Context, remote string, o *pb.ModelOptions) error {
+	if o.Proxy == nil {
+		return nil
+	}
+	key, err := config.ResolveProxyRemoteKey(ctx, remote, o.Proxy.UpstreamUrl)
+	if err != nil {
+		return err
+	}
+	o.Proxy.ApiKey = key
+	o.Proxy.ApiKeyEnv = ""
+	o.Proxy.ApiKeyFile = ""
+	return nil
+}
+
+// ModelConfigGetter reads a model config by name.
+type ModelConfigGetter interface {
+	GetModelConfig(name string) (config.ModelConfig, bool)
+}
+
+// LoadOptionsFinalizer returns the function that the distributed router runs
+// on a copy of the load options right before it sends a load to a worker, for
+// a fresh load and for a replay of stored options alike. The router stores
+// the options without any key, so this puts the key back: from the remote
+// store (with the address check) for a model with proxy.remote, or from the
+// model config for a model with an inline api_key. Reading the current model
+// config and the remote store at send time means a rotated key or a removed
+// remote takes effect on the next load.
+func LoadOptionsFinalizer(configs ModelConfigGetter) func(ctx context.Context, modelID string, o *pb.ModelOptions) error {
+	return func(ctx context.Context, modelID string, o *pb.ModelOptions) error {
+		if o == nil || o.Proxy == nil || configs == nil {
+			return nil
+		}
+		cfg, ok := configs.GetModelConfig(modelID)
+		if !ok || !cfg.IsRemoteProxy() {
+			return nil
+		}
+		if cfg.Proxy.Remote != "" {
+			return applyProxyRemoteKey(ctx, cfg.Proxy.Remote, o)
+		}
+		if o.Proxy.ApiKey == "" && cfg.Proxy.APIKey != "" {
+			o.Proxy.ApiKey = cfg.Proxy.APIKey
+		}
+		return nil
+	}
+}
+
+// hideOutputFor hides the output of the model's backend from the server's
+// log and the backend logs while a request that may not keep content runs
+// (see model.ModelLoader.HideBackendOutput). The release is a no-op for any
+// other request.
+func hideOutputFor(ctx context.Context, loader *model.ModelLoader, c config.ModelConfig) (release func()) {
+	if loader == nil || privacy.Allows(ctx, privacy.StoreContent) {
+		return func() {}
+	}
+	return loader.HideBackendOutput(c.ModelID())
+}
+
+// withRequestPrivacy drops every cache that would outlive a request that may
+// not keep content: the prompt cache file of the model goes, and the backend
+// is told with NoPromptCache (see backend.proto).
+func withRequestPrivacy(ctx context.Context, opts *pb.PredictOptions) {
+	if privacy.Allows(ctx, privacy.StoreContent) {
+		return
+	}
+	opts.NoPromptCache = true
+	opts.PromptCachePath = ""
+	opts.PromptCacheAll = false
+	opts.PromptCacheRO = false
+}
+
+// withRequestPriority sets the priority class of the request (see
+// core/priority). The class comes from the context only: request Metadata is
+// merged into the options later and is the caller's to write, so it must never
+// decide the class.
+func withRequestPriority(ctx context.Context, opts *pb.PredictOptions) {
+	opts.Priority = int32(priority.Of(ctx))
+}
+
+// withPromptCacheSalt sets the salt of the disk prompt cache namespace of the
+// request (see core/promptcache). The namespace comes from the context only,
+// which the request middleware fills from the authenticated principal:
+// request Metadata is merged later and is the caller's to write, so it must
+// never decide whose cache a request reads. A request that may not keep
+// content still carries the salt: the backend keeps it in RAM only.
+func withPromptCacheSalt(ctx context.Context, opts *pb.PredictOptions, c config.ModelConfig, o *config.ApplicationConfig) {
+	ns := promptcache.NamespaceFrom(ctx)
+	if o != nil && config.PromptCacheShared(c.Options, o.PromptCache) {
+		ns = promptcache.Shared
+	}
+	opts.PromptCacheSalt = promptcache.Salt(ns)
 }
 
 func gRPCPredictOpts(c config.ModelConfig, modelPath string) *pb.PredictOptions {
@@ -599,7 +769,7 @@ func gRPCPredictOpts(c config.ModelConfig, modelPath string) *pb.PredictOptions 
 		IgnoreEOS:           c.IgnoreEOS,
 		Seed:                getSeed(c),
 		MLock:               *c.MMlock,
-		MMap:                *c.MMap,
+		MMap:                mmapEnabled(c),
 		MainGPU:             c.MainGPU,
 		TensorSplit:         c.TensorSplit,
 		TailFreeSamplingZ:   float32(*c.TFZ),
@@ -624,7 +794,7 @@ func gRPCPredictOpts(c config.ModelConfig, modelPath string) *pb.PredictOptions 
 	// reaches every backend through these standalone string keys (Python backends
 	// read them directly). The reserved blob key is server-owned and skipped.
 	for k, v := range c.RequestMetadata {
-		if k == "chat_template_kwargs" {
+		if k == "chat_template_kwargs" || k == llguidanceGrammarMetadataKey {
 			continue
 		}
 		metadata[k] = v
@@ -639,8 +809,33 @@ func gRPCPredictOpts(c config.ModelConfig, modelPath string) *pb.PredictOptions 
 			metadata["chat_template_kwargs"] = string(b)
 		}
 	}
+	// The llguidance form of a grammar LocalAI built from a JSON schema. The
+	// llama.cpp backend uses it instead of the GBNF grammar when its build has
+	// llguidance and grammar_engine allows it; other backends ignore it. Set
+	// after chat_template_kwargs so it never enters the template variables.
+	if llg := c.LLGuidanceGrammar(); llg != "" {
+		metadata[llguidanceGrammarMetadataKey] = llg
+	}
 	pbOpts.Metadata = metadata
 
 	// Logprobs and TopLogprobs are set by the caller if provided
 	return pbOpts
+}
+
+// llguidanceGrammarMetadataKey is the PredictOptions metadata key of the
+// llguidance form of the grammar (backend/cpp/llama-cpp/grammar_engine.h).
+const llguidanceGrammarMetadataKey = "llguidance_grammar"
+
+// mmapOption returns the mmap value to send to a backend and whether LocalAI
+// chose it (the model config leaves mmap unset) rather than the user.
+func mmapOption(c config.ModelConfig) (mmap, managed bool) {
+	if c.MMap == nil {
+		return true, true
+	}
+	return *c.MMap, false
+}
+
+func mmapEnabled(c config.ModelConfig) bool {
+	mmap, _ := mmapOption(c)
+	return mmap
 }

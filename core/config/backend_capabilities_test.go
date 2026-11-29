@@ -57,6 +57,12 @@ var _ = Describe("BackendCapabilities", func() {
 })
 
 var _ = Describe("GetBackendCapability", func() {
+	It("advertises diffusers sound generation", func() {
+		capability := GetBackendCapability("diffusers")
+		Expect(capability.GRPCMethods).To(ContainElement(MethodSoundGeneration))
+		Expect(capability.PossibleUsecases).To(ContainElement(UsecaseSoundGeneration))
+	})
+
 	It("returns the capability for a known backend", func() {
 		cap := GetBackendCapability("llama-cpp")
 		Expect(cap).NotTo(BeNil())
@@ -126,7 +132,7 @@ var _ = Describe("GetBackendCapability", func() {
 
 // nemo-speech-cpp fronts four model families from one server, and its
 // PossibleUsecases is their union. The entry has to stay in step with what
-// docs/content/features/nemo-speech-cpp.md tells operators to put in
+// docs/content/models/engines/nemo-speech-cpp.md tells operators to put in
 // known_usecases: nothing validates known_usecases against PossibleUsecases, so
 // a flag the docs recommend and the map omits fails silently, and the place it
 // surfaces is the gallery. GET /api/backends/usecases is derived from this list
@@ -291,6 +297,28 @@ var _ = Describe("VoiceCloningForModel", func() {
 	)
 })
 
+var _ = Describe("TTSVoicesForModel", func() {
+	It("returns the built-in Pocket TTS voice catalog", func() {
+		voices := TTSVoicesForModel(&ModelConfig{Name: "pocket", Backend: "pocket-tts"})
+		Expect(voices).To(ContainElement(TTSVoice{Name: "alba", Language: "en_US", Gender: "female"}))
+		Expect(voices).To(ContainElement(TTSVoice{Name: "giovanni", Language: "it_IT", Gender: "male"}))
+	})
+
+	It("resolves the catalog for pinned backend variants", func() {
+		voices := TTSVoicesForModel(&ModelConfig{Name: "pocket", Backend: "cuda12-pocket-tts"})
+		Expect(voices).To(ContainElement(TTSVoice{Name: "alba", Language: "en_US", Gender: "female"}))
+	})
+
+	It("prefers model-specific voice metadata", func() {
+		configured := []TTSVoice{{Name: "custom", Language: "en_GB"}}
+		voices := TTSVoicesForModel(&ModelConfig{
+			Backend:   "pocket-tts",
+			TTSConfig: TTSConfig{Voices: configured},
+		})
+		Expect(voices).To(Equal(configured))
+	})
+})
+
 // llama.cpp serves Qwen3-TTS as well as the text LLMs it is known for, so the
 // backend has to advertise TTS. That advertisement is what makes narrowing
 // mandatory: the per-backend switch in VoiceCloningForModel ends in a
@@ -415,5 +443,82 @@ var _ = Describe("AllBackendNames", func() {
 		names := AllBackendNames()
 		Expect(len(names)).To(BeNumerically(">=", 30))
 		Expect(slices.IsSorted(names)).To(BeTrue())
+	})
+})
+
+var _ = Describe("Upscale backend declaration", func() {
+	It("maps upscale to its dedicated RPC and advertises SD GGML support", func() {
+		info := UsecaseInfoMap[UsecaseUpscale]
+		Expect(info.Flag).To(Equal(FLAG_UPSCALE))
+		Expect(info.GRPCMethod).To(Equal(MethodUpscaleImage))
+		cap := GetBackendCapability("stablediffusion-ggml")
+		Expect(cap.GRPCMethods).To(ContainElement(MethodUpscaleImage))
+		Expect(cap.PossibleUsecases).To(ContainElement(UsecaseUpscale))
+		Expect(cap.DefaultUsecases).NotTo(ContainElement(UsecaseUpscale))
+	})
+})
+
+var _ = Describe("GEM-X motion capability", func() {
+	It("discovers motion without advertising animation generation", func() {
+		Expect(DefaultUsecasesForBackendCap("gemxcpp")).To(Equal([]string{UsecaseMotion}))
+		cfg := &ModelConfig{Backend: "gemxcpp"}
+		Expect(cfg.HasUsecases(FLAG_MOTION)).To(BeTrue())
+		Expect(cfg.HasUsecases(FLAG_3D_ANIMATION)).To(BeFalse())
+		Expect(cfg.HasUsecases(FLAG_DECISIONS)).To(BeFalse())
+		decisions := FLAG_DECISIONS
+		Expect((&ModelConfig{Backend: "vllm-cpp", KnownUsecases: &decisions}).HasUsecases(FLAG_MOTION)).To(BeFalse())
+		Expect(FLAG_MOTION & FLAG_DECISIONS).To(BeZero())
+		Expect((&ModelConfig{Backend: "llama-cpp"}).HasUsecases(FLAG_MOTION)).To(BeFalse())
+	})
+})
+
+var _ = Describe("timestral forecast capability", func() {
+	It("discovers forecast on the backend and keeps the model out of chat", func() {
+		Expect(DefaultUsecasesForBackendCap("timestral-cpp")).To(Equal([]string{UsecaseForecast}))
+		cfg := &ModelConfig{Backend: "timestral-cpp"}
+		Expect(cfg.HasUsecases(FLAG_FORECAST)).To(BeTrue())
+		Expect(cfg.HasUsecases(FLAG_CHAT)).To(BeFalse())
+		Expect(cfg.HasUsecases(FLAG_COMPLETION)).To(BeFalse())
+		Expect(cfg.HasUsecases(FLAG_EMBEDDINGS)).To(BeFalse())
+		Expect(cfg.HasUsecases(FLAG_DEPTH)).To(BeFalse())
+		Expect(cfg.Capabilities()).To(ContainElement(UsecaseForecast))
+		Expect(cfg.Capabilities()).NotTo(ContainElement(UsecaseChat))
+	})
+
+	It("keeps chat models and other backends out of forecast", func() {
+		Expect((&ModelConfig{Backend: "llama-cpp"}).HasUsecases(FLAG_FORECAST)).To(BeFalse())
+		chat := &ModelConfig{Backend: "timestral-cpp"}
+		chat.TemplateConfig.UseTokenizerTemplate = true
+		Expect(chat.HasUsecases(FLAG_CHAT)).To(BeFalse(), "a timestral model never serves text")
+	})
+
+	It("maps the usecase to its flag, RPC and string form", func() {
+		info := UsecaseInfoMap[UsecaseForecast]
+		Expect(info.Flag).To(Equal(FLAG_FORECAST))
+		Expect(info.GRPCMethod).To(Equal(MethodForecast))
+		Expect(GetAllModelConfigUsecases()).To(HaveKeyWithValue("FLAG_FORECAST", FLAG_FORECAST))
+		flags := GetUsecasesFromYAML([]string{"forecast"})
+		Expect(flags).NotTo(BeNil())
+		Expect(*flags).To(Equal(FLAG_FORECAST))
+	})
+})
+
+// LFM3-Audio runs through llama.cpp for speech recognition and for the
+// speech-to-speech loop, so the llama-cpp entry advertises both RPCs. Its
+// default stays chat: a bare GGUF is still a chat model.
+var _ = Describe("llama-cpp speech and realtime capabilities", func() {
+	It("advertises the transcription and audio-to-audio RPCs", func() {
+		capability := GetBackendCapability("llama-cpp")
+		Expect(capability).NotTo(BeNil())
+		Expect(capability.GRPCMethods).To(ContainElements(MethodAudioTranscription, MethodAudioToAudioStream))
+	})
+
+	It("accepts the transcript and realtime_audio usecases", func() {
+		Expect(IsValidUsecaseForBackend("llama-cpp", UsecaseTranscript)).To(BeTrue())
+		Expect(IsValidUsecaseForBackend("llama-cpp", UsecaseRealtimeAudio)).To(BeTrue())
+	})
+
+	It("keeps chat as its only default usecase", func() {
+		Expect(GetBackendCapability("llama-cpp").DefaultUsecases).To(Equal([]string{UsecaseChat}))
 	})
 })

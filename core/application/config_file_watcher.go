@@ -11,6 +11,7 @@ import (
 	"dario.cat/mergo"
 	"github.com/fsnotify/fsnotify"
 	"github.com/mudler/LocalAI/core/config"
+	"github.com/mudler/LocalAI/core/gallery"
 	"github.com/mudler/xlog"
 )
 
@@ -43,7 +44,6 @@ func newConfigFileHandler(appConfig *config.ApplicationConfig) configFileHandler
 	if err != nil {
 		xlog.Error("unable to register config file handler", "error", err, "file", "runtime_settings.json")
 	}
-	// Note: agent_tasks.json and agent_jobs.json are handled by AgentJobService directly
 	// The service watches and reloads these files internally
 	return c
 }
@@ -63,7 +63,7 @@ func (c *configFileHandler) Register(filename string, handler fileHandler, runNo
 func (c *configFileHandler) callHandler(filename string, handler fileHandler) {
 	rootedFilePath := filepath.Join(c.appConfig.DynamicConfigsDir, filepath.Clean(filename))
 	xlog.Debug("reading file for dynamic config update", "filename", rootedFilePath)
-	fileContent, err := os.ReadFile(rootedFilePath)
+	fileContent, err := os.ReadFile(rootedFilePath) // #nosec G304 -- filename is a registered handler name or the base name of a watch event, inside the configured dynamic config directory
 	if err != nil && !os.IsNotExist(err) {
 		xlog.Error("could not read file", "error", err, "filename", rootedFilePath)
 	}
@@ -194,6 +194,7 @@ func readRuntimeSettingsJson(startupAppConfig config.ApplicationConfig) fileHand
 		if err := json.Unmarshal(fileContent, &settings); err != nil {
 			return err
 		}
+		config.MapRemovedRuntimeSettings(fileContent, &settings)
 		// Same merge semantics as boot: env/CLI-claimed fields win, the
 		// file supplies the rest. This replaces the old inverted guard
 		// (apply only when live != startup snapshot) which skipped genuine
@@ -201,7 +202,14 @@ func readRuntimeSettingsJson(startupAppConfig config.ApplicationConfig) fileHand
 		// field previously changed via the API looks env-set to the
 		// baseline comparison, so a manual file edit of that field lands
 		// on the next restart instead of hot-applying.
+		if appConfig.Distributed.Enabled {
+			// The cluster store owns the memory settings in distributed
+			// mode; a stale copy in the file must not override it.
+			_, settings = config.SplitMemorySettings(settings)
+		}
+		prevGalleries, prevBackendGalleries := appConfig.Galleries, appConfig.BackendGalleries
 		appConfig.ApplyRuntimeSettingsAtStartup(&settings)
+		gallery.ResetGalleryModelCacheIfChanged(prevGalleries, prevBackendGalleries, appConfig)
 		if settings.ApiKeys != nil {
 			appConfig.ApiKeys = config.MergeAPIKeys(startupAppConfig.ApiKeys, *settings.ApiKeys)
 		}

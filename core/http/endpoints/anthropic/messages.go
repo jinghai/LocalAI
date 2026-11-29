@@ -2,6 +2,7 @@ package anthropic
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -14,6 +15,8 @@ import (
 	mcpTools "github.com/mudler/LocalAI/core/http/endpoints/mcp"
 	openaiEndpoint "github.com/mudler/LocalAI/core/http/endpoints/openai"
 	"github.com/mudler/LocalAI/core/http/middleware"
+	"github.com/mudler/LocalAI/core/http/sse"
+	"github.com/mudler/LocalAI/core/privacy"
 	"github.com/mudler/LocalAI/core/schema"
 	"github.com/mudler/LocalAI/core/services/cloudproxy"
 	"github.com/mudler/LocalAI/core/templates"
@@ -29,7 +32,7 @@ import (
 // @Param request body schema.AnthropicRequest true "query params"
 // @Success 200 {object} schema.AnthropicResponse "Response"
 // @Router /v1/messages [post]
-func MessagesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator *templates.Evaluator, appConfig *config.ApplicationConfig, natsClient mcpTools.MCPNATSClient) echo.HandlerFunc {
+func MessagesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evaluator *templates.Evaluator, appConfig *config.ApplicationConfig, agentControl mcpTools.AgentControl) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		id := uuid.New().String()
 
@@ -49,6 +52,11 @@ func MessagesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evalu
 
 		xlog.Debug("Anthropic Messages endpoint configuration read", "config", cfg)
 
+		if cfg.DropsClientTools() {
+			input.Tools = nil
+			input.ToolChoice = nil
+		}
+
 		// Cloud-proxy bail. Same shape as the OpenAI chat endpoint —
 		// forwards via the cloud-proxy gRPC backend.
 		if cfg.IsCloudProxyBackendPassthrough() {
@@ -61,6 +69,12 @@ func MessagesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evalu
 		// Convert Anthropic tools to internal Functions format
 		funcs, shouldUseFn := convertAnthropicTools(input, cfg)
 
+		// Add-on tools need a per-request actor and the host broker; this
+		// surface does not serve them and says so.
+		if mcpTools.AddonToolsFromMetadata(input.Metadata) {
+			return mcpTools.RejectAddonTools(c)
+		}
+
 		// MCP injection: prompts, resources, and tools
 		var mcpExecutor mcpTools.ToolExecutor
 		mcpServers := mcpTools.MCPServersFromMetadata(input.Metadata)
@@ -70,10 +84,10 @@ func MessagesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evalu
 		if (len(mcpServers) > 0 || mcpPromptName != "" || len(mcpResourceURIs) > 0) && (cfg.MCP.Servers != "" || cfg.MCP.Stdio != "") {
 			remote, stdio, mcpErr := cfg.MCP.MCPConfigFromYAML()
 			if mcpErr == nil {
-				mcpExecutor = mcpTools.NewToolExecutor(c.Request().Context(), natsClient, cfg.Name, remote, stdio, mcpServers)
+				mcpExecutor = mcpTools.NewToolExecutor(c.Request().Context(), agentControl, cfg.MCPSessionKey(), remote, stdio, mcpServers)
 
 				// Prompt and resource injection (pre-processing step — resolves locally regardless of distributed mode)
-				namedSessions, sessErr := mcpTools.NamedSessionsFromMCPConfig(cfg.Name, remote, stdio, mcpServers)
+				namedSessions, sessErr := mcpTools.NamedSessionsFromMCPConfig(cfg.MCPSessionKey(), remote, stdio, mcpServers)
 				if sessErr == nil && len(namedSessions) > 0 {
 					mcpCtx, _ := mcpTools.InjectMCPContext(c.Request().Context(), namedSessions, mcpPromptName, mcpPromptArgs, mcpResourceURIs)
 					if mcpCtx != nil {
@@ -137,7 +151,7 @@ func MessagesEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, evalu
 
 		// Template the prompt with tools if available
 		predInput := evaluator.TemplateMessages(*openAIReq, openAIReq.Messages, cfg, funcs, shouldUseFn)
-		xlog.Debug("Anthropic Messages - Prompt (after templating)", "prompt", predInput)
+		xlog.Debug("Anthropic Messages - Prompt (after templating)", "prompt", privacy.Redact(c.Request().Context(), predInput))
 
 		if input.Stream {
 			return handleAnthropicStream(c, id, input, cfg, ml, cl, appConfig, predInput, openAIReq, funcs, shouldUseFn, mcpExecutor, evaluator)
@@ -163,7 +177,7 @@ func handleAnthropicNonStream(c echo.Context, id string, input *schema.Anthropic
 
 		// Populate openAIReq fields for ComputeChoices
 		openAIReq.Tools = convertFuncsToOpenAITools(funcs)
-		openAIReq.ToolsChoice = input.ToolChoice
+		openAIReq.ToolsChoice = openAIToolChoice(input.ToolChoice)
 		openAIReq.Metadata = input.Metadata
 
 		var result string
@@ -299,6 +313,7 @@ func handleAnthropicNonStream(c echo.Context, id string, input *schema.Anthropic
 		if len(contentBlocks) == 0 {
 			contentBlocks = []schema.AnthropicContentBlock{{Type: "text", Text: result}}
 		}
+		stopReason = budgetStopReason(stopReason, tokenUsage.Completion, input.MaxTokens)
 
 		resp := &schema.AnthropicResponse{
 			ID:         fmt.Sprintf("msg_%s", id),
@@ -314,7 +329,7 @@ func handleAnthropicNonStream(c echo.Context, id string, input *schema.Anthropic
 		}
 
 		if respData, err := json.Marshal(resp); err == nil {
-			xlog.Debug("Anthropic Response", "response", string(respData))
+			xlog.Debug("Anthropic Response", "response", privacy.Redact(c.Request().Context(), string(respData)))
 		}
 
 		middleware.StampUsage(c, input.Model, tokenUsage.Prompt, tokenUsage.Completion)
@@ -363,8 +378,14 @@ func handleAnthropicStream(c echo.Context, id string, input *schema.AnthropicReq
 			xlog.Debug("Anthropic MCP stream re-templating", "iteration", mcpIteration)
 		}
 
-		// Track accumulated content for tool call detection
-		accumulatedContent := ""
+		// Track accumulated content for tool call detection. parsedLen is the
+		// length of the output at the last tool-call parse: a parse of the
+		// same output finds the same calls, which were emitted already.
+		var accumulatedContent functions.StreamOutput
+		// fnParser keeps its parse work across tokens; it finds what a parse
+		// of the whole output finds.
+		fnParser := functions.NewStreamFunctionCallParser(cfg.FunctionsConfig)
+		parsedLen := -1
 		currentBlockIndex := 0
 		inToolCall := false
 		toolCallsEmitted := 0
@@ -407,11 +428,12 @@ func handleAnthropicStream(c echo.Context, id string, input *schema.AnthropicReq
 				close(firstTokenReceived)
 				<-keepaliveDone // wait for keepalive goroutine to exit before writing
 			})
-			accumulatedContent += token
+			accumulatedContent.Write(token)
+			fnParser.Write(token)
 
-			if shouldUseFn {
-				cleanedResult := functions.CleanupLLMResult(accumulatedContent, cfg.FunctionsConfig)
-				toolCalls := functions.ParseFunctionCall(cleanedResult, cfg.FunctionsConfig)
+			if shouldUseFn && accumulatedContent.Len() != parsedLen && accumulatedContent.MayHoldFunctionCall(cfg.FunctionsConfig) {
+				parsedLen = accumulatedContent.Len()
+				toolCalls := fnParser.Parse()
 
 				if len(toolCalls) > toolCallsEmitted {
 					if !inToolCall && currentBlockIndex == 0 {
@@ -469,7 +491,7 @@ func handleAnthropicStream(c echo.Context, id string, input *schema.AnthropicReq
 
 		// Populate openAIReq fields for ComputeChoices
 		openAIReq.Tools = convertFuncsToOpenAITools(funcs)
-		openAIReq.ToolsChoice = input.ToolChoice
+		openAIReq.ToolsChoice = openAIToolChoice(input.ToolChoice)
 		openAIReq.Metadata = input.Metadata
 
 		_, tokenUsage, chatDeltas, err := openaiEndpoint.ComputeChoices(openAIReq, predInput, cfg, cl, appConfig, ml, func(s string, c *[]schema.Choice) {}, tokenCallback)
@@ -499,7 +521,7 @@ func handleAnthropicStream(c echo.Context, id string, input *schema.AnthropicReq
 			// Emit text content from ChatDeltas only when the tokenCallback
 			// didn't already stream it (autoparser clears raw text, so
 			// accumulatedContent will be empty in that case).
-			if deltaContent != "" && !inToolCall && accumulatedContent == "" {
+			if deltaContent != "" && !inToolCall && accumulatedContent.Len() == 0 {
 				sendAnthropicSSE(c, schema.AnthropicStreamEvent{
 					Type:  "content_block_delta",
 					Index: intPtr(0),
@@ -557,7 +579,7 @@ func handleAnthropicStream(c echo.Context, id string, input *schema.AnthropicReq
 				// Append assistant message with tool_calls
 				assistantMsg := schema.Message{
 					Role:    "assistant",
-					Content: accumulatedContent,
+					Content: accumulatedContent.String(),
 				}
 				for i, tc := range collectedToolCalls {
 					toolCallID := tc.ID
@@ -605,8 +627,8 @@ func handleAnthropicStream(c echo.Context, id string, input *schema.AnthropicReq
 
 		// Automatic tool parsing fallback for streaming: when no tools were requested
 		// but the model emitted tool call markup, parse and emit as tool_use blocks.
-		if !shouldUseFn && cfg.FunctionsConfig.AutomaticToolParsingFallback && accumulatedContent != "" && toolCallsEmitted == 0 {
-			parsed := functions.ParseFunctionCall(accumulatedContent, cfg.FunctionsConfig)
+		if !shouldUseFn && cfg.FunctionsConfig.AutomaticToolParsingFallback && accumulatedContent.Len() > 0 && toolCallsEmitted == 0 {
+			parsed := functions.ParseFunctionCall(accumulatedContent.String(), cfg.FunctionsConfig)
 			if len(parsed) > 0 {
 				// Close the text content block.
 				sendAnthropicSSE(c, schema.AnthropicStreamEvent{
@@ -660,6 +682,7 @@ func handleAnthropicStream(c echo.Context, id string, input *schema.AnthropicReq
 		if toolCallsEmitted > 0 {
 			stopReason = "tool_use"
 		}
+		stopReason = budgetStopReason(stopReason, tokenUsage.Completion, input.MaxTokens)
 
 		sendAnthropicSSE(c, schema.AnthropicStreamEvent{
 			Type: "message_delta",
@@ -820,6 +843,16 @@ func anthropicStreamSequence(in streamInput) []schema.AnthropicStreamEvent {
 	return events
 }
 
+// budgetStopReason reports "max_tokens" instead of "end_turn" when the
+// generation used up the request's max_tokens, mirroring the "length"
+// finish_reason of the OpenAI endpoint. tool_use is left as is.
+func budgetStopReason(stopReason string, completionTokens, maxTokens int) string {
+	if stopReason == "end_turn" && maxTokens > 0 && completionTokens >= maxTokens {
+		return "max_tokens"
+	}
+	return stopReason
+}
+
 func convertFuncsToOpenAITools(funcs functions.Functions) []functions.Tool {
 	tools := make([]functions.Tool, len(funcs))
 	for i, f := range funcs {
@@ -831,12 +864,10 @@ func convertFuncsToOpenAITools(funcs functions.Functions) []functions.Tool {
 func intPtr(i int) *int { return &i }
 
 func sendAnthropicSSE(c echo.Context, event schema.AnthropicStreamEvent) {
-	data, err := json.Marshal(event)
-	if err != nil {
+	if err := sse.WriteEvent(c.Response().Writer, event.Type, event); errors.Is(err, sse.ErrEncode) {
 		xlog.Error("Failed to marshal SSE event", "error", err)
 		return
 	}
-	fmt.Fprintf(c.Response().Writer, "event: %s\ndata: %s\n\n", event.Type, string(data))
 	c.Response().Flush()
 }
 
@@ -871,7 +902,7 @@ func convertAnthropicToOpenAIMessages(input *schema.AnthropicRequest) []schema.M
 		}
 
 		// Handle content (can be string or array of content blocks)
-		switch content := msg.Content.(type) {
+		switch content := anthropicContentBlocks(msg.Content).(type) {
 		case string:
 			openAIMsg.StringContent = content
 			openAIMsg.Content = content
@@ -942,13 +973,15 @@ func convertAnthropicToOpenAIMessages(input *schema.AnthropicRequest) []schema.M
 						// For now, we'll add it as text content
 						toolUseID, _ := blockMap["tool_use_id"].(string)
 						isError := false
-						if isErrorPtr, ok := blockMap["is_error"].(*bool); ok && isErrorPtr != nil {
+						if value, ok := blockMap["is_error"].(bool); ok {
+							isError = value
+						} else if isErrorPtr, ok := blockMap["is_error"].(*bool); ok && isErrorPtr != nil {
 							isError = *isErrorPtr
 						}
 
 						var resultText string
 						if resultContent, ok := blockMap["content"]; ok {
-							switch rc := resultContent.(type) {
+							switch rc := anthropicContentBlocks(resultContent).(type) {
 							case string:
 								resultText = rc
 							case []any:
@@ -1010,31 +1043,50 @@ func convertAnthropicTools(input *schema.AnthropicRequest, cfg *config.ModelConf
 		funcs = append(funcs, f)
 	}
 
-	// Handle tool_choice
-	if input.ToolChoice != nil {
-		switch tc := input.ToolChoice.(type) {
-		case string:
-			// "auto", "any", or "none"
-			if tc == "any" {
-				// Force the model to use one of the tools
-				cfg.SetFunctionCallString("required")
-			} else if tc == "none" {
-				// Don't use tools
-				return nil, false
-			}
-			// "auto" is the default - let model decide
-		case map[string]any:
-			// Specific tool selection: {"type": "tool", "name": "tool_name"}
-			if tcType, ok := tc["type"].(string); ok && tcType == "tool" {
-				if name, ok := tc["name"].(string); ok {
-					// Force specific tool
-					cfg.SetFunctionCallNameString(name)
-				}
-			}
+	switch mode, name := anthropicToolChoice(input.ToolChoice); mode {
+	case "any":
+		cfg.SetFunctionCallString("required")
+	case "none":
+		return nil, false
+	case "tool":
+		if name != "" {
+			cfg.SetFunctionCallNameString(name)
 		}
 	}
 
 	return funcs, len(funcs) > 0 && cfg.ShouldUseFunctions()
+}
+
+// anthropicToolChoice reads an Anthropic tool_choice, an object such as
+// {"type": "any"} or {"type": "tool", "name": "get_weather"}. The bare
+// strings "auto", "any" and "none" are accepted too.
+func anthropicToolChoice(toolChoice any) (mode, name string) {
+	switch tc := toolChoice.(type) {
+	case string:
+		mode = tc
+	case map[string]any:
+		mode, _ = tc["type"].(string)
+		name, _ = tc["name"].(string)
+	}
+	return mode, name
+}
+
+// openAIToolChoice translates an Anthropic tool_choice into the OpenAI form
+// the backends read. Passing the Anthropic object through is not neutral:
+// the llama.cpp backend turns any object tool_choice into "required", so
+// {"type": "auto"} and {"type": "none"} would force a tool call.
+func openAIToolChoice(toolChoice any) any {
+	switch mode, name := anthropicToolChoice(toolChoice); mode {
+	case "auto", "none":
+		return mode
+	case "any":
+		return "required"
+	case "tool":
+		if name != "" {
+			return map[string]any{"type": "function", "function": map[string]any{"name": name}}
+		}
+	}
+	return nil
 }
 
 // forwardCloudProxyAnthropicViaBackend marshals the Anthropic request,
@@ -1048,4 +1100,22 @@ func forwardCloudProxyAnthropicViaBackend(c echo.Context, cfg *config.ModelConfi
 		return sendAnthropicError(c, 400, "invalid_request_error", "cloudproxy: marshal request: "+err.Error())
 	}
 	return cloudproxy.ForwardViaBackend(c, cfg, body, ml, appConfig)
+}
+
+// anthropicContentBlocks normalizes typed blocks without a JSON round trip or
+// mutating the caller's payload. Both representations use the same conversion.
+func anthropicContentBlocks(content any) any {
+	blocks, ok := content.([]schema.AnthropicContentBlock)
+	if !ok {
+		return content
+	}
+	result := make([]any, 0, len(blocks))
+	for _, b := range blocks {
+		m := map[string]any{"type": b.Type, "text": b.Text, "thinking": b.Thinking, "id": b.ID, "name": b.Name, "input": b.Input, "tool_use_id": b.ToolUseID, "content": b.Content, "is_error": b.IsError}
+		if b.Source != nil {
+			m["source"] = map[string]any{"type": b.Source.Type, "media_type": b.Source.MediaType, "data": b.Source.Data}
+		}
+		result = append(result, m)
+	}
+	return result
 }

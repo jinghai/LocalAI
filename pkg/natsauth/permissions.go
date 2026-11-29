@@ -15,26 +15,22 @@ func WorkerPermissions(nodeID, nodeType string) (pubAllow, subAllow []string) {
 
 	switch nodeType {
 	case "agent":
-		// Agent workers consume queue workloads; they must not handle backend.install.
-		// Keep this list in sync with the subscriptions in core/cli/agent_worker.go.
+		// Agent workers serve the MCP tool and discovery RPC, in the queue group
+		// and on the subjects of their own node; they must not handle
+		// backend.install. Keep this list in sync with the subscriptions of
+		// nodes.NATSAgentRPCServer.
 		subAllow = []string{
-			"agent.execute",
-			"agent.*.cancel",
 			"gallery.*.cancel",
 			"gallery.*.progress",
-			"jobs.*.cancel",
-			"jobs.*.progress",
-			"jobs.*.result",
-			"jobs.mcp-ci.new", // MCP CI jobs dispatched to agent workers
 			"mcp.tools.execute",
 			"mcp.discovery",
+			"mcp." + tok + ".tools.execute",
+			"mcp." + tok + ".discovery",
 			prefix + ".backend.stop", // stop events drive MCP session cleanup
 			"staging.*.progress",
 			"_INBOX.>",
 		}
 		pubAllow = []string{
-			"agent.>",
-			"jobs.>",
 			"_INBOX.>",
 		}
 	default:

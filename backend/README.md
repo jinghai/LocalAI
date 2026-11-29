@@ -47,7 +47,7 @@ The backend system provides language-specific Dockerfiles that handle the build 
 - **mlx**: Apple Silicon optimization
 - **diffusers**: Stable Diffusion models
 - **longcat-video**: CUDA text/image-to-video and speech-driven avatar generation
-- **Audio**: coqui, faster-whisper, kitten-tts
+- **Audio**: coqui, faster-whisper, funasr, kitten-tts
 - **Vision**: mlx-vlm, rfdetr
 - **Specialized**: rerankers, chatterbox, kokoro
 
@@ -57,6 +57,7 @@ The backend system provides language-specific Dockerfiles that handle the build 
 - **piper**: Text-to-speech synthesis Golang with C bindings using rhaspy/piper
 - **local-store**: Vector storage backend
 - **valkey-store**: Durable vector storage backend backed by Valkey Search (FT.*)
+- **qdrant-store**: Durable vector storage backend backed by Qdrant (self-hosted or Qdrant Cloud)
 
 #### C++ Backends (`cpp/`)
 - **llama-cpp**: Llama.cpp integration

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"flag"
@@ -11,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,6 +77,73 @@ func checkModelIdentity(in interface{ GetModelIdentity() string }) error {
 	return grpcerrors.ModelMismatch("mock-backend", opts.Model, in.GetModelIdentity())
 }
 
+// addonToolCall reads a scripted add-on tool call from the prompt. A spec puts
+// ADDON_TOOL_CALL:<tool name>:<base64url JSON arguments> in the user message;
+// the model then answers its first turn with that call, as a model that chose
+// the tool would. The arguments are exactly what the spec encoded, so a spec
+// can send valid, forged or malformed ones. The second turn, after the host
+// put the tool result into the prompt, is plain text.
+//
+// The last marker of the prompt is the one of the user message: the system
+// prompt comes first and can hold a cut copy of it, for example in the name of
+// the chat's work folder, which is made from the chat title.
+var addonToolMarker = regexp.MustCompile(`ADDON_TOOL_CALL:([A-Za-z0-9_-]+):([A-Za-z0-9_=-]+)`)
+
+func addonToolCall(prompt string) (name, arguments string, ok bool) {
+	all := addonToolMarker.FindAllStringSubmatch(prompt, -1)
+	if len(all) == 0 {
+		return "", "", false
+	}
+	m := all[len(all)-1]
+	raw, err := base64.URLEncoding.DecodeString(m[2])
+	if err != nil {
+		raw, err = base64.RawURLEncoding.DecodeString(m[2])
+	}
+	if err != nil {
+		return "", "", false
+	}
+	return m[1], string(raw), true
+}
+
+// promptHasAddonFile reports whether the host answered the scripted call with
+// private file references (an export).
+func promptHasAddonFile(prompt string) bool {
+	return strings.Contains(prompt, `"kind":"artifact"`) || strings.Contains(prompt, `"kind": "artifact"`)
+}
+
+// addonAnswer is the plain text the scripted model gives after the host
+// answered its call: a file result is ready to download, anything else is a
+// change that waits for the person.
+func addonAnswer(prompt string) string {
+	// A call the add-on refused as invalid ends in an error result with the
+	// code invalid_request: nothing was changed and the model says so.
+	if strings.Contains(prompt, `"code":"invalid_request"`) || strings.Contains(prompt, `"code": "invalid_request"`) {
+		return "The add-on refused the request as invalid."
+	}
+	if promptHasAddonFile(prompt) {
+		return "The file is ready to download."
+	}
+	// A chat applies a change at once: the host answers with an applied document.
+	if strings.Contains(prompt, `"kind":"applied"`) || strings.Contains(prompt, `"kind": "applied"`) {
+		return "The change was made and you can undo it."
+	}
+	return "The change is waiting for your confirmation."
+}
+
+// promptHasAddonResult reports whether the host already answered the scripted
+// call: the broker's result documents carry a kind (a proposal, a result or an
+// error such as select_resource), and a refusal is prefixed. The chat's own
+// propose_trigger and background spawn_agent answers are plain sentences.
+func promptHasAddonResult(prompt string) bool {
+	if strings.Contains(prompt, "It is not active: the user must confirm") || strings.Contains(prompt, "Started sub-agent ") {
+		return true
+	}
+	return strings.Contains(prompt, `"kind":"proposal"`) || strings.Contains(prompt, `"kind":"result"`) || strings.Contains(prompt, `"kind":"error"`) || strings.Contains(prompt, `"kind":"applied"`) ||
+		strings.Contains(prompt, `"kind": "applied"`) ||
+		strings.Contains(prompt, `"kind": "proposal"`) || strings.Contains(prompt, `"kind": "result"`) || strings.Contains(prompt, `"kind": "error"`) || strings.Contains(prompt, "Error: ") ||
+		promptHasAddonFile(prompt)
+}
+
 // promptHasToolResults checks if the prompt contains evidence of prior tool
 // execution — specifically the output from the mock MCP server's get_weather tool.
 func promptHasToolResults(prompt string) bool {
@@ -93,6 +162,19 @@ func (m *MockBackend) LoadModel(ctx context.Context, in *pb.ModelOptions) (*pb.R
 		"draft_model", in.DraftModel,
 		"mmproj", in.MMProj)
 	recordLoadParams(in)
+	// Lets e2e specs build a failover target whose backend cannot load.
+	if strings.HasPrefix(in.Model, "fail-load") {
+		return &pb.Result{Message: "mock: load failure", Success: false}, nil
+	}
+	// MOCK_LOAD_DELAY makes a load take that long (a Go duration), so a spec
+	// can act on a worker while a load runs on it.
+	if d, err := time.ParseDuration(os.Getenv("MOCK_LOAD_DELAY")); err == nil && d > 0 {
+		select {
+		case <-time.After(d):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	return &pb.Result{
 		Message: "Model loaded successfully (mocked)",
 		Success: true,
@@ -103,7 +185,17 @@ func (m *MockBackend) Predict(ctx context.Context, in *pb.PredictOptions) (*pb.R
 	if err := checkModelIdentity(in); err != nil {
 		return nil, err
 	}
+	if opts := snapshotLoadParams(); opts != nil && (strings.Contains(opts.Model, "mm-red") || strings.Contains(opts.Model, "mm-blue")) {
+		if err := auditDecision("predict", []byte(opts.Model)); err != nil {
+			return nil, err
+		}
+		b, err := json.Marshal(map[string]any{"model": opts.Model, "images": in.Images, "prompt": in.Prompt})
+		return &pb.Reply{Message: b, PromptTokens: 1, Tokens: 1}, err
+	}
 	xlog.Debug("Predict called", "prompt", in.Prompt)
+	if strings.Contains(in.Prompt, "MOCK_ERROR_CONTEXT_OVERFLOW") {
+		return nil, errMockContextOverflow
+	}
 	if strings.Contains(in.Prompt, "MOCK_ERROR") {
 		return nil, fmt.Errorf("mock backend predict error: simulated failure")
 	}
@@ -146,6 +238,16 @@ func (m *MockBackend) Predict(ctx context.Context, in *pb.PredictOptions) (*pb.R
 		return &pb.Reply{
 			Message:      payload,
 			Tokens:       int32(len(in.Metadata)),
+			PromptTokens: 1,
+		}, nil
+	}
+
+	// ECHO_TOOL_CHOICE returns the tool_choice the REST layer forwarded to
+	// the backend, so tests can pin the API -> gRPC translation.
+	if strings.Contains(in.Prompt, "ECHO_TOOL_CHOICE") {
+		return &pb.Reply{
+			Message:      []byte("TOOL_CHOICE=" + in.ToolChoice),
+			Tokens:       1,
 			PromptTokens: 1,
 		}, nil
 	}
@@ -237,7 +339,13 @@ func (m *MockBackend) Predict(ctx context.Context, in *pb.PredictOptions) (*pb.R
 	}
 	var response string
 	toolName := mockToolNameFromRequest(in)
-	if toolName != "" && !promptHasToolResults(in.Prompt) {
+	if name, arguments, ok := addonToolCall(in.Prompt); ok && toolName != "" {
+		if promptHasAddonResult(in.Prompt) {
+			response = addonAnswer(in.Prompt)
+		} else {
+			response = fmt.Sprintf(`{"name": %q, "arguments": %s}`, name, arguments)
+		}
+	} else if toolName != "" && !promptHasToolResults(in.Prompt) {
 		// First call with tools: return a tool call so the MCP loop executes it.
 		response = fmt.Sprintf(`{"name": "%s", "arguments": {"location": "San Francisco"}}`, toolName)
 	} else if toolName != "" {
@@ -255,11 +363,21 @@ func (m *MockBackend) Predict(ctx context.Context, in *pb.PredictOptions) (*pb.R
 	}, nil
 }
 
+// errMockContextOverflow is llama.cpp's error for a prompt that does not fit
+// the slot's context (tools/server/server-context.cpp).
+var errMockContextOverflow = fmt.Errorf("request (9739 tokens) exceeds the available context size (8192 tokens), try increasing it")
+
 func (m *MockBackend) PredictStream(in *pb.PredictOptions, stream pb.Backend_PredictStreamServer) error {
 	if err := checkModelIdentity(in); err != nil {
 		return err
 	}
+	if spec, ok := parseBenchSpec(in.Prompt); ok {
+		return streamBench(spec, stream)
+	}
 	xlog.Debug("PredictStream called", "prompt", in.Prompt)
+	if strings.Contains(in.Prompt, "MOCK_ERROR_CONTEXT_OVERFLOW") {
+		return errMockContextOverflow
+	}
 	if strings.Contains(in.Prompt, "MOCK_ERROR_IMMEDIATE") {
 		return fmt.Errorf("mock backend stream error: simulated failure")
 	}
@@ -277,6 +395,33 @@ func (m *MockBackend) PredictStream(in *pb.PredictOptions, stream pb.Backend_Pre
 		case <-stream.Context().Done():
 			return stream.Context().Err()
 		}
+	}
+
+	// MOCK_LONG_STREAM keeps a turn open for a UI spec that stops it, reloads
+	// the page or types while it runs: a word every 200 ms for at most 30
+	// seconds, and the end of the request ends it at once. A prompt that also
+	// holds MOCK_LONG_STREAM_SHORT lasts about 3 seconds, one with
+	// MOCK_LONG_STREAM_MEDIUM about 10: long enough to outlast a page load on
+	// a busy machine, short enough for a spec to wait for its end.
+	if strings.Contains(in.Prompt, "MOCK_LONG_STREAM") {
+		words := 150
+		switch {
+		case strings.Contains(in.Prompt, "MOCK_LONG_STREAM_SHORT"):
+			words = 15
+		case strings.Contains(in.Prompt, "MOCK_LONG_STREAM_MEDIUM"):
+			words = 50
+		}
+		for i := 0; i < words; i++ {
+			select {
+			case <-time.After(200 * time.Millisecond):
+			case <-stream.Context().Done():
+				return stream.Context().Err()
+			}
+			if err := stream.Send(&pb.Reply{Message: []byte("tick "), Tokens: int32(i + 1)}); err != nil { // #nosec G115 -- a small loop counter
+				return err
+			}
+		}
+		return nil
 	}
 
 	// Simulate C++ autoparser behavior: tool calls delivered via ChatDeltas
@@ -382,8 +527,18 @@ func (m *MockBackend) PredictStream(in *pb.PredictOptions, stream pb.Backend_Pre
 	}
 
 	var toStream string
+	wholeChunk := false
 	toolName := mockToolNameFromRequest(in)
+	addonName, addonArgs, addonCall := addonToolCall(in.Prompt)
 	switch {
+	case addonCall && toolName != "" && promptHasAddonResult(in.Prompt):
+		toStream = addonAnswer(in.Prompt)
+	case addonCall && toolName != "":
+		// One chunk: the chat handler emits a tool call as soon as the name
+		// is complete, so a call streamed byte by byte would reach it with
+		// empty arguments, which no real backend does.
+		toStream = fmt.Sprintf(`{"name": %q, "arguments": %s}`, addonName, addonArgs)
+		wholeChunk = true
 	case toolName != "" && !promptHasToolResults(in.Prompt):
 		toStream = fmt.Sprintf(`{"name": "%s", "arguments": {"location": "San Francisco"}}`, toolName)
 	case toolName != "":
@@ -396,6 +551,9 @@ func (m *MockBackend) PredictStream(in *pb.PredictOptions, stream pb.Backend_Pre
 		toStream = "Sure — here it is: alice@example.com is the address."
 	default:
 		toStream = "This is a mocked streaming response."
+	}
+	if wholeChunk {
+		return stream.Send(&pb.Reply{Message: []byte(toStream), Tokens: int32(len(toStream))}) // #nosec G115 -- the length of a short fixed string
 	}
 	for i, r := range toStream {
 		if err := stream.Send(&pb.Reply{
@@ -425,6 +583,9 @@ func mockToolNameFromRequest(in *pb.PredictOptions) string {
 }
 
 func (m *MockBackend) Embedding(ctx context.Context, in *pb.PredictOptions) (*pb.EmbeddingResult, error) {
+	if err := auditDecision("embedding", []byte("Embedding")); err != nil {
+		return nil, err
+	}
 	if err := checkModelIdentity(in); err != nil {
 		return nil, err
 	}
@@ -634,6 +795,7 @@ func (m *MockBackend) AudioTranscription(ctx context.Context, in *pb.TranscriptR
 	rms := 0.0
 
 	if dst != "" {
+		// #nosec G304 -- test-only mock backend reading the path core just staged
 		if data, err := os.ReadFile(dst); err == nil {
 			if len(data) >= 44 {
 				wavSR = int(binary.LittleEndian.Uint32(data[24:28]))
@@ -704,6 +866,9 @@ func (m *MockBackend) TokenizeString(ctx context.Context, in *pb.PredictOptions)
 func (m *MockBackend) Score(ctx context.Context, in *pb.ScoreRequest) (*pb.ScoreResponse, error) {
 	if err := checkModelIdentity(in); err != nil {
 		return nil, err
+	}
+	if in.QuestionType == "systemone" {
+		return mockDecision(ctx, in)
 	}
 	xlog.Debug("Score called", "candidates", len(in.Candidates))
 	hint := extractRouteHint(in.Prompt)
@@ -914,16 +1079,57 @@ func (m *MockBackend) VAD(ctx context.Context, in *pb.VADRequest) (*pb.VADRespon
 		return &pb.VADResponse{}, nil
 	}
 
-	// Audio has signal — return a single segment covering the duration.
-	duration := float64(len(in.Audio)) / 16000.0
-	return &pb.VADResponse{
-		Segments: []*pb.VADSegment{
-			{
-				Start: 0.0,
-				End:   float32(duration),
-			},
-		},
-	}, nil
+	// Audio has signal. Report the loud stretches as segments, so audio with
+	// silence after the speech lets the realtime turn detector see the end of
+	// the turn. Audio that is loud throughout is one segment over its whole
+	// duration, as before.
+	return &pb.VADResponse{Segments: mockVADSegments(in.Audio)}, nil
+}
+
+// mockVADSegments finds the loud stretches of 16 kHz float32 audio: 10 ms
+// windows above a small RMS floor, with gaps under 200 ms merged.
+func mockVADSegments(audio []float32) []*pb.VADSegment {
+	const (
+		rate     = 16000
+		window   = rate / 100
+		floor    = 0.01
+		mergeGap = 20 // windows
+	)
+	var segs []*pb.VADSegment
+	start, last := -1, -1 // window indexes of the open segment
+	flush := func() {
+		if start < 0 {
+			return
+		}
+		segs = append(segs, &pb.VADSegment{
+			Start: float32(start*window) / rate,
+			End:   float32(min((last+1)*window, len(audio))) / rate,
+		})
+		start = -1
+	}
+	for w := 0; w*window < len(audio); w++ {
+		chunk := audio[w*window : min((w+1)*window, len(audio))]
+		var sumSq float64
+		for _, v := range chunk {
+			sumSq += float64(v) * float64(v)
+		}
+		if math.Sqrt(sumSq/float64(len(chunk))) < floor {
+			continue
+		}
+		if start >= 0 && w-last > mergeGap {
+			flush()
+		}
+		if start < 0 {
+			start = w
+		}
+		last = w
+	}
+	flush()
+	if len(segs) == 0 {
+		// Faint audio above the overall floor but under the window floor.
+		segs = append(segs, &pb.VADSegment{Start: 0, End: float32(len(audio)) / rate})
+	}
+	return segs
 }
 
 // Diarize returns a deterministic two-speaker layout that exercises the
@@ -947,7 +1153,7 @@ func (m *MockBackend) Diarize(ctx context.Context, in *pb.DiarizeRequest) (*pb.D
 		}
 		return out
 	}
-	return &pb.DiarizeResponse{
+	resp := &pb.DiarizeResponse{
 		Segments: []*pb.DiarizeSegment{
 			seg(0.0, 1.0, "5", "hello there"),
 			seg(1.0, 2.0, "2", "general kenobi"),
@@ -956,7 +1162,16 @@ func (m *MockBackend) Diarize(ctx context.Context, in *pb.DiarizeRequest) (*pb.D
 		NumSpeakers: 2,
 		Duration:    3.5,
 		Language:    in.Language,
-	}, nil
+	}
+	// IncludeSounds gates the sound events; the mock always has a sound model.
+	if in.IncludeSounds {
+		resp.SoundsIncluded = true
+		resp.Sounds = []*pb.DiarizeSound{
+			{Start: 0.5, End: 1.25, Label: "Door", Confidence: 0.8},
+			{Start: 2.0, End: 3.0, Label: "Applause", Confidence: 0.6},
+		}
+	}
+	return resp, nil
 }
 
 func (m *MockBackend) AudioEncode(ctx context.Context, in *pb.AudioEncodeRequest) (*pb.AudioEncodeResult, error) {
@@ -1004,7 +1219,7 @@ func (m *MockBackend) ModelMetadata(ctx context.Context, in *pb.ModelOptions) (*
 // survive resampling (DC is sample-rate independent). Near-zero DC maps to a
 // neutral vector equidistant from both. Returns nil for unreadable audio.
 func voiceEmbedFromWAV(path string) []float32 {
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(path) // #nosec G304 -- test-only mock backend reading the path core just staged
 	if err != nil || len(data) < 44 {
 		return nil
 	}

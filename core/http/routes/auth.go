@@ -1,9 +1,11 @@
 package routes
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/mail"
@@ -17,6 +19,7 @@ import (
 	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/http/auth"
 	"github.com/mudler/LocalAI/core/services/galleryop"
+	"github.com/mudler/xlog"
 	"gorm.io/gorm"
 )
 
@@ -121,7 +124,231 @@ func parseDuration(s string) (time.Duration, error) {
 	return time.ParseDuration(s)
 }
 
+// revokeAPIKeyHandler deletes a key of the signed-in user. A client key that is
+// deleted here is revoked like one deleted on /api/client/keys: onRevoke
+// stops the jobs the client started.
+func revokeAPIKeyHandler(db *gorm.DB, onRevoke func(ctx context.Context, ownerID, clientID string)) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		user := auth.GetUser(c)
+		if user == nil {
+			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "not authenticated"})
+		}
+
+		keyID := c.Param("id")
+		var key auth.UserAPIKey
+		isClient := db.Where("id = ? AND user_id = ?", keyID, user.ID).First(&key).Error == nil && key.IsClientKey()
+		if err := auth.RevokeAPIKey(db, keyID, user.ID); err != nil {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "API key not found"})
+		}
+		if isClient && onRevoke != nil {
+			onRevoke(context.WithoutCancel(c.Request().Context()), user.ID, keyID)
+		}
+
+		return c.JSON(http.StatusOK, map[string]string{"message": "API key revoked"})
+	}
+}
+
+// AdminFeaturesHandler lists the features an administrator can grant, with
+// the default in force for each one and whether that default is configurable,
+// and the names of the installed models. Mount it behind the admin check.
+//
+// @Summary List the features and their defaults (admin)
+// @Description Returns the agent, general and API features with their labels, the default a user gets when their permissions do not name the feature (an administrator's override, or the built-in default), and a configurable flag that tells whether PUT /api/auth/admin/features/{feature}/default accepts the feature. Also returns the names of the installed models.
+// @Tags auth
+// @Produce json
+// @Success 200 {object} map[string]interface{}
+// @Failure 403 {object} map[string]interface{}
+// @Router /api/auth/admin/features [get]
+func AdminFeaturesHandler(db *gorm.DB, listModels func() []string) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		modelNames := []string{}
+		if listModels != nil {
+			if names := listModels(); names != nil {
+				modelNames = names
+			}
+		}
+		return c.JSON(http.StatusOK, map[string]any{
+			"agent_features":   auth.EffectiveFeatureMetas(db, auth.AgentFeatureMetas()),
+			"general_features": auth.EffectiveFeatureMetas(db, auth.GeneralFeatureMetas()),
+			"api_features":     auth.EffectiveFeatureMetas(db, auth.APIFeatureMetas()),
+			"models":           modelNames,
+		})
+	}
+}
+
+// featureDefaultRequest is the body of PUT /api/auth/admin/features/{feature}/default.
+type featureDefaultRequest struct {
+	Enabled *bool `json:"enabled"`
+}
+
+// AdminSetFeatureDefaultHandler changes the default of a feature for every
+// user whose permissions do not name it. Only a feature whose metadata is
+// marked configurable accepts it. Mount it behind the admin check.
+//
+// @Summary Change the default of a feature (admin)
+// @Description Sets the default of a feature for every user whose permissions do not name it. An explicit value in a user's permissions still wins, and administrators always have every feature. Only features reported as configurable by GET /api/auth/admin/features accept a default; others answer 400. The default is stored in the auth database, so every frontend applies it within 30 seconds.
+// @Tags auth
+// @Accept json
+// @Produce json
+// @Param feature path string true "Feature key, for example p2p_pair"
+// @Param request body featureDefaultRequest true "The new default"
+// @Success 200 {object} auth.FeatureMeta
+// @Failure 400 {object} map[string]string
+// @Failure 403 {object} map[string]interface{}
+// @Failure 404 {object} map[string]string
+// @Router /api/auth/admin/features/{feature}/default [put]
+func AdminSetFeatureDefaultHandler(db *gorm.DB) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		feature := c.Param("feature")
+		var body featureDefaultRequest
+		if err := c.Bind(&body); err != nil || body.Enabled == nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "body must be {\"enabled\": true|false}"})
+		}
+		by := ""
+		if u := auth.GetUser(c); u != nil {
+			by = u.ID
+		}
+		err := auth.SetFeatureDefault(db, feature, *body.Enabled, by)
+		switch {
+		case errors.Is(err, auth.ErrUnknownFeature):
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "unknown feature: " + feature})
+		case errors.Is(err, auth.ErrFeatureDefaultNotConfigurable):
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "the default of feature " + feature + " is not configurable"})
+		case err != nil:
+			xlog.Error("Failed to store a feature default", "feature", feature, "error", err)
+			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to store the feature default"})
+		}
+		for _, metas := range [][]auth.FeatureMeta{auth.AgentFeatureMetas(), auth.GeneralFeatureMetas(), auth.APIFeatureMetas()} {
+			for _, m := range auth.EffectiveFeatureMetas(db, metas) {
+				if m.Key == feature {
+					return c.JSON(http.StatusOK, m)
+				}
+			}
+		}
+		return c.JSON(http.StatusOK, map[string]any{"key": feature, "default": *body.Enabled, "configurable": true})
+	}
+}
+
+// AdminUserPermissionsHandler answers GET /api/auth/admin/users/{id}/permissions.
+// permissions is the effective map: every feature, with the stored value or
+// the default in force. explicit_permissions holds only the stored keys; a
+// feature missing from it follows its default.
+func AdminUserPermissionsHandler(db *gorm.DB) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		targetID := c.Param("id")
+		var target auth.User
+		if err := db.First(&target, "id = ?", targetID).Error; err != nil {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "user not found"})
+		}
+		explicit, err := auth.GetExplicitPermissions(db, targetID)
+		if err != nil {
+			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to read permissions"})
+		}
+		return c.JSON(http.StatusOK, map[string]any{
+			"user_id":              targetID,
+			"permissions":          auth.GetPermissionMapForUser(db, &target),
+			"explicit_permissions": explicit,
+		})
+	}
+}
+
+// AdminSetUserPermissionsHandler answers PUT /api/auth/admin/users/{id}/permissions.
+// The body replaces the stored map. A feature the body does not name, or names
+// with null, follows its default.
+func AdminSetUserPermissionsHandler(db *gorm.DB) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		targetID := c.Param("id")
+		var target auth.User
+		if err := db.First(&target, "id = ?", targetID).Error; err != nil {
+			return c.JSON(http.StatusNotFound, map[string]string{"error": "user not found"})
+		}
+
+		var body map[string]*bool
+		if err := c.Bind(&body); err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		}
+		perms := auth.PermissionMap{}
+		for k, v := range body {
+			if v != nil {
+				perms[k] = *v
+			}
+		}
+
+		if err := auth.UpdateUserPermissions(db, targetID, perms); err != nil {
+			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to update permissions"})
+		}
+
+		return c.JSON(http.StatusOK, map[string]any{
+			"message":              "permissions updated",
+			"user_id":              targetID,
+			"permissions":          perms,
+			"explicit_permissions": perms,
+		})
+	}
+}
+
+// AdminListUsersHandler answers GET /api/auth/admin/users. Mount it behind the
+// admin check: besides the account it carries two admin-only fields, when the
+// person was last active (lastActiveAt, null until they made an authenticated
+// request) and how many API keys they hold (apiKeyCount, a number, never the
+// keys or their names).
+func AdminListUsersHandler(db *gorm.DB) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		var users []auth.User
+		if err := db.Order("created_at ASC").Find(&users).Error; err != nil {
+			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to list users"})
+		}
+
+		// Admin-only fields: when a person was last active and how many API
+		// keys they hold (a count, never the keys).
+		keyCounts, err := auth.CountAPIKeysByUser(db)
+		if err != nil {
+			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to list users"})
+		}
+
+		result := make([]map[string]any, 0, len(users))
+		for _, u := range users {
+			entry := map[string]any{
+				"id":        u.ID,
+				"email":     u.Email,
+				"name":      u.Name,
+				"avatarUrl": u.AvatarURL,
+				"role":      u.Role,
+				"status":    u.Status,
+				"provider":  u.Provider,
+				"createdAt": u.CreatedAt,
+				// null until the person makes an authenticated request.
+				"lastActiveAt": u.LastActiveAt,
+				"apiKeyCount":  keyCounts[u.ID],
+			}
+			entry["permissions"] = auth.GetPermissionMapForUser(db, &u)
+			explicit, err := auth.GetExplicitPermissions(db, u.ID)
+			if err != nil {
+				return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to list users"})
+			}
+			entry["explicit_permissions"] = explicit
+			entry["allowed_models"] = auth.GetModelAllowlist(db, u.ID)
+			if quotas, err := auth.GetQuotaStatuses(db, u.ID); err == nil && len(quotas) > 0 {
+				entry["quotas"] = quotas
+			}
+			result = append(result, entry)
+		}
+
+		return c.JSON(http.StatusOK, map[string]any{"users": result})
+	}
+}
+
 // RegisterAuthRoutes registers authentication-related API routes.
+// revokeUserP2PDevices revokes the P2P sign-in devices of a user that an
+// administrator disabled or deleted. The account change already stands; a
+// failure here is logged, and the allowlist reload of every frontend leaves
+// those devices out anyway because their owner is not active.
+func revokeUserP2PDevices(c echo.Context, app *application.Application, userID, by string) {
+	if err := app.RevokeUserDevices(c.Request().Context(), userID, by); err != nil {
+		xlog.Warn("Could not revoke the P2P devices of a user", "user", userID, "error", err)
+	}
+}
+
 func RegisterAuthRoutes(e *echo.Echo, app *application.Application) {
 	appConfig := app.ApplicationConfig()
 	db := app.AuthDB()
@@ -732,9 +959,13 @@ func RegisterAuthRoutes(e *echo.Echo, app *application.Application) {
 				"role":      k.Role,
 				"createdAt": k.CreatedAt,
 				"lastUsed":  k.LastUsed,
+				"disabled":  k.Disabled,
 			}
 			if k.ExpiresAt != nil {
 				entry["expiresAt"] = k.ExpiresAt
+			}
+			if k.PausedUntil != nil {
+				entry["pausedUntil"] = k.PausedUntil
 			}
 			result = append(result, entry)
 		}
@@ -743,18 +974,40 @@ func RegisterAuthRoutes(e *echo.Echo, app *application.Application) {
 	})
 
 	// DELETE /api/auth/api-keys/:id - revoke API key
-	e.DELETE("/api/auth/api-keys/:id", func(c echo.Context) error {
+	e.DELETE("/api/auth/api-keys/:id", revokeAPIKeyHandler(db, clientJobsCanceller(app)))
+
+	// PATCH /api/auth/api-keys/:id - pause or resume an API key
+	e.PATCH("/api/auth/api-keys/:id", func(c echo.Context) error {
 		user := auth.GetUser(c)
 		if user == nil {
 			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "not authenticated"})
 		}
 
-		keyID := c.Param("id")
-		if err := auth.RevokeAPIKey(db, keyID, user.ID); err != nil {
+		var body struct {
+			Disabled    bool    `json:"disabled"`
+			PausedUntil *string `json:"paused_until"`
+		}
+		if err := c.Bind(&body); err != nil {
+			return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		}
+
+		var pausedUntil *time.Time
+		if body.PausedUntil != nil && *body.PausedUntil != "" {
+			t, err := time.Parse(time.RFC3339, *body.PausedUntil)
+			if err != nil {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid paused_until format, use RFC3339"})
+			}
+			pausedUntil = &t
+		}
+
+		if err := auth.SetAPIKeyPause(db, c.Param("id"), user.ID, body.Disabled, pausedUntil); err != nil {
+			if errors.Is(err, auth.ErrPauseInPast) {
+				return c.JSON(http.StatusBadRequest, map[string]string{"error": err.Error()})
+			}
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "API key not found"})
 		}
 
-		return c.JSON(http.StatusOK, map[string]string{"message": "API key revoked"})
+		return c.JSON(http.StatusOK, map[string]string{"message": "API key updated"})
 	})
 
 	// Usage endpoints
@@ -817,55 +1070,24 @@ func RegisterAuthRoutes(e *echo.Echo, app *application.Application) {
 	adminMw := auth.RequireAdmin()
 
 	// GET /api/auth/admin/features - returns feature metadata and available models
-	e.GET("/api/auth/admin/features", func(c echo.Context) error {
-		// Get available models
-		modelNames := []string{}
-		if app.ModelConfigLoader() != nil && app.ModelLoader() != nil {
-			names, err := galleryop.ListModels(
-				app.ModelConfigLoader(), app.ModelLoader(), nil, galleryop.SKIP_IF_CONFIGURED,
-			)
-			if err == nil {
-				modelNames = names
-			}
+	e.GET("/api/auth/admin/features", AdminFeaturesHandler(db, func() []string {
+		if app.ModelConfigLoader() == nil || app.ModelLoader() == nil {
+			return nil
 		}
+		names, err := galleryop.ListModels(
+			app.ModelConfigLoader(), app.ModelLoader(), nil, galleryop.SKIP_IF_CONFIGURED,
+		)
+		if err != nil {
+			return nil
+		}
+		return names
+	}), adminMw)
 
-		return c.JSON(http.StatusOK, map[string]any{
-			"agent_features":   auth.AgentFeatureMetas(),
-			"general_features": auth.GeneralFeatureMetas(),
-			"api_features":     auth.APIFeatureMetas(),
-			"models":           modelNames,
-		})
-	}, adminMw)
+	// PUT /api/auth/admin/features/:feature/default - change the default of a feature
+	e.PUT("/api/auth/admin/features/:feature/default", AdminSetFeatureDefaultHandler(db), adminMw)
 
 	// GET /api/auth/admin/users - list all users
-	e.GET("/api/auth/admin/users", func(c echo.Context) error {
-		var users []auth.User
-		if err := db.Order("created_at ASC").Find(&users).Error; err != nil {
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to list users"})
-		}
-
-		result := make([]map[string]any, 0, len(users))
-		for _, u := range users {
-			entry := map[string]any{
-				"id":        u.ID,
-				"email":     u.Email,
-				"name":      u.Name,
-				"avatarUrl": u.AvatarURL,
-				"role":      u.Role,
-				"status":    u.Status,
-				"provider":  u.Provider,
-				"createdAt": u.CreatedAt,
-			}
-			entry["permissions"] = auth.GetPermissionMapForUser(db, &u)
-			entry["allowed_models"] = auth.GetModelAllowlist(db, u.ID)
-			if quotas, err := auth.GetQuotaStatuses(db, u.ID); err == nil && len(quotas) > 0 {
-				entry["quotas"] = quotas
-			}
-			result = append(result, entry)
-		}
-
-		return c.JSON(http.StatusOK, map[string]any{"users": result})
-	}, adminMw)
+	e.GET("/api/auth/admin/users", AdminListUsersHandler(db), adminMw)
 
 	// PUT /api/auth/admin/users/:id/role - change user role
 	e.PUT("/api/auth/admin/users/:id/role", func(c echo.Context) error {
@@ -910,6 +1132,9 @@ func RegisterAuthRoutes(e *echo.Echo, app *application.Application) {
 		result := db.Model(&auth.User{}).Where("id = ?", targetID).Update("status", body.Status)
 		if result.RowsAffected == 0 {
 			return c.JSON(http.StatusNotFound, map[string]string{"error": "user not found"})
+		}
+		if body.Status == auth.StatusDisabled {
+			revokeUserP2PDevices(c, app, targetID, currentUser.ID)
 		}
 
 		return c.JSON(http.StatusOK, map[string]string{"message": "status updated"})
@@ -974,47 +1199,16 @@ func RegisterAuthRoutes(e *echo.Echo, app *application.Application) {
 			}
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to delete user: " + err.Error()})
 		}
+		revokeUserP2PDevices(c, app, targetID, currentUser.ID)
 
 		return c.JSON(http.StatusOK, map[string]string{"message": "user deleted"})
 	}, adminMw)
 
 	// GET /api/auth/admin/users/:id/permissions - get user permissions
-	e.GET("/api/auth/admin/users/:id/permissions", func(c echo.Context) error {
-		targetID := c.Param("id")
-		var target auth.User
-		if err := db.First(&target, "id = ?", targetID).Error; err != nil {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "user not found"})
-		}
-		perms := auth.GetPermissionMapForUser(db, &target)
-		return c.JSON(http.StatusOK, map[string]any{
-			"user_id":     targetID,
-			"permissions": perms,
-		})
-	}, adminMw)
+	e.GET("/api/auth/admin/users/:id/permissions", AdminUserPermissionsHandler(db), adminMw)
 
-	// PUT /api/auth/admin/users/:id/permissions - update user permissions
-	e.PUT("/api/auth/admin/users/:id/permissions", func(c echo.Context) error {
-		targetID := c.Param("id")
-		var target auth.User
-		if err := db.First(&target, "id = ?", targetID).Error; err != nil {
-			return c.JSON(http.StatusNotFound, map[string]string{"error": "user not found"})
-		}
-
-		var perms auth.PermissionMap
-		if err := c.Bind(&perms); err != nil {
-			return c.JSON(http.StatusBadRequest, map[string]string{"error": "invalid request body"})
-		}
-
-		if err := auth.UpdateUserPermissions(db, targetID, perms); err != nil {
-			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to update permissions"})
-		}
-
-		return c.JSON(http.StatusOK, map[string]any{
-			"message":     "permissions updated",
-			"user_id":     targetID,
-			"permissions": perms,
-		})
-	}, adminMw)
+	// PUT /api/auth/admin/users/:id/permissions - replace user permissions
+	e.PUT("/api/auth/admin/users/:id/permissions", AdminSetUserPermissionsHandler(db), adminMw)
 
 	// PUT /api/auth/admin/users/:id/models - update user model allowlist
 	e.PUT("/api/auth/admin/users/:id/models", func(c echo.Context) error {
@@ -1157,6 +1351,11 @@ func RegisterAuthRoutes(e *echo.Echo, app *application.Application) {
 		if admin == nil {
 			return c.JSON(http.StatusUnauthorized, map[string]string{"error": "not authenticated"})
 		}
+		// An invite records its creator, and the static API key has no account
+		// row to record: the insert would fail on the creator foreign key.
+		if admin.ID == "legacy-api-key" {
+			return c.JSON(http.StatusForbidden, map[string]string{"error": "a named account is required to create invites; sign in with a user account instead of the static API key"})
+		}
 
 		var body struct {
 			ExpiresInHours int `json:"expiresInHours"`
@@ -1181,6 +1380,7 @@ func RegisterAuthRoutes(e *echo.Echo, app *application.Application) {
 			ExpiresAt:  time.Now().Add(time.Duration(body.ExpiresInHours) * time.Hour),
 		}
 		if err := db.Create(invite).Error; err != nil {
+			xlog.Error("failed to create invite", "creator", admin.ID, "error", err)
 			return c.JSON(http.StatusInternalServerError, map[string]string{"error": "failed to create invite"})
 		}
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"sync"
 	"time"
 
@@ -32,6 +33,24 @@ type Client struct {
 	inFlight int
 	parallel bool
 	token    string
+	// dialer replaces the transport that gRPC would use to reach address. In a
+	// deployment where workers hold a tunnel, it opens a stream on that tunnel,
+	// and address stops being a socket and becomes the name of a backend process
+	// inside the worker. Nil keeps the TCP dial of gRPC, which is what every
+	// caller outside a tunnel wants.
+	dialer func(ctx context.Context, addr string) (net.Conn, error)
+
+	// dialErrMu guards lastDialErr. It is not the embedded mutex: that one
+	// guards inFlight and is taken on every call, and a dialer runs under the
+	// machinery of gRPC, where taking it again is not something this type can
+	// reason about.
+	dialErrMu    sync.Mutex
+	dialsPending int
+	lastDialErr  error
+
+	// conns holds the connection that calls share. See connCache.
+	conns connCache
+
 	sync.Mutex
 	opMutex sync.Mutex
 	wd      WatchDog
@@ -67,9 +86,24 @@ func (c *Client) wdMark() func() {
 	return func() {}
 }
 
+// acquireConn returns the connection of the client and the function that
+// releases it. Every call must release the connection exactly once, when it no
+// longer uses it.
+func (c *Client) acquireConn() (*grpc.ClientConn, func(), error) {
+	return c.conns.acquire(c.dial)
+}
+
+// Close implements io.Closer. It closes the shared connection once the calls
+// that use it end. The client stays usable: a later call dials a connection
+// of its own and closes it when it returns.
+func (c *Client) Close() error {
+	c.conns.close()
+	return nil
+}
+
 // dial creates a gRPC client connection with common options.
 // If c.token is set, bearer token credentials are included.
-func (c *Client) dial() (*grpc.ClientConn, error) {
+func (c *Client) dial(extra ...grpc.DialOption) (*grpc.ClientConn, error) {
 	opts := []grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(
@@ -80,7 +114,17 @@ func (c *Client) dial() (*grpc.ClientConn, error) {
 	if c.token != "" {
 		opts = append(opts, grpc.WithPerRPCCredentials(bearerToken{token: c.token}))
 	}
-	return grpc.NewClient(c.address, opts...)
+	target := c.address
+	if c.dialer != nil {
+		// The address still goes to grpc.NewClient, because it names the target
+		// in every error message and in the authority header. What it no longer
+		// decides is where the bytes go. The passthrough resolver keeps gRPC from
+		// resolving it: the name of a backend process of a worker is not a host
+		// that a resolver knows.
+		opts = append(opts, grpc.WithContextDialer(c.dialer))
+		target = "passthrough:///" + c.address
+	}
+	return grpc.NewClient(target, append(opts, extra...)...)
 }
 
 func (c *Client) HealthCheck(ctx context.Context) (bool, error) {
@@ -90,11 +134,11 @@ func (c *Client) HealthCheck(ctx context.Context) (bool, error) {
 	}
 	c.setBusy(true)
 	defer c.setBusy(false)
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return false, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 
 	// The healthcheck call shouldn't take long time
@@ -121,11 +165,11 @@ func (c *Client) Embeddings(ctx context.Context, in *pb.PredictOptions, opts ...
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 
 	return client.Embedding(ctx, in, opts...)
@@ -139,11 +183,11 @@ func (c *Client) Predict(ctx context.Context, in *pb.PredictOptions, opts ...grp
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 
 	return client.Predict(ctx, in, opts...)
@@ -157,11 +201,11 @@ func (c *Client) LoadModel(ctx context.Context, in *pb.ModelOptions, opts ...grp
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.LoadModel(ctx, in, opts...)
 }
@@ -174,11 +218,16 @@ func (c *Client) PredictStream(ctx context.Context, in *pb.PredictOptions, f fun
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer release()
+	// The connection outlives this call, so closing it no longer ends the
+	// stream. Cancel it on return, or a backend keeps generating for a
+	// caller that stopped reading.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	client := pb.NewBackendClient(conn)
 
 	stream, err := client.PredictStream(ctx, in, opts...)
@@ -221,11 +270,11 @@ func (c *Client) GenerateImage(ctx context.Context, in *pb.GenerateImageRequest,
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.GenerateImage(ctx, in, opts...)
 }
@@ -238,11 +287,11 @@ func (c *Client) UpscaleImage(ctx context.Context, in *pb.UpscaleImageRequest, o
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.UpscaleImage(ctx, in, opts...)
 }
@@ -255,13 +304,29 @@ func (c *Client) GenerateVideo(ctx context.Context, in *pb.GenerateVideoRequest,
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.GenerateVideo(ctx, in, opts...)
+}
+
+func (c *Client) Animate3D(ctx context.Context, in *pb.Animate3DRequest, opts ...grpc.CallOption) (*pb.Result, error) {
+	if !c.parallel {
+		c.opMutex.Lock()
+		defer c.opMutex.Unlock()
+	}
+	c.setBusy(true)
+	defer c.setBusy(false)
+	defer c.wdMark()()
+	conn, release, err := c.acquireConn()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return pb.NewBackendClient(conn).Animate3D(ctx, in, opts...)
 }
 
 func (c *Client) Generate3D(ctx context.Context, in *pb.Generate3DRequest, opts ...grpc.CallOption) (*pb.Result, error) {
@@ -272,11 +337,11 @@ func (c *Client) Generate3D(ctx context.Context, in *pb.Generate3DRequest, opts 
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = conn.Close() }()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.Generate3D(ctx, in, opts...)
 }
@@ -289,11 +354,11 @@ func (c *Client) TTS(ctx context.Context, in *pb.TTSRequest, opts ...grpc.CallOp
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.TTS(ctx, in, opts...)
 }
@@ -306,11 +371,14 @@ func (c *Client) TTSStream(ctx context.Context, in *pb.TTSRequest, f func(reply 
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer release()
+	// Ends the stream on return; see PredictStream.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	client := pb.NewBackendClient(conn)
 
 	stream, err := client.TTSStream(ctx, in, opts...)
@@ -351,11 +419,11 @@ func (c *Client) SoundGeneration(ctx context.Context, in *pb.SoundGenerationRequ
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.SoundGeneration(ctx, in, opts...)
 }
@@ -368,11 +436,11 @@ func (c *Client) AudioTranscription(ctx context.Context, in *pb.TranscriptReques
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.AudioTranscription(ctx, in, opts...)
 }
@@ -385,11 +453,14 @@ func (c *Client) AudioTranscriptionStream(ctx context.Context, in *pb.Transcript
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer release()
+	// Ends the stream on return; see PredictStream.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	client := pb.NewBackendClient(conn)
 
 	stream, err := client.AudioTranscriptionStream(ctx, in, opts...)
@@ -428,11 +499,11 @@ func (c *Client) TokenizeString(ctx context.Context, in *pb.PredictOptions, opts
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 
 	res, err := client.TokenizeString(ctx, in, opts...)
@@ -451,11 +522,11 @@ func (c *Client) Detokenize(ctx context.Context, in *pb.DetokenizeRequest, opts 
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = conn.Close() }()
+	defer release()
 	client := pb.NewBackendClient(conn)
 
 	res, err := client.Detokenize(ctx, in, opts...)
@@ -472,11 +543,11 @@ func (c *Client) Status(ctx context.Context) (*pb.StatusResponse, error) {
 	}
 	c.setBusy(true)
 	defer c.setBusy(false)
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.Status(ctx, &pb.HealthMessage{})
 }
@@ -489,11 +560,11 @@ func (c *Client) StoresSet(ctx context.Context, in *pb.StoresSetOptions, opts ..
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.StoresSet(ctx, in, opts...)
 }
@@ -506,11 +577,11 @@ func (c *Client) StoresDelete(ctx context.Context, in *pb.StoresDeleteOptions, o
 	defer c.wdMark()()
 	c.setBusy(true)
 	defer c.setBusy(false)
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.StoresDelete(ctx, in, opts...)
 }
@@ -523,11 +594,11 @@ func (c *Client) StoresGet(ctx context.Context, in *pb.StoresGetOptions, opts ..
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.StoresGet(ctx, in, opts...)
 }
@@ -540,11 +611,11 @@ func (c *Client) StoresFind(ctx context.Context, in *pb.StoresFindOptions, opts 
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.StoresFind(ctx, in, opts...)
 }
@@ -557,11 +628,11 @@ func (c *Client) Rerank(ctx context.Context, in *pb.RerankRequest, opts ...grpc.
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.Rerank(ctx, in, opts...)
 }
@@ -574,11 +645,11 @@ func (c *Client) TokenClassify(ctx context.Context, in *pb.TokenClassifyRequest,
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = conn.Close() }()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.TokenClassify(ctx, in, opts...)
 }
@@ -591,11 +662,11 @@ func (c *Client) Score(ctx context.Context, in *pb.ScoreRequest, opts ...grpc.Ca
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = conn.Close() }()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.Score(ctx, in, opts...)
 }
@@ -608,13 +679,30 @@ func (c *Client) GetTokenMetrics(ctx context.Context, in *pb.MetricsRequest, opt
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.GetMetrics(ctx, in, opts...)
+}
+
+func (c *Client) SlotCache(ctx context.Context, in *pb.SlotCacheRequest, opts ...grpc.CallOption) (*pb.SlotCacheResponse, error) {
+	if !c.parallel {
+		c.opMutex.Lock()
+		defer c.opMutex.Unlock()
+	}
+	c.setBusy(true)
+	defer c.setBusy(false)
+	defer c.wdMark()()
+	conn, release, err := c.acquireConn()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	client := pb.NewBackendClient(conn)
+	return client.SlotCache(ctx, in, opts...)
 }
 
 func (c *Client) VAD(ctx context.Context, in *pb.VADRequest, opts ...grpc.CallOption) (*pb.VADResponse, error) {
@@ -625,11 +713,11 @@ func (c *Client) VAD(ctx context.Context, in *pb.VADRequest, opts ...grpc.CallOp
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.VAD(ctx, in, opts...)
 }
@@ -642,11 +730,11 @@ func (c *Client) Diarize(ctx context.Context, in *pb.DiarizeRequest, opts ...grp
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = conn.Close() }()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.Diarize(ctx, in, opts...)
 }
@@ -659,11 +747,11 @@ func (c *Client) SoundDetection(ctx context.Context, in *pb.SoundDetectionReques
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = conn.Close() }()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.SoundDetection(ctx, in, opts...)
 }
@@ -676,11 +764,11 @@ func (c *Client) Detect(ctx context.Context, in *pb.DetectOptions, opts ...grpc.
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.Detect(ctx, in, opts...)
 }
@@ -693,13 +781,30 @@ func (c *Client) Depth(ctx context.Context, in *pb.DepthRequest, opts ...grpc.Ca
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = conn.Close() }()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.Depth(ctx, in, opts...)
+}
+
+func (c *Client) Forecast(ctx context.Context, in *pb.ForecastRequest, opts ...grpc.CallOption) (*pb.ForecastResponse, error) {
+	if !c.parallel {
+		c.opMutex.Lock()
+		defer c.opMutex.Unlock()
+	}
+	c.setBusy(true)
+	defer c.setBusy(false)
+	defer c.wdMark()()
+	conn, release, err := c.acquireConn()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	client := pb.NewBackendClient(conn)
+	return client.Forecast(ctx, in, opts...)
 }
 
 func (c *Client) FaceVerify(ctx context.Context, in *pb.FaceVerifyRequest, opts ...grpc.CallOption) (*pb.FaceVerifyResponse, error) {
@@ -710,11 +815,11 @@ func (c *Client) FaceVerify(ctx context.Context, in *pb.FaceVerifyRequest, opts 
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.FaceVerify(ctx, in, opts...)
 }
@@ -727,11 +832,11 @@ func (c *Client) FaceAnalyze(ctx context.Context, in *pb.FaceAnalyzeRequest, opt
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.FaceAnalyze(ctx, in, opts...)
 }
@@ -744,11 +849,11 @@ func (c *Client) VoiceVerify(ctx context.Context, in *pb.VoiceVerifyRequest, opt
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.VoiceVerify(ctx, in, opts...)
 }
@@ -761,11 +866,11 @@ func (c *Client) VoiceAnalyze(ctx context.Context, in *pb.VoiceAnalyzeRequest, o
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.VoiceAnalyze(ctx, in, opts...)
 }
@@ -778,11 +883,11 @@ func (c *Client) VoiceEmbed(ctx context.Context, in *pb.VoiceEmbedRequest, opts 
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.VoiceEmbed(ctx, in, opts...)
 }
@@ -795,11 +900,11 @@ func (c *Client) AudioEncode(ctx context.Context, in *pb.AudioEncodeRequest, opt
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.AudioEncode(ctx, in, opts...)
 }
@@ -812,11 +917,11 @@ func (c *Client) AudioDecode(ctx context.Context, in *pb.AudioDecodeRequest, opt
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.AudioDecode(ctx, in, opts...)
 }
@@ -829,11 +934,11 @@ func (c *Client) AudioTransform(ctx context.Context, in *pb.AudioTransformReques
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = conn.Close() }()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.AudioTransform(ctx, in, opts...)
 }
@@ -891,7 +996,7 @@ func (c *Client) Forward(ctx context.Context, opts ...grpc.CallOption) (ForwardC
 		}
 	}
 
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		cleanup()
 		return nil, err
@@ -899,7 +1004,7 @@ func (c *Client) Forward(ctx context.Context, opts ...grpc.CallOption) (ForwardC
 	client := pb.NewBackendClient(conn)
 	stream, err := client.Forward(ctx, opts...)
 	if err != nil {
-		_ = conn.Close()
+		release()
 		cleanup()
 		return nil, err
 	}
@@ -907,7 +1012,7 @@ func (c *Client) Forward(ctx context.Context, opts ...grpc.CallOption) (ForwardC
 		Backend_ForwardClient: stream,
 		conn:                  conn,
 		closer: func() {
-			_ = conn.Close()
+			release()
 			cleanup()
 		},
 	}, nil
@@ -1020,7 +1125,7 @@ func (c *Client) AudioTransformStream(ctx context.Context, opts ...grpc.CallOpti
 		}
 	}
 
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		cleanup()
 		return nil, err
@@ -1028,14 +1133,14 @@ func (c *Client) AudioTransformStream(ctx context.Context, opts ...grpc.CallOpti
 	client := pb.NewBackendClient(conn)
 	stream, err := client.AudioTransformStream(ctx, opts...)
 	if err != nil {
-		_ = conn.Close()
+		release()
 		cleanup()
 		return nil, err
 	}
 	return &audioTransformStreamClient{
 		Backend_AudioTransformStreamClient: stream,
 		lifecycle: newStreamCleanup(ctx, func() {
-			_ = conn.Close()
+			release()
 			cleanup()
 		}),
 	}, nil
@@ -1099,7 +1204,7 @@ func (c *Client) AudioTranscriptionLive(ctx context.Context, opts ...grpc.CallOp
 		}
 	}
 
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		cleanup()
 		return nil, err
@@ -1107,14 +1212,14 @@ func (c *Client) AudioTranscriptionLive(ctx context.Context, opts ...grpc.CallOp
 	client := pb.NewBackendClient(conn)
 	stream, err := client.AudioTranscriptionLive(ctx, opts...)
 	if err != nil {
-		_ = conn.Close()
+		release()
 		cleanup()
 		return nil, err
 	}
 	return &audioTranscriptionLiveClient{
 		Backend_AudioTranscriptionLiveClient: stream,
 		closer: func() {
-			_ = conn.Close()
+			release()
 			cleanup()
 		},
 	}, nil
@@ -1163,7 +1268,7 @@ func (c *Client) AudioToAudioStream(ctx context.Context, opts ...grpc.CallOption
 		}
 	}
 
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		cleanup()
 		return nil, err
@@ -1171,14 +1276,14 @@ func (c *Client) AudioToAudioStream(ctx context.Context, opts ...grpc.CallOption
 	client := pb.NewBackendClient(conn)
 	stream, err := client.AudioToAudioStream(ctx, opts...)
 	if err != nil {
-		_ = conn.Close()
+		release()
 		cleanup()
 		return nil, err
 	}
 	return &audioToAudioStreamClient{
 		Backend_AudioToAudioStreamClient: stream,
 		closer: func() {
-			_ = conn.Close()
+			release()
 			cleanup()
 		},
 	}, nil
@@ -1192,11 +1297,11 @@ func (c *Client) StartFineTune(ctx context.Context, in *pb.FineTuneRequest, opts
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.StartFineTune(ctx, in, opts...)
 }
@@ -1209,11 +1314,14 @@ func (c *Client) FineTuneProgress(ctx context.Context, in *pb.FineTuneProgressRe
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer release()
+	// Ends the stream on return; see PredictStream.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	client := pb.NewBackendClient(conn)
 
 	stream, err := client.FineTuneProgress(ctx, in, opts...)
@@ -1252,11 +1360,11 @@ func (c *Client) StopFineTune(ctx context.Context, in *pb.FineTuneStopRequest, o
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.StopFineTune(ctx, in, opts...)
 }
@@ -1269,11 +1377,11 @@ func (c *Client) ListCheckpoints(ctx context.Context, in *pb.ListCheckpointsRequ
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.ListCheckpoints(ctx, in, opts...)
 }
@@ -1286,11 +1394,11 @@ func (c *Client) ExportModel(ctx context.Context, in *pb.ExportModelRequest, opt
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.ExportModel(ctx, in, opts...)
 }
@@ -1303,11 +1411,11 @@ func (c *Client) StartQuantization(ctx context.Context, in *pb.QuantizationReque
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.StartQuantization(ctx, in, opts...)
 }
@@ -1320,11 +1428,14 @@ func (c *Client) QuantizationProgress(ctx context.Context, in *pb.QuantizationPr
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer release()
+	// Ends the stream on return; see PredictStream.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	client := pb.NewBackendClient(conn)
 
 	stream, err := client.QuantizationProgress(ctx, in, opts...)
@@ -1363,11 +1474,11 @@ func (c *Client) StopQuantization(ctx context.Context, in *pb.QuantizationStopRe
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.StopQuantization(ctx, in, opts...)
 }
@@ -1381,11 +1492,11 @@ func (c *Client) Free(ctx context.Context) error {
 	defer c.setBusy(false)
 	defer c.wdMark()()
 
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return err
 	}
-	defer conn.Close()
+	defer release()
 
 	client := pb.NewBackendClient(conn)
 	_, err = client.Free(ctx, &pb.HealthMessage{})
@@ -1400,11 +1511,64 @@ func (c *Client) ModelMetadata(ctx context.Context, in *pb.ModelOptions, opts ..
 	c.setBusy(true)
 	defer c.setBusy(false)
 	defer c.wdMark()()
-	conn, err := c.dial()
+	conn, release, err := c.acquireConn()
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer release()
 	client := pb.NewBackendClient(conn)
 	return client.ModelMetadata(ctx, in, opts...)
+}
+
+// LastDialError returns the error of the most recent attempt of the custom
+// dialer of this client, or nil when that attempt succeeded or there is no custom
+// dialer.
+//
+// It exists because gRPC destroys the difference that its callers need. A failure
+// of the dialer reaches a call as codes.Unavailable with the cause flattened into
+// a message, and codes.Unavailable is also what a backend process that died
+// produces. The two call for opposite actions: the row of a dead backend is
+// reaped, and a transport that could not reach a live backend must never cause
+// that. Recording the error here keeps the error value for the caller.
+//
+// It is the last dial on this client and not the last dial for one call. The
+// callers that build a client for one probe and close it get an exact answer.
+// The one that reads the long-lived client of a model reads it after the call
+// failed, so a concurrent dial can record or clear the value in between. A dial
+// that failed in that window makes a dead backend look unreachable for now, and
+// its row survives one more round. A dial that succeeded clears the value, and
+// a failure of the transport reads as a failure of the backend, which is what
+// happened before the dialer existed. Neither is a new hazard.
+//
+// A dial that has started and not finished reads as ErrDialPending when no failure
+// is recorded. gRPC gives the deadline of a call to the call and not to the
+// dialer, so a call can time out while the dial still runs. Without this state
+// that caller finds no error of the dial and reads a slow transport as a backend
+// that is gone.
+func (c *Client) LastDialError() error {
+	c.dialErrMu.Lock()
+	defer c.dialErrMu.Unlock()
+	if c.lastDialErr == nil && c.dialsPending > 0 {
+		return ErrDialPending
+	}
+	return c.lastDialErr
+}
+
+// startDial notes that a dial began. The matching recordDialErr ends it.
+func (c *Client) startDial() {
+	c.dialErrMu.Lock()
+	c.dialsPending++
+	c.dialErrMu.Unlock()
+}
+
+// recordDialErr stores the outcome of one dial. A success clears the failure
+// before it, so that a client that recovered does not keep reporting an error
+// that describes nothing.
+func (c *Client) recordDialErr(err error) {
+	c.dialErrMu.Lock()
+	if c.dialsPending > 0 {
+		c.dialsPending--
+	}
+	c.lastDialErr = err
+	c.dialErrMu.Unlock()
 }

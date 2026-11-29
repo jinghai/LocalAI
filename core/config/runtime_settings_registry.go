@@ -1,7 +1,9 @@
 package config
 
 import (
+	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/mudler/LocalAI/pkg/model"
@@ -18,8 +20,9 @@ type fieldSpec struct {
 	// jsonNames this spec owns; a single entry except for composite rows
 	// (max_active_backends + its deprecated alias single_backend).
 	jsonNames []string
-	// requiresRestart marks fields whose live change makes
-	// ApplyRuntimeSettings report a restart to the settings endpoint.
+	// requiresRestart is the legacy service-reconfiguration marker consumed
+	// by the settings endpoint as a watchdog restart signal. Server-only
+	// restart notifications must not use this marker.
 	requiresRestart bool
 	// fileAuthoritative: at startup/watch time the persisted value applies
 	// unconditionally - either no env/CLI source exists (branding) or the
@@ -40,6 +43,13 @@ type fieldSpec struct {
 }
 
 type fieldOpt func(*fieldSpec)
+
+// withApply replaces the apply step of a spec, for a setting whose value is
+// checked before it is taken.
+func withApply(f fieldSpec, apply func(o *ApplicationConfig, s *RuntimeSettings) bool) fieldSpec {
+	f.apply = apply
+	return f
+}
 
 func restartRequired() fieldOpt { return func(f *fieldSpec) { f.requiresRestart = true } }
 func fromFileAlways() fieldOpt  { return func(f *fieldSpec) { f.fileAuthoritative = true } }
@@ -93,6 +103,19 @@ func durationField(name string, sel func(*RuntimeSettings) **string, dur func(*A
 		opt(&f)
 	}
 	return f
+}
+
+// loopIntField is a loop limit from 1 to hi; a value outside is refused.
+func loopIntField(name string, hi int, sel func(*RuntimeSettings) **int, get func(*ApplicationConfig) int, set func(*ApplicationConfig, int)) fieldSpec {
+	return withApply(field(name, sel, get, set), func(o *ApplicationConfig, s *RuntimeSettings) bool {
+		v := **sel(s)
+		if v < 1 || v > hi {
+			xlog.Warn("invalid "+name+" in runtime settings", "value", v)
+			return false
+		}
+		set(o, v)
+		return true
+	})
 }
 
 // runtimeSettingsFields is THE per-field description of every runtime
@@ -162,10 +185,18 @@ var runtimeSettingsFields = []fieldSpec{
 			return cur.MaxActiveBackends != base.MaxActiveBackends || cur.SingleBackend != base.SingleBackend
 		},
 	},
+	field("official_libraries",
+		func(s *RuntimeSettings) **bool { return &s.OfficialLibraries },
+		func(o *ApplicationConfig) bool { return o.OfficialLibraries },
+		func(o *ApplicationConfig, v bool) { o.OfficialLibraries = v }),
 	field("auto_upgrade_backends",
 		func(s *RuntimeSettings) **bool { return &s.AutoUpgradeBackends },
 		func(o *ApplicationConfig) bool { return o.AutoUpgradeBackends },
 		func(o *ApplicationConfig, v bool) { o.AutoUpgradeBackends = v }),
+	field("auto_upgrade_addons",
+		func(s *RuntimeSettings) **bool { return &s.AutoUpgradeAddons },
+		func(o *ApplicationConfig) bool { return o.AutoUpgradeAddons },
+		func(o *ApplicationConfig, v bool) { o.AutoUpgradeAddons = v }),
 	field("prefer_development_backends",
 		func(s *RuntimeSettings) **bool { return &s.PreferDevelopmentBackends },
 		func(o *ApplicationConfig) bool { return o.PreferDevelopmentBackends },
@@ -217,6 +248,10 @@ var runtimeSettingsFields = []fieldSpec{
 		func(s *RuntimeSettings) **string { return &s.LRUEvictionRetryInterval },
 		func(o *ApplicationConfig) *time.Duration { return &o.LRUEvictionRetryInterval },
 		"1s"),
+	field("model_swap",
+		func(s *RuntimeSettings) **bool { return &s.ModelSwap },
+		func(o *ApplicationConfig) bool { return !o.DisableModelSwap },
+		func(o *ApplicationConfig, v bool) { o.DisableModelSwap = !v }),
 
 	// Performance.
 	field("threads",
@@ -235,6 +270,18 @@ var runtimeSettingsFields = []fieldSpec{
 				v = 1
 			}
 			o.ArtifactDownloadConcurrency = v
+		}),
+	field("max_concurrent_backend_operations",
+		func(s *RuntimeSettings) **int { return &s.MaxConcurrentBackendOperations },
+		func(o *ApplicationConfig) int { return o.MaxConcurrentBackendOperations },
+		func(o *ApplicationConfig, v int) {
+			o.SetMaxConcurrentBackendOperations(v)
+		}),
+	field("max_concurrent_model_operations",
+		func(s *RuntimeSettings) **int { return &s.MaxConcurrentModelOperations },
+		func(o *ApplicationConfig) int { return o.MaxConcurrentModelOperations },
+		func(o *ApplicationConfig, v int) {
+			o.SetMaxConcurrentModelOperations(v)
 		}),
 	// VRAM budget: the cap string ("80%"/"12GB"/"" = uncapped). The live
 	// side effect (xsysinfo.SetDefaultVRAMBudget) is post-processing in the
@@ -291,19 +338,82 @@ var runtimeSettingsFields = []fieldSpec{
 		func(o *ApplicationConfig) string { return o.CORSAllowOrigins },
 		func(o *ApplicationConfig, v string) { o.CORSAllowOrigins = v }),
 
-	// P2P.
-	field("p2p_token",
-		func(s *RuntimeSettings) **string { return &s.P2PToken },
-		func(o *ApplicationConfig) string { return o.P2PToken },
-		func(o *ApplicationConfig, v string) { o.P2PToken = v }),
-	field("p2p_network_id",
-		func(s *RuntimeSettings) **string { return &s.P2PNetworkID },
-		func(o *ApplicationConfig) string { return o.P2PNetworkID },
-		func(o *ApplicationConfig, v string) { o.P2PNetworkID = v }),
-	field("federated",
-		func(s *RuntimeSettings) **bool { return &s.Federated },
-		func(o *ApplicationConfig) bool { return o.Federated },
-		func(o *ApplicationConfig, v bool) { o.Federated = v }),
+	// The P2P layer. Values are checked by the settings endpoint before they
+	// are stored; a bad value in the file is refused here.
+	withApply(field("p2p_mode",
+		func(s *RuntimeSettings) **string { return &s.P2PMode },
+		func(o *ApplicationConfig) string { return string(o.P2P.EffectiveMode()) },
+		func(o *ApplicationConfig, v string) { o.P2P.Mode = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if err := ValidateP2PMode(*s.P2PMode); err != nil {
+				xlog.Warn("invalid p2p_mode in runtime settings", "error", err)
+				return false
+			}
+			o.P2P.Mode = strings.ToLower(strings.TrimSpace(*s.P2PMode))
+			return true
+		}),
+	field("p2p_public_dht",
+		func(s *RuntimeSettings) **bool { return &s.P2PPublicDHT },
+		func(o *ApplicationConfig) bool { return !o.P2P.DisablePublicDHT },
+		func(o *ApplicationConfig, v bool) { o.P2P.DisablePublicDHT = !v }),
+	withApply(fieldEq("p2p_bootstrap_peers",
+		func(s *RuntimeSettings) **[]string { return &s.P2PBootstrapPeers },
+		func(o *ApplicationConfig) []string { return slices.Clone(o.P2P.BootstrapPeers) },
+		func(o *ApplicationConfig, v []string) { o.P2P.BootstrapPeers = slices.Clone(v) },
+		slices.Equal[[]string]),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if err := ValidateP2PPeerAddrs(*s.P2PBootstrapPeers); err != nil {
+				xlog.Warn("invalid p2p_bootstrap_peers in runtime settings", "error", err)
+				return false
+			}
+			o.P2P.BootstrapPeers = slices.Clone(*s.P2PBootstrapPeers)
+			return true
+		}),
+	withApply(fieldEq("p2p_relays",
+		func(s *RuntimeSettings) **[]P2PRelay { return &s.P2PRelays },
+		func(o *ApplicationConfig) []P2PRelay { return slices.Clone(o.P2P.Relays) },
+		func(o *ApplicationConfig, v []P2PRelay) { o.P2P.Relays = slices.Clone(v) },
+		P2PRelaysEqual),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if err := ValidateP2PRelays(*s.P2PRelays); err != nil {
+				xlog.Warn("invalid p2p_relays in runtime settings", "error", err)
+				return false
+			}
+			o.P2P.Relays = slices.Clone(*s.P2PRelays)
+			return true
+		}),
+	field("p2p_relay_paired",
+		func(s *RuntimeSettings) **bool { return &s.P2PRelayPaired },
+		func(o *ApplicationConfig) bool { return !o.P2P.NoRelayPaired },
+		func(o *ApplicationConfig, v bool) { o.P2P.NoRelayPaired = !v }),
+	withApply(field("p2p_relay_mode",
+		func(s *RuntimeSettings) **string { return &s.P2PRelayMode },
+		func(o *ApplicationConfig) string { return string(o.P2P.EffectiveRelayMode()) },
+		func(o *ApplicationConfig, v string) { o.P2P.RelayMode = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if err := ValidateP2PRelayMode(*s.P2PRelayMode); err != nil {
+				xlog.Warn("invalid p2p_relay_mode in runtime settings", "error", err)
+				return false
+			}
+			o.P2P.RelayMode = strings.ToLower(strings.TrimSpace(*s.P2PRelayMode))
+			return true
+		}),
+	withApply(field("p2p_relay_rate_limit",
+		func(s *RuntimeSettings) **int64 { return &s.P2PRelayRateLimit },
+		func(o *ApplicationConfig) int64 { return o.P2P.RelayRateLimit },
+		func(o *ApplicationConfig, v int64) { o.P2P.RelayRateLimit = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if *s.P2PRelayRateLimit < 0 {
+				xlog.Warn("invalid p2p_relay_rate_limit in runtime settings", "value", *s.P2PRelayRateLimit)
+				return false
+			}
+			o.P2P.RelayRateLimit = *s.P2PRelayRateLimit
+			return true
+		}),
+	field("p2p_mdns",
+		func(s *RuntimeSettings) **bool { return &s.P2PMDNS },
+		func(o *ApplicationConfig) bool { return !o.P2P.DisableMDNS },
+		func(o *ApplicationConfig, v bool) { o.P2P.DisableMDNS = !v }),
 
 	// Galleries. Gallery holds a Mirrors slice, so it is not comparable with
 	// == and slices.Equal does not apply; GalleriesEqual walks the list
@@ -332,6 +442,82 @@ var runtimeSettingsFields = []fieldSpec{
 		func(s *RuntimeSettings) **bool { return &s.VRAMPersistentCache },
 		func(o *ApplicationConfig) bool { return o.VRAMPersistentCache },
 		func(o *ApplicationConfig, v bool) { o.VRAMPersistentCache = v }),
+	// Disk tier of the llama.cpp prompt cache. No restart: the janitor reads
+	// the values at each sweep, a backend gets them at its next start, and
+	// the namespace is decided per request.
+	field("prompt_cache_disk",
+		func(s *RuntimeSettings) **bool { return &s.PromptCacheDisk },
+		func(o *ApplicationConfig) bool { return !o.PromptCache.DiskDisabled },
+		func(o *ApplicationConfig, v bool) { o.PromptCache.DiskDisabled = !v }),
+	withApply(field("prompt_cache_disk_max_size_mib",
+		func(s *RuntimeSettings) **int { return &s.PromptCacheDiskMaxSizeMiB },
+		func(o *ApplicationConfig) int { return o.PromptCache.MaxSizeMiB },
+		func(o *ApplicationConfig, v int) { o.PromptCache.MaxSizeMiB = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if v := *s.PromptCacheDiskMaxSizeMiB; v >= 0 {
+				o.PromptCache.MaxSizeMiB = v
+				return true
+			}
+			xlog.Warn("invalid prompt_cache_disk_max_size_mib in runtime settings", "value", *s.PromptCacheDiskMaxSizeMiB)
+			return false
+		}),
+	withApply(durationField("prompt_cache_disk_ttl",
+		func(s *RuntimeSettings) **string { return &s.PromptCacheDiskTTL },
+		func(o *ApplicationConfig) *time.Duration { return &o.PromptCache.TTL },
+		DefaultPromptCacheTTL.String()),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			d, err := time.ParseDuration(*s.PromptCacheDiskTTL)
+			if err != nil || d <= 0 {
+				xlog.Warn("invalid prompt_cache_disk_ttl in runtime settings", "value", *s.PromptCacheDiskTTL)
+				return false
+			}
+			o.PromptCache.TTL = d
+			return true
+		}),
+	field("prompt_cache_disk_user_quota_mib",
+		func(s *RuntimeSettings) **int { return &s.PromptCacheDiskUserQuotaMiB },
+		func(o *ApplicationConfig) int { return o.PromptCache.UserQuotaMiB },
+		func(o *ApplicationConfig, v int) { o.PromptCache.UserQuotaMiB = v }),
+	withApply(field("prompt_cache_disk_min_tokens",
+		func(s *RuntimeSettings) **int { return &s.PromptCacheDiskMinTokens },
+		func(o *ApplicationConfig) int { return o.PromptCache.MinTokens },
+		func(o *ApplicationConfig, v int) { o.PromptCache.MinTokens = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if v := *s.PromptCacheDiskMinTokens; v > 0 {
+				o.PromptCache.MinTokens = v
+				return true
+			}
+			xlog.Warn("invalid prompt_cache_disk_min_tokens in runtime settings", "value", *s.PromptCacheDiskMinTokens)
+			return false
+		}),
+	field("prompt_cache_disk_shared",
+		func(s *RuntimeSettings) **bool { return &s.PromptCacheDiskShared },
+		func(o *ApplicationConfig) bool { return o.PromptCache.Shared },
+		func(o *ApplicationConfig, v bool) { o.PromptCache.Shared = v }),
+	withApply(field("prompt_cache_disk_low_free_mib",
+		func(s *RuntimeSettings) **int { return &s.PromptCacheDiskLowFreeMiB },
+		func(o *ApplicationConfig) int { return o.PromptCache.LowFreeMiB },
+		func(o *ApplicationConfig, v int) { o.PromptCache.LowFreeMiB = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if v := *s.PromptCacheDiskLowFreeMiB; v >= 0 {
+				o.PromptCache.LowFreeMiB = v
+				return true
+			}
+			xlog.Warn("invalid prompt_cache_disk_low_free_mib in runtime settings", "value", *s.PromptCacheDiskLowFreeMiB)
+			return false
+		}),
+	withApply(field("prompt_cache_disk_critical_free_mib",
+		func(s *RuntimeSettings) **int { return &s.PromptCacheDiskCriticalFreeMiB },
+		func(o *ApplicationConfig) int { return o.PromptCache.CriticalFreeMiB },
+		func(o *ApplicationConfig, v int) { o.PromptCache.CriticalFreeMiB = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if v := *s.PromptCacheDiskCriticalFreeMiB; v >= 0 {
+				o.PromptCache.CriticalFreeMiB = v
+				return true
+			}
+			xlog.Warn("invalid prompt_cache_disk_critical_free_mib in runtime settings", "value", *s.PromptCacheDiskCriticalFreeMiB)
+			return false
+		}),
 
 	// API keys: echoed for the UI, but the apply loops never touch them.
 	// The settings endpoint and the file watcher own the env+runtime merge
@@ -345,11 +531,6 @@ var runtimeSettingsFields = []fieldSpec{
 		},
 		isSet: func(s *RuntimeSettings) bool { return s.ApiKeys != nil },
 	},
-
-	field("agent_job_retention_days",
-		func(s *RuntimeSettings) **int { return &s.AgentJobRetentionDays },
-		func(o *ApplicationConfig) int { return o.AgentJobRetentionDays },
-		func(o *ApplicationConfig, v int) { o.AgentJobRetentionDays = v }),
 
 	// Open Responses TTL: "0" or "" mean "no expiration" on the wire.
 	{
@@ -382,55 +563,53 @@ var runtimeSettingsFields = []fieldSpec{
 	},
 
 	// Agent Pool.
-	field("agent_pool_enabled",
-		func(s *RuntimeSettings) **bool { return &s.AgentPoolEnabled },
-		func(o *ApplicationConfig) bool { return o.AgentPool.Enabled },
-		func(o *ApplicationConfig, v bool) { o.AgentPool.Enabled = v },
+	field("collections_enabled",
+		func(s *RuntimeSettings) **bool { return &s.CollectionsEnabled },
+		func(o *ApplicationConfig) bool { return o.Collections.Enabled },
+		func(o *ApplicationConfig, v bool) { o.Collections.Enabled = v },
 		restartRequired()),
-	field("agent_pool_default_model",
-		func(s *RuntimeSettings) **string { return &s.AgentPoolDefaultModel },
-		func(o *ApplicationConfig) string { return o.AgentPool.DefaultModel },
-		func(o *ApplicationConfig, v string) { o.AgentPool.DefaultModel = v },
+	field("collections_default_model",
+		func(s *RuntimeSettings) **string { return &s.CollectionsDefaultModel },
+		func(o *ApplicationConfig) string { return o.Collections.DefaultModel },
+		func(o *ApplicationConfig, v string) { o.Collections.DefaultModel = v },
 		restartRequired()),
-	field("agent_pool_embedding_model",
-		func(s *RuntimeSettings) **string { return &s.AgentPoolEmbeddingModel },
-		func(o *ApplicationConfig) string { return o.AgentPool.EmbeddingModel },
-		func(o *ApplicationConfig, v string) { o.AgentPool.EmbeddingModel = v },
+	field("chats_vision_model",
+		func(s *RuntimeSettings) **string { return &s.ChatsVisionModel },
+		func(o *ApplicationConfig) string { return o.ChatsVisionModel },
+		func(o *ApplicationConfig, v string) { o.ChatsVisionModel = v }),
+	field("chats_transcription_model",
+		func(s *RuntimeSettings) **string { return &s.ChatsTranscriptionModel },
+		func(o *ApplicationConfig) string { return o.ChatsTranscriptionModel },
+		func(o *ApplicationConfig, v string) { o.ChatsTranscriptionModel = v }),
+	field("collections_embedding_model",
+		func(s *RuntimeSettings) **string { return &s.CollectionsEmbeddingModel },
+		func(o *ApplicationConfig) string { return o.Collections.EmbeddingModel },
+		func(o *ApplicationConfig, v string) { o.Collections.EmbeddingModel = v },
 		restartRequired()),
-	field("agent_pool_max_chunking_size",
-		func(s *RuntimeSettings) **int { return &s.AgentPoolMaxChunkingSize },
-		func(o *ApplicationConfig) int { return o.AgentPool.MaxChunkingSize },
-		func(o *ApplicationConfig, v int) { o.AgentPool.MaxChunkingSize = v },
+	field("collections_max_chunking_size",
+		func(s *RuntimeSettings) **int { return &s.CollectionsMaxChunkingSize },
+		func(o *ApplicationConfig) int { return o.Collections.MaxChunkingSize },
+		func(o *ApplicationConfig, v int) { o.Collections.MaxChunkingSize = v },
 		restartRequired()),
-	field("agent_pool_chunk_overlap",
-		func(s *RuntimeSettings) **int { return &s.AgentPoolChunkOverlap },
-		func(o *ApplicationConfig) int { return o.AgentPool.ChunkOverlap },
-		func(o *ApplicationConfig, v int) { o.AgentPool.ChunkOverlap = v },
+	field("collections_chunk_overlap",
+		func(s *RuntimeSettings) **int { return &s.CollectionsChunkOverlap },
+		func(o *ApplicationConfig) int { return o.Collections.ChunkOverlap },
+		func(o *ApplicationConfig, v int) { o.Collections.ChunkOverlap = v },
 		restartRequired()),
-	field("agent_pool_enable_logs",
-		func(s *RuntimeSettings) **bool { return &s.AgentPoolEnableLogs },
-		func(o *ApplicationConfig) bool { return o.AgentPool.EnableLogs },
-		func(o *ApplicationConfig, v bool) { o.AgentPool.EnableLogs = v },
+	field("collections_db_path",
+		func(s *RuntimeSettings) **string { return &s.CollectionsDBPath },
+		func(o *ApplicationConfig) string { return o.Collections.CollectionDBPath },
+		func(o *ApplicationConfig, v string) { o.Collections.CollectionDBPath = v },
 		restartRequired()),
-	field("agent_pool_collection_db_path",
-		func(s *RuntimeSettings) **string { return &s.AgentPoolCollectionDBPath },
-		func(o *ApplicationConfig) string { return o.AgentPool.CollectionDBPath },
-		func(o *ApplicationConfig, v string) { o.AgentPool.CollectionDBPath = v },
+	field("collections_vector_engine",
+		func(s *RuntimeSettings) **string { return &s.CollectionsVectorEngine },
+		func(o *ApplicationConfig) string { return o.Collections.VectorEngine },
+		func(o *ApplicationConfig, v string) { o.Collections.VectorEngine = v },
 		restartRequired()),
-	field("agent_pool_vector_engine",
-		func(s *RuntimeSettings) **string { return &s.AgentPoolVectorEngine },
-		func(o *ApplicationConfig) string { return o.AgentPool.VectorEngine },
-		func(o *ApplicationConfig, v string) { o.AgentPool.VectorEngine = v },
-		restartRequired()),
-	field("agent_pool_database_url",
-		func(s *RuntimeSettings) **string { return &s.AgentPoolDatabaseURL },
-		func(o *ApplicationConfig) string { return o.AgentPool.DatabaseURL },
-		func(o *ApplicationConfig, v string) { o.AgentPool.DatabaseURL = v },
-		restartRequired()),
-	field("agent_pool_agent_hub_url",
-		func(s *RuntimeSettings) **string { return &s.AgentPoolAgentHubURL },
-		func(o *ApplicationConfig) string { return o.AgentPool.AgentHubURL },
-		func(o *ApplicationConfig, v string) { o.AgentPool.AgentHubURL = v },
+	field("collections_database_url",
+		func(s *RuntimeSettings) **string { return &s.CollectionsDatabaseURL },
+		func(o *ApplicationConfig) string { return o.Collections.DatabaseURL },
+		func(o *ApplicationConfig, v string) { o.Collections.DatabaseURL = v },
 		restartRequired()),
 
 	// Distributed disk-headroom admission check: stored as the negation for UI
@@ -443,11 +622,506 @@ var runtimeSettingsFields = []fieldSpec{
 		func(o *ApplicationConfig) bool { return !o.Distributed.DiskHeadroomDisabled },
 		func(o *ApplicationConfig, v bool) { o.Distributed.DiskHeadroomDisabled = !v }),
 
-	// LocalAI Assistant: stored as the negation for UI clarity.
-	field("localai_assistant_enabled",
-		func(s *RuntimeSettings) **bool { return &s.LocalAIAssistantEnabled },
-		func(o *ApplicationConfig) bool { return !o.DisableLocalAIAssistant },
-		func(o *ApplicationConfig, v bool) { o.DisableLocalAIAssistant = !v }),
+	// MCP connectors: private network addresses are refused unless this is on.
+	// Read at each connection, so no restart.
+	field("mcp_connectors_allow_private",
+		func(s *RuntimeSettings) **bool { return &s.MCPConnectorsAllowPrivate },
+		func(o *ApplicationConfig) bool { return o.MCPConnectorsAllowPrivate },
+		func(o *ApplicationConfig, v bool) { o.MCPConnectorsAllowPrivate = v }),
+
+	// The built-in web tools of the chats: read at each turn, so no restart.
+	// The two switches are stored as the negation, so both tools are on by
+	// default.
+	field("chats_web_search",
+		func(s *RuntimeSettings) **bool { return &s.ChatsWebSearch },
+		func(o *ApplicationConfig) bool { return !o.DisableChatsWebSearch },
+		func(o *ApplicationConfig, v bool) { o.DisableChatsWebSearch = !v }),
+	field("chats_web_fetch",
+		func(s *RuntimeSettings) **bool { return &s.ChatsWebFetch },
+		func(o *ApplicationConfig) bool { return !o.DisableChatsWebFetch },
+		func(o *ApplicationConfig, v bool) { o.DisableChatsWebFetch = !v }),
+	// The two built-in groups of LocalAI tools of the chats: read at each
+	// turn, so no restart. Stored as the negation, so both are on by default.
+	field("chats_localai_client",
+		func(s *RuntimeSettings) **bool { return &s.ChatsLocalAIClient },
+		func(o *ApplicationConfig) bool { return !o.DisableChatsLocalAIClient },
+		func(o *ApplicationConfig, v bool) { o.DisableChatsLocalAIClient = !v }),
+	field("chats_localai_admin",
+		func(s *RuntimeSettings) **bool { return &s.ChatsLocalAIAdmin },
+		func(o *ApplicationConfig) bool { return !o.DisableChatsLocalAIAdmin },
+		func(o *ApplicationConfig, v bool) { o.DisableChatsLocalAIAdmin = !v }),
+	// Load the large LocalAI tool groups on demand: read at each turn, so no
+	// restart. Empty is auto.
+	withApply(field("chats_tool_search",
+		func(s *RuntimeSettings) **string { return &s.ChatsToolSearch },
+		func(o *ApplicationConfig) string { return o.EffectiveChatsToolSearch() },
+		func(o *ApplicationConfig, v string) { o.ChatsToolSearch = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			v := strings.ToLower(strings.TrimSpace(*s.ChatsToolSearch))
+			if !ValidToolSearch(v) {
+				xlog.Warn("invalid chats_tool_search in runtime settings", "value", v)
+				return false
+			}
+			o.ChatsToolSearch = v
+			return true
+		}),
+	// Incognito conversations: read at each request, so no restart.
+	withApply(field("incognito",
+		func(s *RuntimeSettings) **string { return &s.Incognito },
+		func(o *ApplicationConfig) string { return string(o.IncognitoPolicy()) },
+		func(o *ApplicationConfig, v string) { o.Incognito = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			v := strings.ToLower(strings.TrimSpace(*s.Incognito))
+			if !ValidIncognito(v) {
+				xlog.Warn("invalid incognito in runtime settings", "value", v)
+				return false
+			}
+			o.Incognito = v
+			return true
+		}),
+	withApply(field("incognito_max_level",
+		func(s *RuntimeSettings) **string { return &s.IncognitoMaxLevel },
+		func(o *ApplicationConfig) string { return o.IncognitoMaxLevel().String() },
+		func(o *ApplicationConfig, v string) { o.IncognitoMaxLevelName = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			v := strings.ToLower(strings.TrimSpace(*s.IncognitoMaxLevel))
+			if !ValidIncognitoMaxLevel(v) {
+				xlog.Warn("invalid incognito_max_level in runtime settings", "value", v)
+				return false
+			}
+			o.IncognitoMaxLevelName = v
+			return true
+		}),
+	// The saved agents as sub-agents of a chat: read at each turn, so no
+	// restart. Stored as the negation, so it is on by default.
+	field("chats_saved_agents",
+		func(s *RuntimeSettings) **bool { return &s.ChatsSavedAgents },
+		func(o *ApplicationConfig) bool { return !o.DisableChatsSavedAgents },
+		func(o *ApplicationConfig, v bool) { o.DisableChatsSavedAgents = !v }),
+	// The work folder of each chat for its scripts, logs and drafts: read at
+	// each turn, so no restart. Stored as the negation, so it is on by default.
+	field("chats_work_folder",
+		func(s *RuntimeSettings) **bool { return &s.ChatsWorkFolder },
+		func(o *ApplicationConfig) bool { return !o.DisableChatsWorkFolder },
+		func(o *ApplicationConfig, v bool) { o.DisableChatsWorkFolder = !v }),
+	// Plugins in the Claude Code plugin format: read by the Plugins service
+	// at each request, so no restart.
+	field("plugins_user_installs",
+		func(s *RuntimeSettings) **bool { return &s.PluginsUserInstalls },
+		func(o *ApplicationConfig) bool { return !o.Plugins.DisableUserInstalls },
+		func(o *ApplicationConfig, v bool) { o.Plugins.DisableUserInstalls = !v }),
+	withApply(fieldEq("plugins_model_tiers",
+		func(s *RuntimeSettings) **map[string]string { return &s.PluginsModelTiers },
+		func(o *ApplicationConfig) map[string]string { return o.PluginModelTiers() },
+		func(o *ApplicationConfig, v map[string]string) { o.Plugins.ModelTiers = maps.Clone(v) },
+		func(a, b map[string]string) bool { return maps.Equal(a, b) }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			for k, v := range *s.PluginsModelTiers {
+				if !slices.Contains(PluginModelTierNames, k) || strings.TrimSpace(v) == "" {
+					xlog.Warn("invalid plugins_model_tiers in runtime settings", "tier", k)
+					return false
+				}
+			}
+			o.Plugins.ModelTiers = maps.Clone(*s.PluginsModelTiers)
+			return true
+		}),
+	withApply(field("plugins_hook_timeout_seconds",
+		func(s *RuntimeSettings) **int { return &s.PluginsHookTimeoutSeconds },
+		func(o *ApplicationConfig) int { return o.EffectivePluginHookTimeoutSeconds() },
+		func(o *ApplicationConfig, v int) { o.Plugins.HookTimeoutSeconds = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if v := *s.PluginsHookTimeoutSeconds; v < 1 || v > MaxPluginHookTimeoutSeconds {
+				xlog.Warn("invalid plugins_hook_timeout_seconds in runtime settings", "value", v)
+				return false
+			}
+			o.Plugins.HookTimeoutSeconds = *s.PluginsHookTimeoutSeconds
+			return true
+		}),
+	withApply(field("plugins_max_bytes",
+		func(s *RuntimeSettings) **int64 { return &s.PluginsMaxBytes },
+		func(o *ApplicationConfig) int64 { return o.EffectivePluginMaxBytes() },
+		func(o *ApplicationConfig, v int64) { o.Plugins.MaxBytes = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if v := *s.PluginsMaxBytes; v < MinPluginMaxBytes || v > MaxPluginMaxBytes {
+				xlog.Warn("invalid plugins_max_bytes in runtime settings", "value", v)
+				return false
+			}
+			o.Plugins.MaxBytes = *s.PluginsMaxBytes
+			return true
+		}),
+	// The text index of the documents in the chats' files: read at each pass
+	// of the indexer, so no restart. The switch is stored as the negation, so
+	// it is on by default; the snapshot of the cap is the cap that applies.
+	field("chats_index_files",
+		func(s *RuntimeSettings) **bool { return &s.ChatsIndexFiles },
+		func(o *ApplicationConfig) bool { return !o.DisableChatsIndexFiles },
+		func(o *ApplicationConfig, v bool) { o.DisableChatsIndexFiles = !v }),
+	withApply(field("chats_index_max_text_bytes",
+		func(s *RuntimeSettings) **int { return &s.ChatsIndexMaxTextBytes },
+		func(o *ApplicationConfig) int { return o.EffectiveChatsIndexMaxTextBytes() },
+		func(o *ApplicationConfig, v int) { o.ChatsIndexMaxTextBytes = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if v := *s.ChatsIndexMaxTextBytes; v < MinChatsIndexMaxTextBytes || v > MaxChatsIndexMaxTextBytes {
+				xlog.Warn("invalid chats_index_max_text_bytes in runtime settings", "value", v)
+				return false
+			}
+			o.ChatsIndexMaxTextBytes = *s.ChatsIndexMaxTextBytes
+			return true
+		}),
+	withApply(field("chats_extract_max_bytes",
+		func(s *RuntimeSettings) **int64 { return &s.ChatsExtractMaxBytes },
+		func(o *ApplicationConfig) int64 { return o.EffectiveChatsExtractMaxBytes() },
+		func(o *ApplicationConfig, v int64) { o.ChatsExtractMaxBytes = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if v := *s.ChatsExtractMaxBytes; v < MinChatsExtractMaxBytes || v > MaxChatsExtractMaxBytes {
+				xlog.Warn("invalid chats_extract_max_bytes in runtime settings", "value", v)
+				return false
+			}
+			o.ChatsExtractMaxBytes = *s.ChatsExtractMaxBytes
+			return true
+		}),
+	withApply(field("chats_extract_max_entries",
+		func(s *RuntimeSettings) **int { return &s.ChatsExtractMaxEntries },
+		func(o *ApplicationConfig) int { return o.EffectiveChatsExtractMaxEntries() },
+		func(o *ApplicationConfig, v int) { o.ChatsExtractMaxEntries = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if v := *s.ChatsExtractMaxEntries; v < MinChatsExtractMaxEntries || v > MaxChatsExtractMaxEntries {
+				xlog.Warn("invalid chats_extract_max_entries in runtime settings", "value", v)
+				return false
+			}
+			o.ChatsExtractMaxEntries = *s.ChatsExtractMaxEntries
+			return true
+		}),
+	field("chats_extract_7z_rar",
+		func(s *RuntimeSettings) **bool { return &s.ChatsExtractSevenZipRar },
+		func(o *ApplicationConfig) bool { return o.ChatsExtractSevenZipRar },
+		func(o *ApplicationConfig, v bool) { o.ChatsExtractSevenZipRar = v }),
+	field("chats_web_searxng_url",
+		func(s *RuntimeSettings) **string { return &s.ChatsWebSearXNGURL },
+		func(o *ApplicationConfig) string { return o.ChatsWebSearXNGURL },
+		func(o *ApplicationConfig, v string) { o.ChatsWebSearXNGURL = strings.TrimSpace(v) }),
+	withApply(field("chats_web_search_providers",
+		func(s *RuntimeSettings) **string { return &s.ChatsWebSearchProviders },
+		func(o *ApplicationConfig) string { return o.ChatsWebSearchProviders },
+		func(o *ApplicationConfig, v string) { o.ChatsWebSearchProviders = strings.TrimSpace(v) }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			v := strings.TrimSpace(*s.ChatsWebSearchProviders)
+			if _, err := ParseSearchProviders(v, true); err != nil {
+				xlog.Warn("invalid chats_web_search_providers in runtime settings", "value", v, "error", err)
+				return false
+			}
+			o.ChatsWebSearchProviders = v
+			return true
+		}),
+	field("chats_web_allow_private",
+		func(s *RuntimeSettings) **bool { return &s.ChatsWebAllowPrivate },
+		func(o *ApplicationConfig) bool { return o.ChatsWebAllowPrivate },
+		func(o *ApplicationConfig, v bool) { o.ChatsWebAllowPrivate = v }),
+	withApply(field("chats_web_ports",
+		func(s *RuntimeSettings) **string { return &s.ChatsWebPorts },
+		func(o *ApplicationConfig) string { return o.ChatsWebPorts },
+		func(o *ApplicationConfig, v string) { o.ChatsWebPorts = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			v := strings.TrimSpace(*s.ChatsWebPorts)
+			if _, err := ParsePorts(v); err != nil {
+				xlog.Warn("invalid chats_web_ports in runtime settings", "value", v, "error", err)
+				return false
+			}
+			o.ChatsWebPorts = v
+			return true
+		}),
+
+	// The network of the Sandbox commands: read at each check, so no
+	// restart. The lists and the presets are checked by the settings
+	// endpoint; a bad value in the file is logged and the safe default kept.
+	withApply(field("chats_egress_ceiling",
+		func(s *RuntimeSettings) **string { return &s.ChatsEgressCeiling },
+		func(o *ApplicationConfig) string { return o.ChatsEgressCeiling },
+		func(o *ApplicationConfig, v string) { o.ChatsEgressCeiling = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			v := strings.TrimSpace(*s.ChatsEgressCeiling)
+			if !ValidEgressPreset(v) {
+				xlog.Warn("invalid chats_egress_ceiling in runtime settings", "value", v)
+				return false
+			}
+			o.ChatsEgressCeiling = v
+			return true
+		}),
+	withApply(field("chats_egress_default",
+		func(s *RuntimeSettings) **string { return &s.ChatsEgressDefault },
+		func(o *ApplicationConfig) string { return o.ChatsEgressDefault },
+		func(o *ApplicationConfig, v string) { o.ChatsEgressDefault = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			v := strings.TrimSpace(*s.ChatsEgressDefault)
+			if !ValidEgressPreset(v) {
+				xlog.Warn("invalid chats_egress_default in runtime settings", "value", v)
+				return false
+			}
+			o.ChatsEgressDefault = v
+			return true
+		}),
+	field("chats_egress_allow_private",
+		func(s *RuntimeSettings) **bool { return &s.ChatsEgressAllowPrivate },
+		func(o *ApplicationConfig) bool { return o.ChatsEgressAllowPrivate },
+		func(o *ApplicationConfig, v bool) { o.ChatsEgressAllowPrivate = v }),
+	field("client_jobs_allow_all_tools",
+		func(s *RuntimeSettings) **bool { return &s.ClientJobsAllowAllTools },
+		func(o *ApplicationConfig) bool { return o.ClientJobsAllowAllTools },
+		func(o *ApplicationConfig, v bool) { o.ClientJobsAllowAllTools = v }),
+	withApply(field("chats_egress_ports",
+		func(s *RuntimeSettings) **string { return &s.ChatsEgressPorts },
+		func(o *ApplicationConfig) string { return o.ChatsEgressPorts },
+		func(o *ApplicationConfig, v string) { o.ChatsEgressPorts = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			v := strings.TrimSpace(*s.ChatsEgressPorts)
+			if _, err := ParseEgressPorts(v); err != nil {
+				xlog.Warn("invalid chats_egress_ports in runtime settings", "value", v, "error", err)
+				return false
+			}
+			o.ChatsEgressPorts = v
+			return true
+		}),
+	withApply(field("chats_egress_extra_registries",
+		func(s *RuntimeSettings) **string { return &s.ChatsEgressExtraRegistries },
+		func(o *ApplicationConfig) string { return o.ChatsEgressExtraRegistries },
+		func(o *ApplicationConfig, v string) { o.ChatsEgressExtraRegistries = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			v := strings.TrimSpace(*s.ChatsEgressExtraRegistries)
+			if _, err := ParseEgressHosts(v); err != nil {
+				xlog.Warn("invalid chats_egress_extra_registries in runtime settings", "value", v, "error", err)
+				return false
+			}
+			o.ChatsEgressExtraRegistries = v
+			return true
+		}),
+	withApply(field("chats_egress_allowed_hosts",
+		func(s *RuntimeSettings) **string { return &s.ChatsEgressAllowedHosts },
+		func(o *ApplicationConfig) string { return o.ChatsEgressAllowedHosts },
+		func(o *ApplicationConfig, v string) { o.ChatsEgressAllowedHosts = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			v := strings.TrimSpace(*s.ChatsEgressAllowedHosts)
+			// The shape is checked here; the settings endpoint also checks
+			// IP literals against the private switch of the same request.
+			if _, err := ParseEgressAllowedHosts(v, true); err != nil {
+				xlog.Warn("invalid chats_egress_allowed_hosts in runtime settings", "value", v, "error", err)
+				return false
+			}
+			o.ChatsEgressAllowedHosts = v
+			return true
+		}),
+	// The snapshot is the retention that applies, so a page that saves every
+	// setting back sends 30 while the setting is unset, not an invalid 0.
+	withApply(field("chats_egress_audit_days",
+		func(s *RuntimeSettings) **int { return &s.ChatsEgressAuditDays },
+		func(o *ApplicationConfig) int { return o.EffectiveChatsEgressAuditDays() },
+		func(o *ApplicationConfig, v int) { o.setChatsEgressAuditDays(v) }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if v := *s.ChatsEgressAuditDays; v < 1 || v > 365 {
+				xlog.Warn("invalid chats_egress_audit_days in runtime settings", "value", v)
+				return false
+			}
+			o.setChatsEgressAuditDays(*s.ChatsEgressAuditDays)
+			return true
+		}),
+
+	// The cap on add-on tools one chat is offered: read at each discovery, so
+	// no restart. The snapshot is the limit that applies, so the page shows 64
+	// while the setting is unset.
+	withApply(field("chats_addon_tool_limit",
+		func(s *RuntimeSettings) **int { return &s.ChatsAddonToolLimit },
+		func(o *ApplicationConfig) int { return o.EffectiveChatsAddonToolLimit() },
+		func(o *ApplicationConfig, v int) { o.setChatsAddonToolLimit(v) }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if v := *s.ChatsAddonToolLimit; v < MinChatsAddonToolLimit || v > MaxChatsAddonToolLimit {
+				xlog.Warn("invalid chats_addon_tool_limit in runtime settings", "value", v)
+				return false
+			}
+			o.setChatsAddonToolLimit(*s.ChatsAddonToolLimit)
+			return true
+		}),
+
+	// The step limit of a chat turn: read when a turn starts, so no restart.
+	// The snapshot is the limit that applies, so the page shows 40 while the
+	// setting is unset.
+	withApply(field("chats_max_iterations",
+		func(s *RuntimeSettings) **int { return &s.ChatsMaxIterations },
+		func(o *ApplicationConfig) int { return o.EffectiveChatsMaxIterations() },
+		func(o *ApplicationConfig, v int) { o.ChatsMaxIterations = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if v := *s.ChatsMaxIterations; v < 1 || v > MaxChatsMaxIterations {
+				xlog.Warn("invalid chats_max_iterations in runtime settings", "value", v)
+				return false
+			}
+			o.ChatsMaxIterations = *s.ChatsMaxIterations
+			return true
+		}),
+
+	// The limits of a chat's goal: read when a turn ends, so no restart. The
+	// snapshot is the limit that applies.
+	withApply(field("chats_goal_max_turns",
+		func(s *RuntimeSettings) **int { return &s.ChatsGoalMaxTurns },
+		func(o *ApplicationConfig) int { return o.EffectiveChatsGoalMaxTurns() },
+		func(o *ApplicationConfig, v int) { o.ChatsGoalMaxTurns = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if v := *s.ChatsGoalMaxTurns; v < 1 || v > MaxChatsGoalMaxTurns {
+				xlog.Warn("invalid chats_goal_max_turns in runtime settings", "value", v)
+				return false
+			}
+			o.ChatsGoalMaxTurns = *s.ChatsGoalMaxTurns
+			return true
+		}),
+	withApply(field("chats_goal_max_steps",
+		func(s *RuntimeSettings) **int { return &s.ChatsGoalMaxSteps },
+		func(o *ApplicationConfig) int { return o.EffectiveChatsGoalMaxSteps() },
+		func(o *ApplicationConfig, v int) { o.ChatsGoalMaxSteps = v }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			if v := *s.ChatsGoalMaxSteps; v < 1 || v > MaxChatsGoalMaxSteps {
+				xlog.Warn("invalid chats_goal_max_steps in runtime settings", "value", v)
+				return false
+			}
+			o.ChatsGoalMaxSteps = *s.ChatsGoalMaxSteps
+			return true
+		}),
+	// The loops of the chats: read at each use, so no restart. The snapshot
+	// is the value that applies.
+	withApply(fieldEq("chats_loop_min_interval",
+		func(s *RuntimeSettings) **string { return &s.ChatsLoopMinInterval },
+		func(o *ApplicationConfig) string { return o.EffectiveChatsLoopMinInterval().String() },
+		func(o *ApplicationConfig, v string) {
+			if d, err := time.ParseDuration(v); err == nil {
+				o.chatsLimitsMu.Lock()
+				o.ChatsLoopMinInterval = d
+				o.chatsLimitsMu.Unlock()
+			}
+		},
+		func(a, b string) bool { return a == b }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			d, err := time.ParseDuration(strings.TrimSpace(*s.ChatsLoopMinInterval))
+			if err != nil || d < MinChatsLoopInterval || d > MaxChatsLoopInterval {
+				xlog.Warn("invalid chats_loop_min_interval in runtime settings", "value", *s.ChatsLoopMinInterval)
+				return false
+			}
+			o.chatsLimitsMu.Lock()
+			o.ChatsLoopMinInterval = d
+			o.chatsLimitsMu.Unlock()
+			return true
+		}),
+	loopIntField("chats_loop_max_runs", MaxChatsLoopMaxRuns,
+		func(s *RuntimeSettings) **int { return &s.ChatsLoopMaxRuns },
+		(*ApplicationConfig).EffectiveChatsLoopMaxRuns,
+		func(o *ApplicationConfig, v int) {
+			o.chatsLimitsMu.Lock()
+			o.ChatsLoopMaxRuns = v
+			o.chatsLimitsMu.Unlock()
+		}),
+	loopIntField("chats_loop_max_per_chat", MaxChatsLoopMaxPerChat,
+		func(s *RuntimeSettings) **int { return &s.ChatsLoopMaxPerChat },
+		(*ApplicationConfig).EffectiveChatsLoopMaxPerChat,
+		func(o *ApplicationConfig, v int) {
+			o.chatsLimitsMu.Lock()
+			o.ChatsLoopMaxPerChat = v
+			o.chatsLimitsMu.Unlock()
+		}),
+	loopIntField("chats_loop_max_per_user", MaxChatsLoopMaxPerUser,
+		func(s *RuntimeSettings) **int { return &s.ChatsLoopMaxPerUser },
+		(*ApplicationConfig).EffectiveChatsLoopMaxPerUser,
+		func(o *ApplicationConfig, v int) {
+			o.chatsLimitsMu.Lock()
+			o.ChatsLoopMaxPerUser = v
+			o.chatsLimitsMu.Unlock()
+		}),
+	loopIntField("chats_loop_daily_runs", MaxChatsLoopDailyRuns,
+		func(s *RuntimeSettings) **int { return &s.ChatsLoopDailyRuns },
+		(*ApplicationConfig).EffectiveChatsLoopDailyRuns,
+		func(o *ApplicationConfig, v int) {
+			o.chatsLimitsMu.Lock()
+			o.ChatsLoopDailyRuns = v
+			o.chatsLimitsMu.Unlock()
+		}),
+	loopIntField("chats_loop_daily_script_checks", MaxChatsLoopDailyScriptChecks,
+		func(s *RuntimeSettings) **int { return &s.ChatsLoopDailyScriptChecks },
+		(*ApplicationConfig).EffectiveChatsLoopDailyScriptChecks,
+		func(o *ApplicationConfig, v int) {
+			o.chatsLimitsMu.Lock()
+			o.ChatsLoopDailyScriptChecks = v
+			o.chatsLimitsMu.Unlock()
+		}),
+
+	// The triggers of the chats: read at each use, so no restart.
+	withApply(fieldEq("chats_trigger_run_limit",
+		func(s *RuntimeSettings) **string { return &s.ChatsTriggerRunLimit },
+		func(o *ApplicationConfig) string { return o.EffectiveChatsTriggerRunLimit().String() },
+		func(o *ApplicationConfig, v string) {
+			if d, err := time.ParseDuration(v); err == nil {
+				o.chatsLimitsMu.Lock()
+				o.ChatsTriggerRunLimit = d
+				o.chatsLimitsMu.Unlock()
+			}
+		},
+		func(a, b string) bool { return a == b }),
+		func(o *ApplicationConfig, s *RuntimeSettings) bool {
+			d, err := time.ParseDuration(strings.TrimSpace(*s.ChatsTriggerRunLimit))
+			if err != nil || d < MinChatsTriggerRunLimit || d > MaxChatsTriggerRunLimit {
+				xlog.Warn("invalid chats_trigger_run_limit in runtime settings", "value", *s.ChatsTriggerRunLimit)
+				return false
+			}
+			o.chatsLimitsMu.Lock()
+			o.ChatsTriggerRunLimit = d
+			o.chatsLimitsMu.Unlock()
+			return true
+		}),
+	loopIntField("chats_trigger_max_per_user", MaxChatsTriggerMaxPerUser,
+		func(s *RuntimeSettings) **int { return &s.ChatsTriggerMaxPerUser },
+		(*ApplicationConfig).EffectiveChatsTriggerMaxPerUser,
+		func(o *ApplicationConfig, v int) {
+			o.chatsLimitsMu.Lock()
+			o.ChatsTriggerMaxPerUser = v
+			o.chatsLimitsMu.Unlock()
+		}),
+	loopIntField("chats_trigger_max_daily_cap", MaxChatsTriggerMaxDailyCap,
+		func(s *RuntimeSettings) **int { return &s.ChatsTriggerMaxDailyCap },
+		(*ApplicationConfig).EffectiveChatsTriggerMaxDailyCap,
+		func(o *ApplicationConfig, v int) {
+			o.chatsLimitsMu.Lock()
+			o.ChatsTriggerMaxDailyCap = v
+			o.chatsLimitsMu.Unlock()
+		}),
+
+	// Offers from the assistant: stored as the negation for UI clarity. Read
+	// at each turn, so no restart.
+	field("chats_suggestions",
+		func(s *RuntimeSettings) **bool { return &s.ChatsSuggestions },
+		func(o *ApplicationConfig) bool { return !o.DisableChatSuggestions },
+		func(o *ApplicationConfig, v bool) { o.DisableChatSuggestions = !v }),
+
+	// Pages of shared folders: stored as the negation, like the assistant.
+	field("shared_pages_enabled",
+		func(s *RuntimeSettings) **bool { return &s.SharedPagesEnabled },
+		func(o *ApplicationConfig) bool { return !o.DisableSharedPages },
+		func(o *ApplicationConfig, v bool) { o.DisableSharedPages = !v }),
+
+	// Pages that people share: stored as the negation, like shared pages.
+	field("user_page_shares_enabled",
+		func(s *RuntimeSettings) **bool { return &s.UserPageSharesEnabled },
+		func(o *ApplicationConfig) bool { return !o.DisableUserPageShares },
+		func(o *ApplicationConfig, v bool) { o.DisableUserPageShares = !v }),
+
+	// The page area of Home: stored as the negation, like shared pages.
+	field("home_page_area_enabled",
+		func(s *RuntimeSettings) **bool { return &s.HomePageAreaEnabled },
+		func(o *ApplicationConfig) bool { return !o.DisablePageArea },
+		func(o *ApplicationConfig, v bool) { o.DisablePageArea = !v }),
+
+	// Built-in chat tools: the host-commands mode and the add-on pins.
+	field("chats_host_exec",
+		func(s *RuntimeSettings) **string { return &s.ChatsHostExec },
+		func(o *ApplicationConfig) string { return o.ChatSelectionSnapshot().HostExec },
+		func(o *ApplicationConfig, v string) { o.SetChatsHostExec(v) }),
+	fieldEq("chats_tool_providers",
+		func(s *RuntimeSettings) **map[string]string { return &s.ChatsToolProviders },
+		func(o *ApplicationConfig) map[string]string { return o.ChatSelectionSnapshot().ToolProviders },
+		func(o *ApplicationConfig, v map[string]string) { o.SetChatsToolProviders(v) },
+		func(a, b map[string]string) bool { return maps.Equal(a, b) }),
 
 	// Branding: the file is the only source (no env/CLI), so it is always
 	// authoritative. Without fromFileAlways a restart silently drops the

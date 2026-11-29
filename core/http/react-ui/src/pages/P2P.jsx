@@ -1,545 +1,394 @@
-import { useState, useEffect, useCallback } from 'react'
-import { useOutletContext } from 'react-router-dom'
+/* eslint-disable no-unused-vars -- components used only inside JSX look unused to this config, which has no eslint-plugin-react */
+import { useCallback, useEffect, useState } from 'react'
+import { useOutletContext, useSearchParams } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
-import { p2pApi } from '../utils/api'
-import LoadingSpinner from '../components/LoadingSpinner'
-import PageHeader from '../components/PageHeader'
-import ImageSelector, { useImageSelector, dockerImage, dockerFlags } from '../components/ImageSelector'
+import Dialog from '../components/Dialog'
+import AdminPage from '../components/admin/AdminPage'
+import { useHubAuth } from '../components/hub/useHubAuth'
+import P2PTabs, { P2P_SETTINGS_PATH } from '../components/p2p/P2PTabs'
+import ShareInstanceDialog from '../components/p2p/ShareInstanceDialog'
+import { Button, Callout, EmptyState, LoadError, Notice, SkeletonRows, StatusChip, Tag, useLoad } from '../components/ui'
+import { copyToClipboard } from '../utils/clipboard'
+import { p2pNetApi } from '../utils/api'
+import {
+  NO_OWNER, clock, deviceOwners, devicesOfOwner, modelGrant, pathKey, pathTone, pendingInvites, relativeTime, secondsLeft, shortPeer, sortedDevices, splitWorkers,
+} from '../utils/p2p'
+import '../components/p2p/p2p.css'
 
-function NodeCard({ node, label, tone }) {
+// How often the page reads the invites and devices again: an invite counts
+// down and a device's path changes while the page is open.
+const REFRESH_MS = 10_000
+
+// Sharing: what other people hold on this server. The invites that wait for a
+// device or a remote, and the devices and remotes paired with it, each with how
+// it reaches the server now and which models a remote may use. "Create invite"
+// makes an invite. A worker that joined over P2P is a worker of the cluster and
+// is on Workers, so it is not listed here. All of it needs P2P mode "Connect
+// and share"; in another mode the page says so and links to the settings.
+export default function P2P() {
+  const { t } = useTranslation('p2p')
+  const { addToast } = useOutletContext() || {}
+  const status = useLoad(() => p2pNetApi.status(), [])
+  const sharing = status.status === 'ready' && status.data?.mode === 'share'
+  const [sharingOpen, setSharingOpen] = useState(false)
+
   return (
-    <div className={`p2p-node ${tone}${node.isOnline ? ' p2p-node--online' : ''}`}>
-      <div className="hstack hstack--between hstack--nowrap">
-        <div className="hstack hstack--nowrap">
-          <span className="icon-chip"><i className="fas fa-server" /></span>
-          <div className="flex-1-min">
-            <h4 className="p2p-node__name">{label}</h4>
-            <p className="p2p-node__id">{node.id}</p>
-          </div>
-        </div>
-        <span className="p2p-node__state">
-          <i className="fas fa-circle" />
-          {node.isOnline ? 'Online' : 'Offline'}
-        </span>
-      </div>
-      <div className="p2p-node__foot">
-        <i className="fas fa-clock" />
-        <span>Updated: {new Date().toLocaleTimeString()}</span>
-      </div>
-    </div>
+    <AdminPage
+      width="full"
+      className="p2p-page"
+      data-testid="p2p-page"
+      title={t('title')}
+      supporting={t('supporting')}
+      action={sharing ? <Button variant="primary" icon="share" onClick={() => setSharingOpen(true)} data-testid="p2p-share-open">{t('share.open')}</Button> : null}
+    >
+      <P2PTabs />
+      {status.status === 'loading' && <SkeletonRows count={3} />}
+      {status.status === 'error' && <LoadError title={t('loadStatusFailed')} error={status.error} onRetry={status.retry} />}
+      {status.status === 'ready' && !sharing && <ModeNotice status={status.data} />}
+      {sharing && <SharingLists status={status.data} addToast={addToast} sharingOpen={sharingOpen} setSharingOpen={setSharingOpen} />}
+    </AdminPage>
   )
 }
 
-function CommandBlock({ command, addToast }) {
-  const copy = () => {
-    navigator.clipboard.writeText(command)
-    addToast('Copied to clipboard', 'success', 2000)
+// "Sharing is on", the share address of this server, and the link to where the
+// mode and the relays are set.
+function ShareState({ status, addToast }) {
+  const { t } = useTranslation('p2p')
+  const peer = status?.peer_id
+  const copy = async () => {
+    const ok = await copyToClipboard(peer)
+    addToast?.(t(ok ? 'sharing.addressCopied' : 'sharing.addressCopyFailed'), ok ? 'success' : 'error')
   }
   return (
-    <div className="p2p-cmd">
-      <pre>{command}</pre>
-      <button className="btn btn-sm p2p-cmd__copy" onClick={copy} title="Copy" aria-label="Copy command">
-        <i className="fas fa-copy" />
-      </button>
+    <div className="p2p-state" data-testid="p2p-share-state">
+      <StatusChip tone="ok" dot>{t('sharing.on')}</StatusChip>
+      {peer && (
+        <>
+          <span className="p2p-state__label">{t('sharing.address')}</span>
+          <span className="dk-mono" title={peer} data-testid="p2p-share-address">{shortPeer(peer)}</span>
+          <Button size="sm" variant="ghost" icon="copy" onClick={copy}>{t('sharing.copy')}</Button>
+        </>
+      )}
+      <Button size="sm" variant="ghost" to={P2P_SETTINGS_PATH} data-testid="p2p-settings-link">{t('sharing.settings')}</Button>
     </div>
   )
 }
 
-function StepNumber({ n, tone }) {
-  return <span className={`p2p-step ${tone}`}>{n}</span>
-}
-
-/* Live "online / total" readout, repeated once per architecture. */
-function NodeCount({ online, total }) {
+// Workers that joined over P2P are on Workers: say so, with the link, on a
+// cluster and wherever the page hid some.
+function WorkersNote({ hidden }) {
+  const { t } = useTranslation('p2p')
+  const { features } = useHubAuth()
+  if (!features.distributed && hidden === 0) return null
   return (
-    <div className="p2p-count">
-      <span className={`p2p-count__online${online > 0 ? ' p2p-count__online--up' : ''}`}>{online}</span>
-      <span className="p2p-count__total">/{total}</span>
-    </div>
+    <Callout tone="info" testId="p2p-workers-note" actions={<Button size="sm" to="/app/nodes" data-testid="p2p-workers-link">{t('sharing.workersLink')}</Button>}>
+      {t('sharing.workersNote')}
+    </Callout>
   )
 }
 
-function NoNodes({ icon, title, hint }) {
+// Why the lists are not shown: P2P is off, or it only dials out.
+function ModeNotice({ status }) {
+  const { t } = useTranslation('p2p')
+  const mode = status?.mode === 'connect' ? 'connect' : 'off'
   return (
-    <div className="p2p-empty">
-      <i className={icon} />
-      <p>{title}</p>
-      <p>{hint}</p>
-    </div>
+    <Notice
+      severity="info"
+      title={t(`mode.${mode}.title`)}
+      reason={t(`mode.${mode}.reason`)}
+      fix={{ label: t('mode.fix'), to: P2P_SETTINGS_PATH, testId: 'p2p-mode-fix' }}
+      testId="p2p-mode-notice"
+    />
   )
 }
 
-export default function P2P() {
-  const { addToast } = useOutletContext()
-  const { t } = useTranslation('admin')
-  const [workers, setWorkers] = useState([])
-  const [mlxWorkers, setMlxWorkers] = useState([])
-  const [federation, setFederation] = useState([])
-  const [stats, setStats] = useState({ llama_cpp_workers: { online: 0, total: 0 }, federated: { online: 0, total: 0 }, mlx_workers: { online: 0, total: 0 } })
-  const [loading, setLoading] = useState(true)
-  const [enabled, setEnabled] = useState(false)
-  const [token, setToken] = useState('')
-  const [activeTab, setActiveTab] = useState('federation')
-  const imgSelector = useImageSelector('cpu')
+function SharingLists({ status, addToast, sharingOpen, setSharingOpen }) {
+  const { t } = useTranslation('p2p')
+  const invites = useLoad(() => p2pNetApi.invites(), [])
+  const devices = useLoad(() => p2pNetApi.devices(), [])
+  const [now, setNow] = useState(Date.now())
+  const [revoking, setRevoking] = useState(null)
 
-  const fetchData = useCallback(async () => {
-    try {
-      const [wRes, fRes, sRes, tRes] = await Promise.allSettled([
-        p2pApi.getWorkers(),
-        p2pApi.getFederation(),
-        p2pApi.getStats(),
-        p2pApi.getToken(),
-      ])
-
-      let p2pToken = ''
-      if (tRes.status === 'fulfilled') {
-        p2pToken = (typeof tRes.value === 'string' ? tRes.value : (tRes.value?.token || '')).trim()
-      }
-      setToken(p2pToken)
-      setEnabled(!!p2pToken)
-
-      if (p2pToken) {
-        if (wRes.status === 'fulfilled') {
-          const data = wRes.value
-          // Handle both old format ({nodes: [...]}) and new grouped format ({llama_cpp: {nodes: [...]}, mlx: {nodes: [...]}})
-          if (data?.llama_cpp) {
-            setWorkers(data.llama_cpp.nodes || [])
-            setMlxWorkers(data.mlx?.nodes || [])
-          } else {
-            setWorkers(data?.nodes || (Array.isArray(data) ? data : []))
-          }
-        }
-        if (fRes.status === 'fulfilled') {
-          const data = fRes.value
-          setFederation(data?.nodes || (Array.isArray(data) ? data : []))
-        }
-        if (sRes.status === 'fulfilled') {
-          setStats(sRes.value)
-        }
-      }
-    } catch {
-      setEnabled(false)
-    } finally {
-      setLoading(false)
-    }
+  const reloadInvites = invites.reload
+  const reloadDevices = devices.reload
+  const reload = useCallback(() => { reloadInvites(); reloadDevices() }, [reloadInvites, reloadDevices])
+  useEffect(() => {
+    const id = setInterval(reload, REFRESH_MS)
+    return () => clearInterval(id)
+  }, [reload])
+  // The countdowns tick each second; the rows come from the last read.
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(id)
   }, [])
 
-  useEffect(() => {
-    fetchData()
-    const interval = setInterval(fetchData, 3000)
-    return () => clearInterval(interval)
-  }, [fetchData])
-
-  const copyToken = () => {
-    if (token) {
-      navigator.clipboard.writeText(token)
-      addToast('Token copied to clipboard', 'success', 2000)
+  const cancel = async (inv) => {
+    try {
+      await p2pNetApi.cancelInvite(inv.id)
+      addToast?.(t('invites.canceled', { label: inv.label || t(`kinds.${inv.kind}.title`) }), 'success')
+    } catch (err) {
+      addToast?.(t('invites.cancelFailed', { message: err?.message || '' }), 'error')
     }
+    reloadInvites()
   }
 
-  const runCmd = (suffix, name = 'local-ai') =>
-    `docker run -ti --net host ${dockerFlags(imgSelector.option) ? dockerFlags(imgSelector.option) + ' ' : ''}\\\n  --name ${name} \\\n  ${dockerImage(imgSelector.option, imgSelector.dev)} ${suffix}`
-
-  const tokenCmd = (suffix, name) =>
-    `docker run -ti --net host ${dockerFlags(imgSelector.option) ? dockerFlags(imgSelector.option) + ' ' : ''}\\\n  -e TOKEN="${token}" \\\n  --name ${name} \\\n  ${dockerImage(imgSelector.option, imgSelector.dev)} ${suffix}`
-
-  if (loading) {
-    return (
-      <div className="page page--narrow loading-center">
-        <LoadingSpinner size="lg" />
-      </div>
-    )
-  }
-
-  // ── P2P Disabled ──
-  if (!enabled) {
-    return (
-      <div className="page page--narrow">
-        <div className="p2p-hero">
-          <i className="fas fa-network-wired" />
-          <h1>P2P distribution not enabled</h1>
-          <p>
-            Enable peer-to-peer distribution to scale your AI workloads across multiple devices. Share instances,
-            shard models, and pool computational resources across your network.
-          </p>
-
-          <div className="p2p-features">
-            <div className="card p2p-feature tone-primary">
-              <span className="icon-chip"><i className="fas fa-network-wired" /></span>
-              <h3>Instance federation</h3>
-              <p>Load balance across multiple instances</p>
-            </div>
-            <div className="card p2p-feature tone-accent">
-              <span className="icon-chip"><i className="fas fa-puzzle-piece" /></span>
-              <h3>Model sharding</h3>
-              <p>Split large models across workers</p>
-            </div>
-            <div className="card p2p-feature tone-success">
-              <span className="icon-chip"><i className="fas fa-share-alt" /></span>
-              <h3>Resource sharing</h3>
-              <p>Pool resources from multiple devices</p>
-            </div>
-          </div>
-        </div>
-
-        <div className="card p2p-enable">
-          <h3 className="hstack tone-accent">
-            <i className="fas fa-rocket tone-icon" />
-            How to enable P2P
-          </h3>
-          <div>
-            <p className="form-label">Select your hardware</p>
-            <ImageSelector selected={imgSelector.selected} onSelect={imgSelector.setSelected} dev={imgSelector.dev} onDevChange={imgSelector.setDev} />
-          </div>
-
-          <div className="stack">
-            <div className="hstack hstack--top hstack--nowrap tone-accent">
-              <StepNumber n={1} tone="tone-accent" />
-              <div className="flex-1 stack stack--sm">
-                <p className="form-label">Start LocalAI with P2P enabled</p>
-                <CommandBlock command={runCmd('run --p2p')} addToast={addToast} />
-                <p className="text-note">This will automatically generate a network token for you.</p>
-              </div>
-            </div>
-            <div className="hstack hstack--top hstack--nowrap tone-accent">
-              <StepNumber n={2} tone="tone-accent" />
-              <div className="flex-1 stack stack--sm">
-                <p className="form-label">Or use an existing token</p>
-                <CommandBlock
-                  command={`docker run -ti --net host ${dockerFlags(imgSelector.option) ? dockerFlags(imgSelector.option) + ' ' : ''}\\\n  -e TOKEN="your-token-here" \\\n  --name local-ai \\\n  ${dockerImage(imgSelector.option, imgSelector.dev)} run --p2p`}
-                  addToast={addToast}
-                />
-                <p className="text-note">If you already have a token from another instance, you can reuse it.</p>
-              </div>
-            </div>
-            <div className="hstack hstack--top hstack--nowrap tone-accent">
-              <StepNumber n={3} tone="tone-accent" />
-              <div className="flex-1 stack stack--sm">
-                <p className="form-label">Access the P2P dashboard</p>
-                <p className="text-note">Once enabled, refresh this page to see your network token and start connecting nodes.</p>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div className="hstack hstack--md hstack--center">
-          <a className="btn btn-primary" href="https://localai.io/features/distribute/" target="_blank" rel="noopener noreferrer">
-            <i className="fas fa-book" /> Documentation <i className="fas fa-external-link-alt text-meta" />
-          </a>
-          <a className="btn btn-secondary" href="https://localai.io/basics/getting_started/" target="_blank" rel="noopener noreferrer">
-            <i className="fas fa-graduation-cap" /> Getting started <i className="fas fa-external-link-alt text-meta" />
-          </a>
-        </div>
-      </div>
-    )
-  }
-
-  // ── P2P Enabled ──
-  const fedOnline = stats.federated?.online ?? 0
-  const fedTotal = stats.federated?.total ?? 0
-  const llamaOnline = stats.llama_cpp_workers?.online ?? 0
-  const llamaTotal = stats.llama_cpp_workers?.total ?? 0
-  const mlxOnline = stats.mlx_workers?.online ?? 0
-  const mlxTotal = stats.mlx_workers?.total ?? 0
+  const hiddenWorkers = (invites.status === 'ready' ? splitWorkers(invites.data?.invites).workers.length : 0)
+    + (devices.status === 'ready' ? splitWorkers(devices.data?.devices).workers.length : 0)
 
   return (
-    <div className="page page--narrow">
-      <PageHeader
-        title={<><i className="fas fa-circle-nodes" aria-hidden="true" /> {t('p2p.title')}</>}
-        supporting={
-          <>
-            {t('p2p.subtitle')}
-            {' '}
-            <a href="https://localai.io/features/distribute/" target="_blank" rel="noopener noreferrer">
-              <i className="fas fa-up-right-from-square" aria-hidden="true" />
-            </a>
-          </>
-        }
-      />
+    <>
+      <ShareState status={status} addToast={addToast} />
+      <WorkersNote hidden={hiddenWorkers} />
+      <InvitesSection invites={invites} now={now} onCancel={cancel} onShare={() => setSharingOpen(true)} />
+      <DevicesSection devices={devices} onRevoke={setRevoking} />
+      {sharingOpen && (
+        <ShareInstanceDialog status={status} addToast={addToast} onChanged={reload} onClose={() => setSharingOpen(false)} />
+      )}
+      {revoking && (
+        <RevokeDialog
+          device={revoking}
+          onClose={() => setRevoking(null)}
+          onDone={() => {
+            addToast?.(t('devices.revoked', { label: revoking.label || shortPeer(revoking.peer_id) }), 'success')
+            setRevoking(null)
+            reloadDevices()
+          }}
+        />
+      )}
+    </>
+  )
+}
 
-      <section className="p2p-token">
-        <div className="hstack hstack--nowrap tone-warning">
-          <i className="fas fa-key tone-icon" />
-          <h3 className="flex-1-min">Network token</h3>
-          <button className="btn btn-secondary btn-sm" onClick={copyToken} title="Copy token" aria-label="Copy token">
-            <i className="fas fa-copy" />
-          </button>
-        </div>
-        <pre className="p2p-token__value" onClick={copyToken}>{token || 'Loading...'}</pre>
-        <p className="text-note">
-          All nodes (federated servers, instances, and workers) use the same token to join the network.
-          Pass it via the <code>TOKEN</code> environment variable.
-        </p>
-      </section>
-
-      <div className="p2p-tabs" role="tablist">
-        <button
-          role="tab"
-          aria-selected={activeTab === 'federation'}
-          onClick={() => setActiveTab('federation')}
-          className={`p2p-tab tone-primary${activeTab === 'federation' ? ' p2p-tab--on' : ''}`}
-        >
-          <span className="icon-chip"><i className="fas fa-circle-nodes" /></span>
-          <span className="p2p-tab__text">
-            <span className="p2p-tab__label">Federation</span>
-            <span className="p2p-tab__count">{fedOnline}/{fedTotal} instances</span>
-          </span>
-        </button>
-        <button
-          role="tab"
-          aria-selected={activeTab === 'sharding'}
-          onClick={() => setActiveTab('sharding')}
-          className={`p2p-tab tone-accent${activeTab === 'sharding' ? ' p2p-tab--on' : ''}`}
-        >
-          <span className="icon-chip"><i className="fas fa-puzzle-piece" /></span>
-          <span className="p2p-tab__text">
-            <span className="p2p-tab__label">Model sharding</span>
-            <span className="p2p-tab__count">{llamaOnline + mlxOnline}/{llamaTotal + mlxTotal} workers</span>
-          </span>
-        </button>
+function InvitesSection({ invites, now, onCancel, onShare }) {
+  const { t, i18n } = useTranslation('p2p')
+  const rows = invites.status === 'ready' ? pendingInvites(splitWorkers(invites.data?.invites).shared, now) : []
+  return (
+    <section className="p2p-section" aria-labelledby="p2p-invites-title" data-testid="p2p-invites">
+      <div className="p2p-section__head">
+        <h2 className="p2p-h2" id="p2p-invites-title">{t('invites.title')} <span className="p2p-count dk-mono">{rows.length}</span></h2>
+        <p className="p2p-section__note">{t('invites.note')}</p>
       </div>
+      {invites.status === 'loading' && <SkeletonRows count={2} />}
+      {invites.status === 'error' && <LoadError title={t('invites.loadFailed')} error={invites.error} onRetry={invites.retry} />}
+      {invites.status === 'ready' && rows.length === 0 && (
+        <EmptyState
+          variant="first-run" icon="share" level={3} testId="p2p-invites-empty"
+          title={t('invites.empty.title')} body={t('invites.empty.body')}
+          actions={<Button icon="share" onClick={onShare}>{t('share.open')}</Button>}
+        />
+      )}
+      {rows.length > 0 && (
+        <div className="dk-table-wrap">
+          <table className="dk-table p2p-table">
+            <caption className="dk-sr-only">{t('invites.title')}</caption>
+            <thead>
+              <tr>
+                <th scope="col">{t('invites.col.label')}</th>
+                <th scope="col" className="dk-hide-phone">{t('invites.col.kind')}</th>
+                <th scope="col" className="dk-hide-phone">{t('invites.col.created')}</th>
+                <th scope="col">{t('invites.col.expires')}</th>
+                <th scope="col" className="dk-hide-phone">{t('invites.col.pass')}</th>
+                <th scope="col"><span className="dk-sr-only">{t('invites.col.actions')}</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map(inv => (
+                <tr key={inv.id} data-testid={`p2p-invite-${inv.id}`}>
+                  <td>
+                    <span className="p2p-cell-title">{inv.label || t(`kinds.${inv.kind}.title`, inv.kind)}</span>
+                    <span className="p2p-cell-sub">{t(`kinds.${inv.kind}.title`, inv.kind)}</span>
+                    <ModelGrant row={inv} />
+                    <span className="p2p-cell-sub dk-only-phone">{inv.relay_pass ? t('invites.passOn', { relay: inv.relay_pass }) : t('invites.passNone')}</span>
+                  </td>
+                  <td className="dk-hide-phone">{t(`kinds.${inv.kind}.title`, inv.kind)}</td>
+                  <td className="dk-hide-phone">
+                    {relativeTime(inv.created_at, i18n.language, now)}
+                  </td>
+                  <td className="dk-mono">{clock(secondsLeft(inv.expires_at, now))}</td>
+                  <td className="dk-hide-phone">
+                    {inv.relay_pass
+                      ? <StatusChip tone="ok" dot>{t('invites.passOn', { relay: inv.relay_pass })}</StatusChip>
+                      : <span className="p2p-cell-sub">{t('invites.passNone')}</span>}
+                  </td>
+                  <td className="p2p-cell-actions">
+                    <Button size="sm" variant="danger-ghost" onClick={() => onCancel(inv)} data-testid={`p2p-invite-cancel-${inv.id}`}>
+                      {t('invites.cancel')}
+                    </Button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  )
+}
 
-      {/* ── Federation Tab ── */}
-      {activeTab === 'federation' && (
-        <div className="p2p-panel">
-          <div className="p2p-section">
-            <div className="p2p-diagram">
-              <div className="p2p-diagram__row">
-                <div className="p2p-diagram__item tone-warning">
-                  <span className="icon-chip icon-chip--lg"><i className="fas fa-user" /></span>
-                  <span className="p2p-diagram__label">API client</span>
-                </div>
-                <i className="fas fa-arrow-right p2p-diagram__arrow" />
-                <div className="p2p-diagram__item tone-success">
-                  <span className="icon-chip icon-chip--lg icon-chip--ring"><i className="fas fa-scale-balanced" /></span>
-                  <span className="p2p-diagram__label">Federated server</span>
-                  <span className="p2p-diagram__sub">Load balancer</span>
-                </div>
-                <i className="fas fa-arrow-right p2p-diagram__arrow" />
-                <div className="p2p-diagram__item tone-primary">
-                  <span className="p2p-diagram__group">
-                    {[1, 2, 3].map(n => (
-                      <span key={n} className="icon-chip icon-chip--sm"><i className="fas fa-server" /></span>
-                    ))}
-                  </span>
-                  <span className="p2p-diagram__label">Federated instances</span>
-                  <span className="p2p-diagram__sub">Workers</span>
-                </div>
-              </div>
-              <p className="p2p-diagram__note">
-                The <strong>federated server</strong> acts as a load balancer: it receives API requests and
-                distributes them across <strong>federated instances</strong> (workers running your models).
-              </p>
-            </div>
-
-            <div className="hstack hstack--between">
-              <h3>Connected instances</h3>
-              <NodeCount online={fedOnline} total={fedTotal} />
-            </div>
-
-            {federation.length === 0 ? (
-              <NoNodes icon="fas fa-server" title="No federated instances connected" hint="Follow the setup steps below" />
-            ) : (
-              <div className="p2p-nodes">
-                {federation.map((node, i) => (
-                  <NodeCard key={node.id || i} node={node} label="Instance" tone="tone-primary" />
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div className="p2p-section">
-            <h3 className="hstack tone-primary">
-              <i className="fas fa-book tone-icon" />
-              Setup guide
-            </h3>
-
-            <div className="p2p-setup">
-              <p className="form-label">Select your hardware</p>
-              <ImageSelector selected={imgSelector.selected} onSelect={imgSelector.setSelected} dev={imgSelector.dev} onDevChange={imgSelector.setDev} />
-
-              <div className="hstack tone-success">
-                <StepNumber n={1} tone="tone-success" />
-                <h4 className="p2p-setup__title">
-                  Start the federated server <span className="text-note">(load balancer)</span>
-                </h4>
-              </div>
-              <p className="text-note">
-                This is the entry point for your API clients. It receives requests and distributes them to
-                federated instances.
-              </p>
-              <CommandBlock command={tokenCmd('federated', 'local-ai-federated')} addToast={addToast} />
-              <p className="text-meta">
-                Listens on port <code>8080</code> by default. To change it, add <code>-e ADDRESS=:9090</code>.
-              </p>
-
-              <div className="hstack tone-primary push-lg">
-                <StepNumber n={2} tone="tone-primary" />
-                <h4 className="p2p-setup__title">
-                  Start federated instances <span className="text-note">(workers)</span>
-                </h4>
-              </div>
-              <p className="text-note">
-                Run this on each machine you want to add as a worker. Each instance runs your models and receives
-                tasks from the federated server.
-              </p>
-              <CommandBlock command={tokenCmd('run --federated --p2p', 'local-ai')} addToast={addToast} />
-              <p className="text-meta">
-                Listens on port <code>8080</code> by default. To change it, add <code>-e ADDRESS=:9090</code>.
-              </p>
-            </div>
+function DevicesSection({ devices, onRevoke }) {
+  const { t, i18n } = useTranslation('p2p')
+  const [params, setParams] = useSearchParams()
+  const all = devices.status === 'ready' ? sortedDevices(splitWorkers(devices.data?.devices).shared) : []
+  const owners = deviceOwners(all)
+  // The owner filter lives in the address (?owner=<user ID>), so a link can
+  // open the devices of one user. An owner with no device left shows all.
+  const asked = params.get('owner') || ''
+  const owner = owners.some(o => o.id === asked) ? asked : ''
+  const rows = devicesOfOwner(all, owner)
+  const active = rows.filter(d => d.status !== 'revoked').length
+  const pickOwner = (id) => {
+    const next = new URLSearchParams(params)
+    if (id) next.set('owner', id)
+    else next.delete('owner')
+    setParams(next, { replace: true })
+  }
+  const ownerName = (o) => (o.id === NO_OWNER ? t('devices.owner.none') : o.name || o.id)
+  return (
+    <section className="p2p-section" aria-labelledby="p2p-devices-title" data-testid="p2p-devices">
+      <div className="p2p-section__head">
+        <h2 className="p2p-h2" id="p2p-devices-title">{t('devices.title')} <span className="p2p-count">{t('devices.active', { count: active })}</span></h2>
+        <p className="p2p-section__note">{t('devices.note')}</p>
+      </div>
+      {owners.length > 1 && (
+        <div className="p2p-owner-filter">
+          <label className="dk-label" htmlFor="p2p-owner-filter">{t('devices.owner.filter')}</label>
+          <div className="dk-select-wrap">
+            <select id="p2p-owner-filter" className="dk-select" value={owner} onChange={e => pickOwner(e.target.value)} data-testid="p2p-owner-filter">
+              <option value="">{t('devices.owner.all')}</option>
+              {owners.map(o => <option key={o.id} value={o.id}>{ownerName(o)}</option>)}
+            </select>
           </div>
         </div>
       )}
-
-      {/* ── Model Sharding Tab ── */}
-      {activeTab === 'sharding' && (
-        <div className="p2p-panel">
-          <div className="p2p-section">
-            <p className="p2p-note">
-              <i className="fas fa-info-circle" />
-              <strong>Different from federation:</strong> federation distributes whole requests across instances.
-              Model sharding splits a single model across machines for joint inference.
-            </p>
-
-            <h3 className="hstack tone-accent">
-              <i className="fas fa-microchip tone-icon" />
-              llama.cpp RPC workers
-            </h3>
-
-            <div className="p2p-diagram">
-              <div className="p2p-diagram__row">
-                <div className="p2p-diagram__item tone-primary">
-                  <span className="icon-chip icon-chip--lg icon-chip--ring"><i className="fas fa-server" /></span>
-                  <span className="p2p-diagram__label">LocalAI instance</span>
-                  <span className="p2p-diagram__sub">Orchestrator</span>
-                </div>
-                <span className="p2p-diagram__arrow">
-                  <i className="fas fa-arrow-right" />
-                  <span>RPC</span>
-                </span>
-                <div className="p2p-diagram__item tone-accent">
-                  <span className="p2p-diagram__group">
-                    {['Layer 1-10', 'Layer 11-20', 'Layer 21-30'].map(label => (
-                      <span key={label}>
-                        <span className="p2p-diagram__shard"><i className="fas fa-microchip" /></span>
-                        <span className="p2p-diagram__shard-label">{label}</span>
+      {devices.status === 'loading' && <SkeletonRows count={3} />}
+      {devices.status === 'error' && <LoadError title={t('devices.loadFailed')} error={devices.error} onRetry={devices.retry} />}
+      {devices.status === 'ready' && rows.length === 0 && (
+        <EmptyState variant="first-run" icon="monitor" level={3} testId="p2p-devices-empty" title={t('devices.empty.title')} body={t('devices.empty.body')} />
+      )}
+      {rows.length > 0 && (
+        <div className="dk-table-wrap">
+          <table className="dk-table p2p-table">
+            <caption className="dk-sr-only">{t('devices.title')}</caption>
+            <thead>
+              <tr>
+                <th scope="col">{t('devices.col.label')}</th>
+                <th scope="col" className="dk-hide-phone">{t('devices.col.kind')}</th>
+                <th scope="col" className="dk-hide-phone">{t('devices.col.owner')}</th>
+                <th scope="col" className="dk-hide-phone">{t('devices.col.peer')}</th>
+                <th scope="col" className="dk-hide-phone">{t('devices.col.seen')}</th>
+                <th scope="col">{t('devices.col.path')}</th>
+                <th scope="col" className="dk-hide-phone">{t('devices.col.status')}</th>
+                <th scope="col"><span className="dk-sr-only">{t('devices.col.actions')}</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map(d => {
+                const revoked = d.status === 'revoked'
+                return (
+                  <tr key={d.id} data-testid={`p2p-device-${d.id}`} data-revoked={revoked || undefined}>
+                    <td>
+                      <span className="p2p-label-line">
+                        <span className="p2p-cell-title">{d.label || shortPeer(d.peer_id)}</span>
+                        {d.sign_in && <Tag tone="accent" icon="user" title={t('devices.signsInHint')} testId={`p2p-device-signin-${d.id}`}>{t('devices.signsIn')}</Tag>}
                       </span>
-                    ))}
-                  </span>
-                  <span className="p2p-diagram__label">RPC workers</span>
-                  <span className="p2p-diagram__sub">Distributed memory</span>
-                </div>
-              </div>
-              <p className="p2p-diagram__note">
-                Model weights are <strong>split across RPC workers</strong>. Each worker holds a portion of the
-                model layers in its memory (GPU or CPU).
-              </p>
-            </div>
-
-            <div className="hstack hstack--between">
-              <h4>Connected workers</h4>
-              <NodeCount online={llamaOnline} total={llamaTotal} />
-            </div>
-
-            {workers.length === 0 ? (
-              <NoNodes icon="fas fa-puzzle-piece" title="No llama.cpp workers connected" hint="Start workers to see them here" />
-            ) : (
-              <div className="p2p-nodes">
-                {workers.map((node, i) => (
-                  <NodeCard key={node.id || i} node={node} label="Worker" tone="tone-accent" />
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div className="p2p-section">
-            <h3 className="hstack tone-warning">
-              <i className="fas fa-apple-whole tone-icon" />
-              MLX distributed workers
-            </h3>
-
-            <div className="p2p-diagram">
-              <div className="p2p-diagram__row">
-                <div className="p2p-diagram__item tone-primary">
-                  <span className="icon-chip icon-chip--lg icon-chip--ring"><i className="fas fa-server" /></span>
-                  <span className="p2p-diagram__label">LocalAI</span>
-                  <span className="p2p-diagram__sub">Rank 0</span>
-                </div>
-                <span className="p2p-diagram__arrow">
-                  <i className="fas fa-arrows-left-right" />
-                  <span>Ring / JACCL</span>
-                </span>
-                <div className="p2p-diagram__item tone-warning">
-                  <span className="p2p-diagram__group">
-                    {['Layers 1-16', 'Layers 17-32'].map(label => (
-                      <span key={label}>
-                        <span className="p2p-diagram__shard p2p-diagram__shard--wide"><i className="fas fa-microchip" /></span>
-                        <span className="p2p-diagram__shard-label">{label}</span>
-                      </span>
-                    ))}
-                  </span>
-                  <span className="p2p-diagram__label">MLX workers</span>
-                  <span className="p2p-diagram__sub">Pipeline parallel</span>
-                </div>
-              </div>
-              <p className="p2p-diagram__note">
-                MLX distributed uses <strong>native Apple Silicon communication</strong>. All nodes execute model
-                code simultaneously via pipeline or tensor parallelism.
-              </p>
-            </div>
-
-            <div className="hstack hstack--between">
-              <h4>Connected MLX workers</h4>
-              <NodeCount online={mlxOnline} total={mlxTotal} />
-            </div>
-
-            {mlxWorkers.length === 0 ? (
-              <NoNodes icon="fas fa-apple-whole" title="No MLX workers connected" hint="Start MLX workers on Apple Silicon Macs" />
-            ) : (
-              <div className="p2p-nodes">
-                {mlxWorkers.map((node, i) => (
-                  <NodeCard key={node.id || i} node={node} label={`MLX rank ${i + 1}`} tone="tone-warning" />
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div className="p2p-section">
-            <h3 className="hstack tone-accent">
-              <i className="fas fa-book tone-icon" />
-              Setup workers
-            </h3>
-
-            <div className="p2p-setup">
-              <h4 className="p2p-setup__title">llama.cpp RPC worker</h4>
-              <p className="text-note">
-                Each worker exposes its GPU/CPU memory as a shard for distributed model inference.
-              </p>
-              <p className="form-label">Select your hardware</p>
-              <ImageSelector selected={imgSelector.selected} onSelect={imgSelector.setSelected} dev={imgSelector.dev} onDevChange={imgSelector.setDev} />
-              <CommandBlock command={tokenCmd('worker p2p-llama-cpp-rpc', 'local-ai-worker')} addToast={addToast} />
-            </div>
-
-            <div className="p2p-setup p2p-setup--warning">
-              <h4 className="p2p-setup__title">MLX distributed worker</h4>
-              <p className="text-note">
-                Run on Apple Silicon Macs to participate in distributed MLX inference via pipeline parallelism.
-              </p>
-              <CommandBlock
-                command={`docker run -ti --net host \\\n  -e TOKEN="${token}" \\\n  --name local-ai-mlx-worker \\\n  localai/localai:latest-metal-darwin-arm64 worker p2p-mlx`}
-                addToast={addToast}
-              />
-              <p className="text-meta">
-                For more information, see the{' '}
-                <a href="https://localai.io/features/mlx-distributed/" target="_blank" rel="noopener noreferrer">
-                  MLX distributed
-                </a> docs.
-              </p>
-            </div>
-          </div>
+                      <span className="p2p-cell-sub">{t(`kinds.${d.kind}.title`, d.kind)}</span>
+                      <span className="p2p-cell-sub dk-only-phone">{deviceOwner(d, t)}</span>
+                      <ModelGrant row={d} />
+                    </td>
+                    <td className="dk-hide-phone">{t(`kinds.${d.kind}.title`, d.kind)}</td>
+                    <td className="dk-hide-phone p2p-cell-owner" data-testid={`p2p-device-owner-${d.id}`}>{deviceOwner(d, t)}</td>
+                    <td className="dk-hide-phone dk-mono" title={d.peer_id}>{shortPeer(d.peer_id)}</td>
+                    <td className="dk-hide-phone">{d.last_seen_at ? relativeTime(d.last_seen_at, i18n.language) : t('devices.never')}</td>
+                    <td><DevicePath device={d} /></td>
+                    <td className="dk-hide-phone">
+                      <StatusChip tone={revoked ? 'idle' : 'ok'} dot>{t(revoked ? 'devices.status.revoked' : 'devices.status.active')}</StatusChip>
+                    </td>
+                    <td className="p2p-cell-actions">
+                      {!revoked && (
+                        <Button size="sm" variant="danger-ghost" onClick={() => onRevoke(d)} data-testid={`p2p-device-revoke-${d.id}`}>
+                          {t('devices.revoke')}
+                        </Button>
+                      )}
+                    </td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
         </div>
       )}
-    </div>
+    </section>
+  )
+}
+
+// Who a device belongs to: the owner's name, the user ID when the name is not
+// known, or "No account" for a device the API key of LOCALAI_API_KEY paired.
+function deviceOwner(d, t) {
+  if (!d.owner_id) return t('devices.owner.none')
+  return d.owner_name || d.owner_id
+}
+
+// What a remote invite or device may use: "All models" or the number of
+// models, with the names in the title. Other kinds show nothing.
+function ModelGrant({ row }) {
+  const { t } = useTranslation('p2p')
+  const grant = modelGrant(row)
+  if (!grant) return null
+  return (
+    <span className="p2p-cell-sub" data-testid={`p2p-grant-${row.id}`} title={grant.all ? undefined : grant.names.join(', ')}>
+      {grant.all ? t('grant.all') : t('grant.some', { count: grant.names.length })}
+    </span>
+  )
+}
+
+// How a device reaches the server now. A relay that limits the data or the
+// time of a connection gets a "Limited" chip: bulk transfers and model splits
+// need a direct path or a relay without a small limit.
+function DevicePath({ device }) {
+  const { t } = useTranslation('p2p')
+  if (device.status === 'revoked') return <span className="p2p-cell-sub">-</span>
+  if (!device.online) return <StatusChip tone="idle" dot>{t('devices.path.offline')}</StatusChip>
+  const path = device.path || {}
+  const { key, relay } = pathKey(path)
+  const rtt = path.rtt_ms > 0 ? t('devices.path.rtt', { ms: path.rtt_ms }) : ''
+  return (
+    <span className="p2p-path">
+      <StatusChip tone={pathTone(path)} dot>{t(`devices.path.${key}`, { relay })}</StatusChip>
+      {path.limited && <Tag title={t('devices.path.limitedHint')}>{t('devices.path.limited')}</Tag>}
+      {rtt && <span className="p2p-cell-sub">{rtt}</span>}
+    </span>
+  )
+}
+
+// The confirmation of a revoke: what stops at once and what does not.
+function RevokeDialog({ device, onClose, onDone }) {
+  const { t } = useTranslation('p2p')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const name = device.label || shortPeer(device.peer_id)
+  const revoke = async () => {
+    setBusy(true); setError('')
+    try {
+      await p2pNetApi.revokeDevice(device.id)
+      onDone()
+    } catch (err) {
+      setError(err?.message || '')
+      setBusy(false)
+    }
+  }
+  return (
+    <Dialog
+      role="alertdialog" title={t('devices.revokeTitle', { label: name })} onClose={onClose} pending={busy}
+      closeLabel={t('share.close')} labelId="p2p-revoke-title" testId="p2p-revoke-dialog"
+      foot={(
+        <>
+          <Button onClick={onClose} disabled={busy} data-autofocus>{t('share.cancel')}</Button>
+          <Button variant="danger" busy={busy} onClick={revoke} data-testid="p2p-revoke-confirm">{t('devices.revokeConfirm')}</Button>
+        </>
+      )}
+    >
+      <p className="p2p-revoke__text">{t(`devices.revokeBody.${device.kind === 'remote' ? 'remote' : device.kind === 'device' ? 'device' : 'other'}`)}</p>
+      {error && <Callout tone="error" role="alert" testId="p2p-revoke-error">{error}</Callout>}
+    </Dialog>
   )
 }

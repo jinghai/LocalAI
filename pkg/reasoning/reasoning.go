@@ -21,6 +21,17 @@ import (
 // - [THINK]                 (Magistral models)
 // Custom tokens from config are checked first, then default tokens.
 func DetectThinkingStartToken(prompt string, config *Config) string {
+	return detectThinkingStartToken(prompt, config, true)
+}
+
+// DetectThinkingStartTokenInTemplate detects a possible prefill in an
+// unrendered tokenizer template. Marker ordering cannot reveal which Jinja
+// branch will render, so matching closing markers are intentionally ignored.
+func DetectThinkingStartTokenInTemplate(template string, config *Config) string {
+	return detectThinkingStartToken(template, config, false)
+}
+
+func detectThinkingStartToken(prompt string, config *Config, honorClosingToken bool) string {
 	// Common thinking start tokens (in order of specificity - longer first)
 	// Based on llama.cpp's chat-parser.cpp implementations
 	defaultTokens := []string{
@@ -44,7 +55,8 @@ func DetectThinkingStartToken(prompt string, config *Config) string {
 	// Check if prompt ends with any of these tokens (allowing for trailing whitespace/newlines)
 	trimmedPrompt := strings.TrimRight(prompt, " \t\n\r")
 	for _, token := range thinkingStartTokens {
-		if strings.Contains(trimmedPrompt, token) {
+		if strings.Contains(trimmedPrompt, token) &&
+			(!honorClosingToken || !thinkingTokenClosedAfterLastStart(trimmedPrompt, token, config)) {
 			return token
 		}
 	}
@@ -65,6 +77,15 @@ func DetectThinkingStartToken(prompt string, config *Config) string {
 	}
 
 	return ""
+}
+
+func thinkingTokenClosedAfterLastStart(prompt, startToken string, config *Config) bool {
+	endToken := ClosingTokenForStart(startToken, config)
+	if endToken == "" {
+		return false
+	}
+
+	return strings.LastIndex(prompt, endToken) > strings.LastIndex(prompt, startToken)
 }
 
 // ExtractReasoningWithConfig extracts reasoning from content with the given config.
@@ -208,8 +229,17 @@ func ClosingTokenForStart(startToken string, config *Config) string {
 // Multiple reasoning blocks are concatenated with newlines.
 // Custom tag pairs from config are checked first, then default tag pairs.
 func ExtractReasoning(content string, config *Config) (reasoning string, cleanedContent string) {
+	reasoning, cleanedContent, _ = extractReasoning(content, config)
+	return reasoning, cleanedContent
+}
+
+// extractReasoning is ExtractReasoning that also returns where the body of a
+// reasoning block that is still open at the end of content starts, or -1. The
+// incremental extraction needs it to grow that block without a new parse.
+func extractReasoning(content string, config *Config) (reasoning string, cleanedContent string, openAt int) {
+	openAt = -1
 	if content == "" {
-		return "", content
+		return "", content, openAt
 	}
 
 	var reasoningParts []string
@@ -302,6 +332,7 @@ func ExtractReasoning(content string, config *Config) (reasoning string, cleaned
 		if isUnclosed {
 			// Unclosed tag - extract everything to the end
 			reasoningEnd = len(remaining)
+			openAt = reasoningStart
 		} else {
 			// Closed tag - exclude the end tag
 			reasoningEnd = earliestEnd - len(matchedTag.end)
@@ -322,5 +353,5 @@ func ExtractReasoning(content string, config *Config) (reasoning string, cleaned
 	// Combine cleaned content parts
 	cleanedContent = strings.Join(cleanedParts, "")
 
-	return reasoning, cleanedContent
+	return reasoning, cleanedContent, openAt
 }

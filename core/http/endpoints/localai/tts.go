@@ -1,6 +1,7 @@
 package localai
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"github.com/mudler/LocalAI/core/backend"
 	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/http/middleware"
+	"github.com/mudler/LocalAI/core/privacy"
 	"github.com/mudler/LocalAI/core/schema"
 	"github.com/mudler/LocalAI/core/services/voiceprofile"
 	"github.com/mudler/LocalAI/pkg/audio"
@@ -56,6 +58,9 @@ func TTSEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig 
 
 		if input.Voice != "" {
 			cfg.Voice = input.Voice
+			if !voiceprofile.IsReference(input.Voice) && !VoiceViewer(c).Admin && voiceprofile.UnsafeVoice(input.Voice) {
+				return echo.NewHTTPError(http.StatusBadRequest, "voice must be a voice profile or a voice of the model, not a path")
+			}
 			if voiceprofile.IsReference(input.Voice) {
 				profileID, valid := voiceprofile.ParseReference(input.Voice)
 				if !valid {
@@ -67,7 +72,7 @@ func TTSEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig 
 				if profiles == nil {
 					return echo.NewHTTPError(http.StatusInternalServerError, "voice profile store is unavailable")
 				}
-				profile, referencePath, release, err := profiles.LeaseAudio(c.Request().Context(), profileID)
+				profile, referencePaths, release, err := profiles.LeaseAudiosFor(c.Request().Context(), VoiceViewer(c), profileID)
 				if err != nil {
 					if errors.Is(err, voiceprofile.ErrNotFound) {
 						return echo.NewHTTPError(http.StatusNotFound, "voice profile not found")
@@ -75,7 +80,7 @@ func TTSEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig 
 					return fmt.Errorf("resolve voice profile: %w", err)
 				}
 				defer release()
-				cfg.Voice = referencePath
+				cfg.Voice = referencePaths[0]
 				if cfg.Language == "" && profile.Language != "" {
 					cfg.Language = profile.Language
 				}
@@ -83,6 +88,20 @@ func TTSEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig 
 					input.Params = make(map[string]string)
 				}
 				input.Params["ref_text"] = profile.Transcript
+				if supportsMultipleVoiceReferences(cfg.Backend) && len(referencePaths) > 1 {
+					references := make([]map[string]string, 0, len(referencePaths))
+					for index, path := range referencePaths {
+						references = append(references, map[string]string{"audio": path, "text": profile.References[index].Transcript})
+					}
+					encoded, err := json.Marshal(references)
+					if err != nil {
+						return fmt.Errorf("encode voice profile references: %w", err)
+					}
+					input.Params["multi_reference_cond"] = string(encoded)
+					if cfg.Backend == "audio-cpp" {
+						cfg.Voice = ""
+					}
+				}
 				xlog.Debug("Resolved saved voice profile", "id", profile.ID, "model", input.Model)
 			}
 		}
@@ -116,6 +135,10 @@ func TTSEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig 
 		if err != nil {
 			return err
 		}
+		// Every file of this answer (the output and its resampled and
+		// converted copies) goes once it is sent, for an incognito request.
+		written := []string{filePath}
+		defer func() { privacy.Discard(c.Request().Context(), written...) }()
 
 		// Resample to requested sample rate if specified
 		if input.SampleRate > 0 {
@@ -123,6 +146,7 @@ func TTSEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig 
 			if err != nil {
 				return err
 			}
+			written = append(written, filePath)
 		}
 
 		// Convert generated file to target format
@@ -131,10 +155,16 @@ func TTSEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader, appConfig 
 			return err
 		}
 
+		written = append(written, filePath)
 		filePath, contentType := audio.NormalizeAudioFile(filePath)
 		if contentType != "" {
 			c.Response().Header().Set("Content-Type", contentType)
 		}
+		written = append(written, filePath)
 		return c.Attachment(filePath, filepath.Base(filePath))
 	}
+}
+
+func supportsMultipleVoiceReferences(backendName string) bool {
+	return backendName == "fish-speech" || backendName == "audio-cpp"
 }
