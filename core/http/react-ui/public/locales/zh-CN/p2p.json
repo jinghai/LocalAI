@@ -29,7 +29,7 @@
       "body": "另一台 LocalAI 使用此实例的模型，可以是全部，也可以是你选择的模型。"
     },
     "worker": {
-      "title": "Worker",
+      "title": "工作节点",
       "body": "此集群的计算节点。它通过 P2P 加入并等待你的批准。"
     },
     "split": {
@@ -408,7 +408,7 @@
       "inFlightNote": "进行中的请求是本服务器的请求。集群中的每台服务器各自计数。",
       "col": {
         "instance": "实例",
-        "peer": "Peer ID",
+        "peer": "对等节点 ID",
         "path": "路径",
         "inFlight": "进行中",
         "models": "模型"
