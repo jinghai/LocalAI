@@ -546,6 +546,7 @@ help: ## Show this help.
 protogen: protogen-go
 
 protoc:
+	@if [ -x $(CURDIR)/protoc ]; then echo "[skip] protoc already present"; exit 0; fi
 	@OS_NAME=$$(uname -s | tr '[:upper:]' '[:lower:]'); \
 	ARCH_NAME=$$(uname -m); \
 	if [ "$$OS_NAME" = "darwin" ]; then \
