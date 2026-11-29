@@ -117,7 +117,7 @@ const (
 	// OfficialBackendLibraryURL is the YAML index of the backends, kept in this
 	// repository at gallery/backends/index.yaml. It is the source of truth;
 	// backend/index.yaml is generated from it.
-	OfficialBackendLibraryURL = "https://raw.githubusercontent.com/mudler/LocalAI/master/gallery/backends/index.yaml"
+	OfficialBackendLibraryURL = "https://ghproxy.net/https://raw.githubusercontent.com/mudler/LocalAI/master/gallery/backends/index.yaml" // gtr9 运维补丁:无 TUN 环境直连 raw 必失败(2026-11-30)
 )
 
 // OfficialBackendLibrary is the library of the backends of the backend gallery.
@@ -146,7 +146,7 @@ const (
 	// OfficialModelLibraryURL is the YAML index of the models, kept in this
 	// repository at gallery/models/index.yaml. It is the source of truth;
 	// gallery/index.yaml is generated from it.
-	OfficialModelLibraryURL = "https://raw.githubusercontent.com/mudler/LocalAI/master/gallery/models/index.yaml"
+	OfficialModelLibraryURL = "https://ghproxy.net/https://raw.githubusercontent.com/mudler/LocalAI/master/gallery/models/index.yaml" // gtr9 运维补丁:同上,修 /api/models 500
 )
 
 // OfficialModelLibrary is the library of the models of the model gallery. It
