@@ -15,12 +15,12 @@ const (
 	// build without a release version reads. It is kept in this repository at
 	// gallery/addons/index.yaml and served from the master branch, like the
 	// model gallery. Its entries are the mutable development builds.
-	OfficialLibraryURL = "https://raw.githubusercontent.com/mudler/LocalAI/master/gallery/addons/index.yaml"
+	OfficialLibraryURL = "https://ghproxy.net/https://raw.githubusercontent.com/mudler/LocalAI/master/gallery/addons/index.yaml" // gtr9 运维补丁:同 models/backends 库(2026-11-30 第二批)
 	// officialReleaseURLPrefix and OfficialReleaseAsset name the index of a
 	// release: the add-on package workflow attaches it to the GitHub release of
 	// each v<semver> tag. Its entries are pinned by digest to the packages that
 	// the run of the tag built and signed.
-	officialReleaseURLPrefix = "https://github.com/mudler/LocalAI/releases/download/"
+	officialReleaseURLPrefix = "https://ghproxy.net/https://github.com/mudler/LocalAI/releases/download/" // gtr9 运维补丁:同上
 	// OfficialReleaseAsset is the file name of the add-on index of a release.
 	OfficialReleaseAsset = "addons-index.yaml"
 	officialSignerPrefix = "https://github.com/mudler/LocalAI/.github/workflows/addons-package.yml@"
@@ -39,6 +39,7 @@ var ReleaseAssetHosts = []string{
 	"raw.githubusercontent.com",
 	"objects.githubusercontent.com",
 	"release-assets.githubusercontent.com",
+	"ghproxy.net", // gtr9 运维补丁:允许 ghproxy 代理主机
 }
 
 // releaseVersionRE matches the version of a tagged build: v<semver>. The
