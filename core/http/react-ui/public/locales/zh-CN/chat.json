@@ -89,16 +89,16 @@
     "manageTitle": "通过聊天管理 {{appName}}",
     "manageText": "可以请求安装模型、切换后端、编辑配置或检查状态。助手会总结操作并在更改任何内容前等待您确认。",
     "suggestionsManage": [
-      "已经安装了什么？",
-      "安装一个聊天模型",
-      "显示系统状态",
-      "更新一个后端"
+      "What is installed?",
+      "Install a chat model",
+      "Show system status",
+      "Update a backend"
     ],
     "suggestionsChat": [
-      "解释这是如何工作的",
-      "帮我写代码",
-      "总结一份文档",
-      "头脑风暴"
+      "Explain how this works",
+      "Help me write code",
+      "Summarize a document",
+      "Brainstorm ideas"
     ],
     "title": "我们来做些什么？",
     "try": "试试",

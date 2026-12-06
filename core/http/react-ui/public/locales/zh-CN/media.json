@@ -67,46 +67,46 @@
     "starters": {
       "images": [
         {
-          "label": "晨光中的港口",
-          "text": "晨光中的渔港，柔和色彩的房屋，绵长倒影，35 毫米胶片颗粒感"
+          "label": "Harbour at first light",
+          "text": "A fishing harbour at first light, pastel houses, long reflections, 35 mm film grain"
         },
         {
-          "label": "剪纸群山",
-          "text": "层叠的青绿色与琥珀色剪纸群山，轻柔薄雾"
+          "label": "Paper-cut mountains",
+          "text": "Paper-cut mountains in layered teal and amber, soft haze"
         },
         {
-          "label": "蕨类微距",
-          "text": "挂满露珠的蕨类微距照片，浅景深"
+          "label": "Macro fern",
+          "text": "Macro photo of a dew-covered fern, shallow depth of field"
         }
       ],
       "video": [
         {
-          "label": "雾林移镜",
-          "text": "日出时分，在雾气笼罩的松林中缓慢移动镜头"
+          "label": "Misty forest dolly",
+          "text": "Slow dolly through a misty pine forest at sunrise"
         },
         {
-          "label": "黑沙海浪",
-          "text": "海浪涌上黑色沙滩，无人机镜头"
+          "label": "Waves on black sand",
+          "text": "Waves rolling onto black sand, drone shot"
         }
       ],
       "tts": [
         {
-          "label": "欢迎词",
-          "text": "欢迎参加港口游览。第一班船六点出发，面包店五点开门。"
+          "label": "Welcome line",
+          "text": "Welcome to the harbour tour. The first boats leave at six, and the bakery opens at five."
         },
         {
-          "label": "发行说明",
-          "text": "3.2 版本已发布，新增更快的调度器，并修复了模型卸载问题。"
+          "label": "Release note",
+          "text": "Release 3.2 is out. It adds a faster scheduler and fixes the model unload bug."
         }
       ],
       "sound": [
         {
-          "label": "低保真钢琴",
-          "text": "低保真钢琴伴随雨滴敲打玻璃的声音"
+          "label": "Lo-fi piano",
+          "text": "Lo-fi piano with rain on glass"
         },
         {
-          "label": "松林风声",
-          "text": "风穿过松林的声音，不要音乐"
+          "label": "Wind in pines",
+          "text": "Wind through pines, no music"
         }
       ],
       "threed": [],

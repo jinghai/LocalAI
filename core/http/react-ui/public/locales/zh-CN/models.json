@@ -614,12 +614,12 @@
       "removing_other": "正在删除 {{count}} 个模型…",
       "removed_one": "已删除 {{count}} 个模型。",
       "removed_other": "已删除 {{count}} 个模型。",
+      "queued_one": "{{models}} 的删除已排队。它会在当前正在运行的模型操作结束后开始，在此之前文件仍保留在磁盘上。可在“活动”中查看进度。",
+      "queued_other": "{{count}} 个模型的删除已排队：{{models}}。它会在当前正在运行的模型操作结束后开始，在此之前文件仍保留在磁盘上。可在“活动”中查看进度。",
       "failed": "无法删除 {{model}}：{{message}}",
       "skipped": "以下模型已在此期间加载，未删除：{{models}}",
       "abandoned_one": "你已离开页面，因此未删除 {{count}} 个模型。",
-      "abandoned_other": "你已离开页面，因此未删除 {{count}} 个模型。",
-      "queued_one": "{{models}} 的删除已排队。它会在当前正在运行的模型操作结束后开始，在此之前文件仍保留在磁盘上。可在“活动”中查看进度。",
-      "queued_other": "{{count}} 个模型的删除已排队：{{models}}。它会在当前正在运行的模型操作结束后开始，在此之前文件仍保留在磁盘上。可在“活动”中查看进度。"
+      "abandoned_other": "你已离开页面，因此未删除 {{count}} 个模型。"
     }
   },
   "page": {
@@ -834,6 +834,25 @@
   },
   "placement": {
     "autofitUnloaded": "加载模型后可查看 llama.cpp 把它放在哪里。",
+    "autofit": {
+      "some": "由 llama.cpp 选择放置：{{total}} 层中的 {{gpu}} 层在 GPU 上。",
+      "all": "由 llama.cpp 选择放置：全部 {{total}} 层在 GPU 上。",
+      "someMoe": "由 llama.cpp 选择放置：{{total}} 层中的 {{gpu}} 层在 GPU 上，{{moe}} 层的专家在系统内存中。",
+      "allMoe": "由 llama.cpp 选择放置：全部 {{total}} 层在 GPU 上，{{moe}} 层的专家在系统内存中。",
+      "cpu": "由 llama.cpp 选择放置：全部 {{total}} 层在 CPU 上。",
+      "failed": "自动无法放置该模型，因此加载使用了模型文件中的值：{{reason}}",
+      "failedNoReason": "自动无法放置该模型，因此加载使用了模型文件中的值。",
+      "error": "自动无法测量该模型：{{reason}}",
+      "errorNoReason": "自动无法测量该模型。"
+    },
+    "streaming": {
+      "title": "磁盘流式加载已开启。",
+      "noFit": "该模型需要 {{need}} 系统内存，而可用的只有 {{avail}}，因此专家从 SSD 读取。",
+      "on": "流式加载设为“开”，因此即使模型能放入内存，专家也从 SSD 读取。",
+      "plain": "专家从 SSD 读取。",
+      "cache": "GPU 上的专家缓存为 {{size}}。",
+      "slow": "回复会变慢。"
+    },
     "title": "部署位置",
     "runOn": "运行此模型的设备",
     "modes": {
@@ -940,44 +959,25 @@
     },
     "undo": "撤销",
     "moe": {
-      "title": "Experts (MoE)",
-      "keepOn": "Keep experts on",
+      "title": "专家（MoE）",
+      "keepOn": "专家驻留位置",
       "modes": {
         "gpu": "GPU",
-        "some": "Some layers on CPU",
-        "all": "All on CPU"
+        "some": "部分层在 CPU",
+        "all": "全部在 CPU"
       },
-      "autoHint": "Auto-fit may move experts to system memory by itself. An explicit choice here overrides it.",
-      "layers": "Layers with experts on the CPU",
-      "sliderValue": "Experts of the first {{count}} of {{total}} layers on the CPU",
-      "sliderShort": "{{count}} of {{total}}",
-      "noSlider": "The layer count of this model is not reported, so there is no slider. Enter a number of layers.",
-      "cache": "Expert cache",
-      "cacheOff": "Off",
-      "cacheMib": "Expert cache in MiB",
+      "autoHint": "自动适配可能会自行将专家移到系统内存。此处显式选择可覆盖该行为。",
+      "layers": "专家在 CPU 上的层数",
+      "sliderValue": "{{total}} 层中前 {{count}} 层的专家放在 CPU 上",
+      "sliderShort": "{{count}}/{{total}}",
+      "noSlider": "此模型未报告层数，因此没有滑块。请输入层数。",
+      "cache": "专家缓存",
+      "cacheOff": "关闭",
+      "cacheMib": "专家缓存（MiB）",
       "cachePlaceholder": "MiB",
-      "cacheHint": "A cache on the GPU for experts held in system memory. It takes GPU memory. A cache that is too small thrashes. Experimental.",
-      "elsewhere": "Expert placement is set by other entries in the options list ({{entries}}). Change them in the full editor. This section leaves them as they are.",
-      "estimateNote": "The estimate does not include expert placement."
-    },
-    "autofit": {
-      "some": "由 llama.cpp 选择放置：{{total}} 层中的 {{gpu}} 层在 GPU 上。",
-      "all": "由 llama.cpp 选择放置：全部 {{total}} 层在 GPU 上。",
-      "someMoe": "由 llama.cpp 选择放置：{{total}} 层中的 {{gpu}} 层在 GPU 上，{{moe}} 层的专家在系统内存中。",
-      "allMoe": "由 llama.cpp 选择放置：全部 {{total}} 层在 GPU 上，{{moe}} 层的专家在系统内存中。",
-      "cpu": "由 llama.cpp 选择放置：全部 {{total}} 层在 CPU 上。",
-      "failed": "自动无法放置该模型，因此加载使用了模型文件中的值：{{reason}}",
-      "failedNoReason": "自动无法放置该模型，因此加载使用了模型文件中的值。",
-      "error": "自动无法测量该模型：{{reason}}",
-      "errorNoReason": "自动无法测量该模型。"
-    },
-    "streaming": {
-      "title": "磁盘流式加载已开启。",
-      "noFit": "该模型需要 {{need}} 系统内存，而可用的只有 {{avail}}，因此专家从 SSD 读取。",
-      "on": "流式加载设为“开”，因此即使模型能放入内存，专家也从 SSD 读取。",
-      "plain": "专家从 SSD 读取。",
-      "cache": "GPU 上的专家缓存为 {{size}}。",
-      "slow": "回复会变慢。"
+      "cacheHint": "GPU 上为存于系统内存的专家提供的缓存。会占用显存。缓存过小会频繁失效。实验性功能。",
+      "elsewhere": "专家放置由选项列表中的其他条目（{{entries}}）设定。请在完整编辑器中修改。本节保持其不变。",
+      "estimateNote": "估算不包含专家放置。"
     }
   },
   "remote": {

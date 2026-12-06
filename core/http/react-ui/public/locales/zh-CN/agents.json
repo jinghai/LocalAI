@@ -756,7 +756,7 @@
       "cap": "每日最多运行次数",
       "watches": "监控文件夹 {{folder}}",
       "acts": "权限",
-      "runLimit": "Time limit",
+      "runLimit": "时间限制",
       "project": "项目"
     },
     "edit": {
@@ -796,10 +796,10 @@
         "capDefault": "默认限制",
         "acts_one": "可使用 {{count}} 类操作",
         "acts_other": "可使用 {{count}} 类操作",
-        "runLimit": "{{limit}} a run at most"
+        "runLimit": "单次运行最多 {{limit}}"
       },
       "name": "名称",
-      "namePlaceholder": "daily-digest",
+      "namePlaceholder": "每日摘要",
       "model": "模型",
       "enabled": "已打开",
       "enabledHint": "关闭触发器会保留其计划，但不会运行。",
@@ -824,8 +824,8 @@
       "noAgent": "不使用智能体",
       "capHint": "此触发器每天最多可以发起的聊天数。留空使用默认值。",
       "watchNoFiles": "此智能体设置为“无文件”，此触发器的运行只会得知有文件到达，却无法打开。请在其编辑器中授予文件访问权限，或选择其他智能体。",
-      "runLimitHint": "The longest one run may take, such as 30m or 2h (1 minute to 24 hours). Empty uses the default. The administrator's limit is the ceiling: a longer value is cut to it.",
-      "runLimitPlaceholder": "default",
+      "runLimitHint": "单次运行的最长时间，如 30m 或 2h（1 分钟到 24 小时）。留空使用默认值。管理员设置的上限优先：超过的值会被截断。",
+      "runLimitPlaceholder": "默认",
       "agentInProject": "{{name}}（项目 {{project}}）",
       "projectAgentHint": "此智能体属于该项目。文件触发器默认监视项目文件。",
       "folder": {
