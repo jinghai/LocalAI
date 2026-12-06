@@ -4,11 +4,15 @@ NATIVE?=false
 
 GOCMD?=go
 GO_TAGS?=
-JOBS?=$(shell nproc --ignore=1)
+# macOS runners have no GNU nproc. An empty JOBS turns `cmake --build -j` into
+# an unlimited `make -j`, which starts every compile at once, makes the runner
+# swap and stretches the darwin build past the CI time limit. Fall back to
+# sysctl, and to a fixed count when neither tool is present.
+JOBS?=$(shell nproc --ignore=1 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 
 # stablediffusion.cpp (ggml)
 STABLEDIFFUSION_GGML_REPO?=https://github.com/leejet/stable-diffusion.cpp
-STABLEDIFFUSION_GGML_VERSION?=3b12781fac1a22eda27ad0f08d0884ef816f24d7
+STABLEDIFFUSION_GGML_VERSION?=f036d778c08c8dc7173adda072848cd89f22e47f
 
 CMAKE_ARGS+=-DGGML_MAX_NAME=128
 

@@ -4,7 +4,7 @@
     "edit": "模型编辑器"
   },
   "subtitle": {
-    "chooseModelType": "选择一个模型类型开始",
+    "chooseModelType": "选择模型类型以开始",
     "newModel": "新模型"
   },
   "actions": {
@@ -13,26 +13,26 @@
     "templates": "模板",
     "createModel": "创建模型",
     "saveChanges": "保存更改",
-    "saving": "保存中…",
+    "saving": "保存中...",
     "saved": "已保存",
-    "switchWarning": "切换标签页前请先保存或放弃更改。",
+    "switchWarning": "切换标签页前请保存或放弃更改。",
     "discardAndSwitch": "放弃并切换"
   },
   "tabs": {
     "interactive": "交互式",
     "yaml": "YAML",
-    "yamlDescription": "直接编辑 YAML。创建模型前必须在 YAML 中设置模型名称。"
+    "yamlDescription": "直接编辑 YAML。创建模型时必须在 YAML 中设置模型名称。"
   },
   "forms": {
     "modelName": {
       "label": "模型名称",
       "placeholder": "my-model-name",
-      "hint": "仅可使用字母、数字、连字符、下划线和点。"
+      "hint": "仅使用字母、数字、连字符、下划线和点。"
     },
     "empty": {
       "nav": "使用上方搜索栏添加字段",
-      "title": "尚未配置任何字段",
-      "text": "使用上方搜索栏查找并添加配置字段。"
+      "title": "尚未配置字段",
+      "text": "使用上方搜索栏查找和添加配置字段。"
     }
   },
   "proxyVision": {
@@ -40,6 +40,11 @@
     "hint": "当上游模型接受图片时打开。LocalAI 无法检查这一点。附加的图片随后会随消息一起发送给模型。"
   },
   "engineSettings": {
+    "prefill": {
+      "tokens": "每步令牌数（供专家使用）",
+      "tokensAuto": "随负载调整",
+      "tradeoff": "开启：读取长提示词时，其他对话卡顿更少。长提示词开始回答的时间更晚，许多长提示词同时到达时总速度会下降。"
+    },
     "title": "运行时调优",
     "leadNoCommand": "{{engine}} 加载和运行此模型的方式。留空的字段保持默认值。",
     "loading": "正在加载 {{engine}} 设置",
@@ -48,6 +53,7 @@
     "on": "开",
     "off": "关",
     "auto": "自动",
+    "fixed": "固定",
     "reset": "重置{{name}}",
     "groups": {
       "memory": "内存",
@@ -56,7 +62,8 @@
       "speed": "速度",
       "serving": "并发服务",
       "speculative": "推测解码",
-      "engine_advanced": "llama.cpp 高级选项"
+      "engine_advanced": "llama.cpp 高级选项",
+      "localai_patches": "LocalAI 加速补丁"
     },
     "fields": {
       "context_size": "上下文大小",
@@ -69,6 +76,7 @@
       "threads": "线程数",
       "options_threads_batch": "批处理线程数",
       "options_fit": "适配空闲内存",
+      "options_fit_stream": "磁盘流式加载",
       "options_no_op_offload": "不卸载运算",
       "parameters_temperature": "温度",
       "parameters_top_p": "Top-p",
@@ -79,7 +87,7 @@
       "options_ubatch": "微批大小",
       "options_paged_kv": "分页服务",
       "options_paged_preempt": "缓存满时暂停",
-      "options_prefill_budget": "预填充预算",
+      "options_prefill_budget": "读取长提示词时保持其他对话流畅",
       "backend_sampling": "GPU 采样",
       "options_kv_pool_tokens": "KV 池 token 数",
       "options_kv_output_reserve": "输出预留",
@@ -107,6 +115,7 @@
       "options_fit_params_min_ctx": "适配最小上下文",
       "options_n_cpu_ffn": "CPU 上的稠密 FFN 层",
       "options_moe_cache_cpu_share": "MoE 缓存 CPU 份额",
+      "options_moe_cache_host_mib": "MoE 缓存主机层 (MiB)",
       "options_lazy_mode": "延迟加载",
       "options_split_mode": "多 GPU 切分",
       "options_device": "设备",
@@ -131,6 +140,7 @@
       "options_spec_n_max": "最多草稿 token",
       "options_spec_n_min": "最少草稿 token",
       "options_spec_p_min": "草稿最低概率",
+      "options_spec_vocab_trim": "草稿词表",
       "options_spec_p_split": "分支概率",
       "options_draft_gpu_layers": "草稿 GPU 层数",
       "options_draft_threads": "草稿线程",
@@ -158,7 +168,25 @@
       "options_spec_lookup_cache_static": "静态 n-gram 缓存文件",
       "options_spec_lookup_cache_dynamic": "动态 n-gram 缓存文件",
       "draft_model": "草稿模型文件",
-      "options_spec_max_streams": "超过 N 个流时暂停草稿"
+      "options_spec_max_streams": "超过 N 个流时暂停草稿",
+      "options_localai_mmq_stream_k_order": "更快读取长提示词",
+      "options_localai_fa_ncols2": "部分模型更快读取提示词",
+      "options_localai_pdl_stage": "在较新的 NVIDIA GPU 上更快回答",
+      "options_localai_mmq_few_start": "少量并发请求时更快回答",
+      "options_localai_moe_group_small": "负载下更快的混合专家模型",
+            "options_localai_drop_page_cache": "释放内存中多余的模型副本",
+            "options_localai_fast_sample": "更快挑选下一个词",
+            "options_localai_graph_arenas": "减少词与词之间的准备工作",
+            "options_localai_split_gate": "Jetson Thor 上小模型回复更快",
+            "options_localai_small_k_inclusive": "Jetson Thor 上更多小模型回复更快",
+      "options_localai_rdna35_q6k_mmq": "AMD 上更快读取 Q6_K 模型的提示词",
+      "options_localai_rdna35_fa_wmma_nogqa": "AMD 上更多模型更快读取提示词",
+      "options_localai_metal_moe_fewrow": "Apple 上更快的混合专家模型",
+      "options_localai_metal_fa_gqa": "Apple 上长对话更快回答",
+      "options_localai_moe_stream": "内存放不下的模型更快处理提示词",
+      "options_localai_moe_prefetch": "内存放不下的模型提前读取下一批专家",
+      "options_spec_adaptive": "自适应草稿长度（旧选项）",
+      "options_spec_mode": "草稿长度"
     },
     "choices": {
       "load_mode": {
@@ -323,7 +351,9 @@
       "estimateShort": "估算",
       "approximateShort": "粗略估算",
       "moreShort": "+{{size}}",
-      "lessShort": "−{{size}}"
+      "lessShort": "−{{size}}",
+      "drafting": "草稿",
+      "placement": "放置"
     },
     "profiles": {
       "balanced": {
@@ -372,6 +402,56 @@
         },
         "short": "32+",
         "line": "适合批处理任务和大量用户。总吞吐量最高。"
+      },
+      "draftOff": {
+        "name": "关闭",
+        "short": "关闭",
+        "text": "不使用草稿：每个 token 都只由模型生成。",
+        "bestFor": "大量并行请求，以及速度对比。",
+        "line": "不使用草稿。"
+      },
+      "draftChat": {
+        "name": "聊天：草稿模型",
+        "short": "聊天",
+        "text": "小型草稿模型提出 token。草稿长度为自动：在服务过程中测量。",
+        "bestFor": "聊天和散文。",
+        "line": "带自动草稿长度的草稿模型，适合聊天和散文。",
+        "note": "请在下方的草稿部分选择草稿模型。"
+      },
+      "draftCode": {
+        "name": "代码编辑：n-gram",
+        "short": "代码",
+        "text": "N-gram 起草提出上下文中已有的文本。无需额外模型。草稿长度保持固定。",
+        "bestFor": "代码编辑及其他重复输入内容的输出。",
+        "line": "固定草稿长度的 N-gram 起草，适合代码编辑。"
+      },
+      "draftMtp": {
+        "name": "MTP",
+        "short": "MTP",
+        "text": "由模型的多 token 预测头起草，使用 LocalAI 为 MTP 设定的值。仅适用于带 MTP 头的模型。",
+        "bestFor": "带 MTP 头的模型：无需加载第二个模型。",
+        "line": "由模型自身的 MTP 头起草。"
+      },
+      "placementAuto": {
+        "name": "自动（推荐）",
+        "short": "自动（推荐）",
+        "text": "llama.cpp 在加载时让模型适应空闲内存：决定多少层放到 GPU 上，以及哪些 MoE 专家留在系统内存中。",
+        "bestFor": "大多数模型。只有需要手动放置模型时才更改。",
+        "line": "llama.cpp 在加载时按空闲内存放置模型。"
+      },
+      "patchesRecommended": {
+        "name": "推荐（默认）",
+        "short": "推荐（默认）",
+        "text": "每个 LocalAI 加速补丁都按自己的默认值行事：只在测得更快的硬件上运行，其他地方不运行。",
+        "bestFor": "大多数模型。",
+        "line": "每个补丁自行决定。模型文件中不设置任何开关。"
+      },
+      "patchesUpstream": {
+        "name": "上游 llama.cpp",
+        "short": "上游 llama.cpp",
+        "text": "关闭所有 LocalAI 加速补丁，用于与上游 llama.cpp 对比或调试。",
+        "bestFor": "速度对比和错误报告。",
+        "line": "所有补丁都已关闭。模型运行上游代码。"
       }
     },
     "choiceHints": {
@@ -452,12 +532,18 @@
           "options_spec_p_min": {
             "label": "接受阈值",
             "hint": "预测头的把握低于此值时停止草稿，取值 0 到 1。"
+          },
+          "options_spec_vocab_trim": {
+            "label": "草稿词表",
+            "hint": "MTP 头为每个草稿 token 评分的 token ID 数量。Auto 会选取常用 ID 的短列表，并在短列表与完整词表中保留更快的一个。Off 对所有 ID 评分。模型仍会在完整词表上校验每个草稿 token，因此输出不会改变。"
           }
         }
       },
       "streams": {
         "label": "超过 N 个流时暂停草稿",
-        "hint": "同时生成的请求多于此值时暂停草稿，负载下降后恢复。0 表示从不暂停。"
+        "hint": "同时生成的请求多于此值时暂停草稿，负载下降后恢复。0 表示从不暂停。",
+        "autoDefault": "MTP 为 1，其他草稿方式为 0",
+        "autoHint": "自动模式下，MTP 每次只为一个请求起草：要让更多请求起草，请设置更大的数值（0 表示从不暂停），或选择关闭以停止起草。其他草稿方式不会暂停：自动模式只在更快时保留草稿。"
       },
       "picker": {
         "label": "草稿模型",
@@ -491,6 +577,30 @@
         "split": "（{{weights}} 权重，以及 {{context}} 个 token 时的 {{kv}} KV 缓存）。",
         "none": "此模型没有估算。",
         "unmatched": "没有估算：大约为文件大小加上与模型上下文一样大的 KV 缓存。"
+      },
+      "length": {
+        "label": "草稿长度",
+        "choices": {
+          "auto": "自动",
+          "adaptive": "自适应",
+          "fixed": "固定"
+        },
+        "docs": {
+          "auto": "在服务过程中测量：当前负载下起草更快时才起草，并为每次草稿选择长度。",
+          "adaptive": "始终起草，并在最大草稿 token 数以内选择每次的长度。",
+          "fixed": "始终按最大草稿 token 数起草，与 llama.cpp 相同。"
+        },
+        "auto": {
+          "upTo": "自动：最多 {{count}} 个 token",
+          "drafts": "自动：当前负载下起草更快时，{{engine}} 最多起草 {{count}} 个 token；否则不使用起草器直接解码。",
+          "draftsNoCount": "自动：当前负载下起草更快时，{{engine}} 才起草；否则不使用起草器直接解码。",
+          "adaptive": "自动：自适应长度",
+          "fixed": "自动：固定长度",
+          "off": "自动：不起草",
+          "flag": "由传给引擎的参数决定。"
+        },
+        "override": "此模型已设为{{mode}}。",
+        "notLoaded": "加载模型后即可查看自动模式的行为。"
       }
     },
     "memory": {
@@ -523,6 +633,83 @@
     "flags": {
       "show": "显示 {{engine}} 参数"
     },
-    "more": "更多"
+    "more": "更多",
+    "groupLeads": {
+      "localai_patches": "LocalAI 为 llama.cpp 增加的额外提速功能。设为自动时，每项只在有帮助的地方使用。仅在比较速度或排查问题时关闭某一项。选择上游 llama.cpp 可全部关闭以便对比。更改在下次加载模型时生效。"
+    },
+    "fieldDetails": {
+      "options_localai_mmq_stream_k_order": "提示词处理：当量化矩阵乘法的分块多于 GPU 块时，列分块放在最外层循环遍历，使读取相同权重行的 GPU 块在 L2 中共享这些行。移植自 llama.cpp 尚未合并的 pull request。自动仅在 GB10 上启用，micro-batch 为 256 和 512 时提示词处理快 2% 到 13%。开对所有 NVIDIA GPU 启用，而公开的独立显卡测试显示性能下降。关运行上游代码。两种顺序的结果略有差异。",
+      "options_localai_fa_ncols2": "针对 head 分组需要大量填充的模型（例如每个 KV head 对应 5 或 6 个 query head），32 个 token 及以上的提示词处理：flash attention 选择填充最少的分块宽度。移植自 llama.cpp 尚未合并的 pull request。自动仅在 GB10 上启用，Qwen3-14B 的提示词处理快 11% 到 13%。开对所有 NVIDIA GPU 启用，而其作者报告在一块独立显卡上部分 batch 大小和掩码的速度约为原来的一半。关运行上游代码。",
+      "options_localai_pdl_stage": "量化 mat-vec 内核在等待前一个内核之前，先把权重预取到 L2。解码在 GB10 上快 3% 到 14%，在 Thor 上约快 6%，结果完全相同。",
+      "options_localai_mmq_few_start": "每步 2 到 8 个 token 时（多路解码或验证窗口），量化矩阵乘法在每种 GPU 上测得最快的列数处从 mat-vec 内核切换到少行 MMQ 内核。GB10：Qwen3-8B 和 Llama-3.1-8B Q4_K_M 在 2 路并发时解码快 4%。Thor：2 路时快 12%，3 路时快 28%。",
+      "options_localai_moe_group_small": "每步 2 到 8 个 token 的 MoE 模型：路由到同一专家的所有 token 共用一次该专家的读取。自动仅对 GB10 上的 MXFP4/Q5_0 专家启用，gpt-oss-20b 在 4 到 8 路并发时解码快 6.5% 到 12.3%。开对所有 GPU 上每种受支持的类型启用，这在 Thor 上更慢。关运行上游代码。",
+      "options_localai_drop_page_cache": "在与 CPU 共享内存的 GPU 上，从文件读取的模型会在页缓存中留下第二份权重。此选项在加载模型时丢弃这份副本，权重只占用一次内存，因此可以容纳更大的模型或上下文。速度不变。再次加载同一模型时会重新从磁盘读取文件。",
+      "options_localai_fast_sample": "采样直接从输出行中取出最大的 logits，而不是在整个词表上构建并排序候选列表。采样得到的 token 相同。在 GB10 上用 Qwen3-8B 以 1 和 8 个流解码快 2.7% 到 3.8%；在 Thor 上差异在噪声范围内。",
+      "options_localai_graph_arenas": "解码和推测验证步骤为每种批次形状保留计算图，而不是在流数或草稿 token 数变化时重建。这是一个尚未合并的 llama.cpp 拉取请求的回移。使用草稿模型时，GB10 上 Qwen3-8B 解码快 5% 到 8%；普通解码和 MTP 不变或更快。",
+      "options_localai_split_gate": "行较短的模型（小模型）的解码：矩阵向量内核在单独的循环中读取 gate 权重。回移植自一个尚未合并的 llama.cpp pull request，结果完全相同。“自动”只在 Jetson Thor 上启用，在那里 Qwen2.5 1.5B 和 3B 的解码快了 3% 到 4%。“开”在所有带有该内核的 GPU 上启用：GB10 上没有变化，其作者报告在 RTX 3060 上快 11% 到 21%，LocalAI 未做测量。“关”运行上游代码。",
+      "options_localai_small_k_inclusive": "行长度正好处于短行上限的模型（例如 Q4_K 的 2048 个值）的解码：它们也使用短行矩阵向量内核。取自一个尚未合并的 llama.cpp pull request 的早期版本，结果完全相同。“自动”只在 Jetson Thor 上启用，在那里 Qwen2.5-3B Q4_K_M 解码快 18%，OLMoE 快 7%，与 gate 权重循环一起分别为 22% 和 18%。“开”在所有带有该内核的 GPU 上启用：GB10 上慢 1% 到 3%。“关”运行上游代码。",
+      "options_localai_rdna35_q6k_mmq": "提示词为 257 到 512 个 token 时，Q6_K 权重使用量化矩阵乘内核，而不是先反量化再用 hipBLAS 矩阵乘。在 Strix Halo 上，8B 的 Q6_K 模型提示词处理快 8.7% 到 10.1%。",
+      "options_localai_rdna35_fa_wmma_nogqa": "没有分组查询注意力（GQA）的模型，例如 OLMoE，在 WMMA Flash Attention 内核上运行提示词注意力。在 Strix Halo 上，OLMoE 的提示词处理快 2% 到 6%。",
+      "options_localai_metal_moe_fewrow": "使用 Q8_0 专家的 MoE 模型：路由到同一专家的 8 到 31 个 token 共用一次权重读取。OLMoE 在 8 到 16 条序列时解码快 1.5 到 1.7 倍。",
+      "options_localai_metal_fa_gqa": "当 KV 达到 4096 个 token 时，解码注意力为一个 GQA 组的所有查询头只读取每个 K/V 元素一次。在 32K 上下文时最多快 1.10 倍。",
+      "options_localai_moe_stream": "当 MoE 模型放不进内存时，专家权重留在模型文件中，MoE 缓存保存正在使用的专家。提示词每 4096 个 token 用多个线程读取每个专家一次，而不是逐个缺页读取。在 GB10 上，提示词比从映射在 CPU 上计算专家快 1.6 到 1.7 倍，比关闭时快 2.5 到 5 倍，输出相同，峰值内存减半。关闭时像以前一样流式读取整个映射。",
+      "options_localai_moe_prefetch": "部分从磁盘运行的 MoE 模型在某一层读取提示词时，会把下一层最常用的专家从磁盘读入从 MoE 缓存设备层划出的 384 MiB 主机内存，读取量以磁盘在这段时间内能读完的为限。在 GB10、Jetson Thor 和 16 GB Apple M4 上，从磁盘读取的提示词快 1.09 到 1.20 倍，模型在页缓存中时为 0.99 到 1.06 倍，输出相同，生成速度相差不到 2%。关闭时每个专家在该层需要时才读取。"
+    },
+    "fieldHints": {
+      "options_localai_mmq_stream_k_order": "长提示词能稍早开始回答；自动模式仅在 NVIDIA GB10（DGX Spark）上使用。如果需要与不使用时完全一致的结果，请关闭，因为结果可能有极小差异。",
+      "options_localai_fa_ncols2": "Qwen3-14B 等部分模型能更早读完提示词；自动模式仅在 NVIDIA GB10（DGX Spark）上使用。如果提示词处理变慢（其他 NVIDIA 显卡可能出现），请关闭。",
+      "options_localai_pdl_stage": "回答生成更快，结果完全相同。",
+      "options_localai_mmq_few_start": "在 NVIDIA GB10 或 Thor 上同时处理几个请求时，回答更快。",
+      "options_localai_moe_group_small": "gpt-oss 等混合专家模型在多个请求同时运行时回答更快。建议保持自动：只在测得更快的地方使用，设为开在其他地方可能更慢。",
+            "options_localai_drop_page_cache": "在处理器与 GPU 共享内存的设备上，可容纳更大的模型或上下文。如果经常重新加载同一模型并希望更快启动，请关闭。",
+            "options_localai_fast_sample": "回答生成略快，选出的词相同。",
+            "options_localai_graph_arenas": "回答略快，主要在使用草稿模型时。",
+            "options_localai_split_gate": "小模型在 NVIDIA Jetson Thor 上写回复略快，结果完全相同。“自动”只在该设备上使用。",
+            "options_localai_small_k_inclusive": "部分小模型（例如 Qwen2.5-3B）在 NVIDIA Jetson Thor 上写回复明显更快，结果完全相同。“自动”只在该设备上使用。",
+      "options_localai_rdna35_q6k_mmq": "在 Strix Halo 等 AMD RDNA3.5 显卡上，使用 Q6_K 模型文件时更早读完提示词。",
+      "options_localai_rdna35_fa_wmma_nogqa": "OLMoE 等部分模型在 AMD RDNA3.5 显卡上稍早读完提示词。",
+      "options_localai_metal_moe_fewrow": "Q8_0 格式的混合专家模型在 Apple GPU 上能更快地回答大量请求。",
+      "options_localai_metal_fa_gqa": "在 Apple GPU 上，当对话或文档较长时回答更快。",
+      "options_localai_moe_stream": "部分从磁盘运行的混合专家模型能更早读完提示词，且占用内存更少。",
+      "options_localai_moe_prefetch": "部分从磁盘运行的混合专家模型在相同内存下更早读完提示词。",
+      "options_fit_stream": "模型无法放入系统内存时的处理方式。自动仅在模型无法放入内存时，才从 SSD 读取专家。开始终从 SSD 读取专家。关拒绝加载这样的模型并给出明确的错误，而不是从 SSD 读取。整个实例的默认值是环境变量 LOCALAI_FIT_STREAM，本设置优先于它。流式加载只从 SSD 读取，从不写入。"
+    },
+    "hardware": "只改变 {{hardware}}。在其他硬件上此设置不起作用。",
+    "patches": {
+      "environment": {
+        "off": "服务器环境固定为关闭（{{env}}）。模型设置不生效。",
+        "on": "服务器环境固定为开启（{{env}}）。模型设置不生效。"
+      },
+      "backToAutomatic": "恢复为自动",
+      "override": {
+        "off": "已为此模型设为关闭。",
+        "on": "已为此模型设为开启。"
+      },
+      "auto": {
+        "plain": "自动",
+        "unused": "自动：此处未使用",
+        "unusedMmap": "自动：mmap 下不使用",
+        "onTypes": "自动：对 {{types}} 开启",
+        "offHardware": "自动：此硬件上关闭",
+        "onHardware": "自动：此硬件上开启",
+        "offGpu": "自动：此 GPU 上关闭",
+        "onGpu": "自动：此 GPU 上开启"
+      },
+      "unused": "此硬件上不使用（{{count}}）",
+      "all": "全部开关（{{count}}）",
+      "forHardware": "适用于此硬件的开关（{{count}}）",
+      "forGpu": "适用于此 GPU 的开关（{{count}}）",
+      "setHere": "本模型中已设置：{{count}} 个。",
+      "counts": "已加载的模型：{{on}} 个开启，{{off}} 个关闭，{{unused}} 个未使用。",
+      "notLoaded": "加载模型后可查看哪些适用于此 GPU。",
+      "memory": {
+        "separate": "{{name}}，独立显存",
+        "shared": "{{name}}，共享内存"
+      },
+      "detected": "检测到：{{devices}}",
+      "unusedHere": "此处未使用（{{count}}）",
+      "mmapNote": "未使用，因为模型文件是内存映射（mmap）的。只有当模型被读入内存时它才会释放内存。",
+      "title": "配置"
+    }
   }
 }

@@ -28,13 +28,15 @@ An engine description has these parts:
 |---|---|
 | ID and name | A stable id, for example `llama-cpp`, used in the API routes, and a display name, for example `llama.cpp`. |
 | Backends | The model backend names the engine serves: exact names, families (a name and its hardware builds, such as `cuda12-llama-cpp`), names to exclude, and whether a model with no backend uses this engine. |
-| Flag table | One row per setting: a key, where the value goes (a YAML key or an `options` entry), the option name and its aliases, the command-line spellings, the type, the allowed values, the limits, the default, a doc line and the editor group. |
+| Flag table | One row per setting: a key, where the value goes (a YAML key or an `options` entry), the option name and its aliases, the command-line spellings, the type, the allowed values, the limits, the default, a doc line and the editor group. A string setting that otherwise takes a whole number can list named values (`named`, for example `auto` and `0` shown as Off): the editor shows them as choices next to a Fixed choice with a number box. Optional: `Env`, the environment variable the backend sets from a LocalAI-only option, and `Hardware`, the hardware the setting changes (the editor shows it as a tag beside the label). |
 | Groups | The editor sections, in the order the editor draws them. |
 | Combined controls | Optional. One control that writes several settings, such as a load mode that writes `mmap`, `mmlock` and `direct_io`. |
-| Presets | Optional. Whole-setup starting points. A preset marked as a profile is one of a set of exclusive setups over the same keys; the editor shows the profiles of each `Set` as one choice and reads the current one back from the file. A profile can give other values per memory kind (`Memory`: unified, discrete, system), with a floor on the memory size and `Tight` values for when the estimate does not fit. A `null` value in a preset unsets the key. |
+| Presets | Optional. Whole-setup starting points. A preset marked as a profile is one of a set of exclusive setups over the same keys; the editor shows the profiles of each `Set` as one choice and reads the current one back from the file. A profile of the `drafting` set names a
+drafting mode (`DraftMode`), which the editor writes through the `drafting`
+capability before the settings. A profile can give other values per memory kind (`Memory`: unified, discrete, system), with a floor on the memory size and `Tight` values for when the estimate does not fit. A `null` value in a preset unsets the key. A profile can also remove `options` entries that another part of LocalAI writes (`Clears`, names from `ReservedOptions`); it is current only while none of them is in the file. |
 | Memory | Optional. What each memory kind means, the kind to assume when the host is unknown, the share of memory an estimate may take, and advice for a control per kind (for example the load mode on unified memory). |
 | Estimate | Optional. Maps the fields of `POST /api/models/vram-estimate` (`context_size`, `gpu_layers`, `cache_type_k`, `cache_type_v`, `batch`, `ubatch`) to flag keys, so the editor can show what a setup costs in memory. |
-| Capabilities | Optional features. `command-line`: the engine reads a pasted command and writes the command of a config. `tensor-placement`: the engine builds and reads an `options` entry that keeps MoE expert tensors on the CPU. `drafting`: the engine describes its speculative decoding as a few modes, each with the drafting kinds it reads back, the fields it shows and the values it writes. |
+| Capabilities | Optional features. `command-line`: the engine reads a pasted command and writes the command of a config. `tensor-placement`: the engine builds and reads an `options` entry that keeps MoE expert tensors on the CPU. `drafting`: the engine describes its speculative decoding as a few modes, each with the drafting kinds it reads back, the fields it shows and the values it writes, plus an optional draft length choice (`Length`) drawn under every mode except Off: an enum setting, its value for automatic and for off, and an older bool setting that it replaces. |
 
 The editor draws the fields, groups, combined controls and presets from the
 schema of the engine. It shows the command preview and the paste box only for
@@ -73,7 +75,9 @@ To add the runtime settings of another engine:
    `engineSettings` in the `modelEditor` namespace of the React UI (profiles
    go under `engineSettings.profiles`, with an optional `note`, `bestFor`,
    `short` for the label of the choice, and `memory.<kind>` for the note of a
-   memory kind; memory kinds and advice go under `engineSettings.memory`). Without a
+   memory kind; memory kinds and advice go under `engineSettings.memory`).
+   A translated field hint goes under `engineSettings.fieldHints`, and a line
+   under a group title under `engineSettings.groupLeads`. Without a
    translation, the editor shows the name or the English text of the schema.
 10. Document the settings in a section of this page.
 
@@ -119,15 +123,20 @@ with a warning.
 |---|---|
 | Paged serving | `options: [paged_kv:true]` (also read as `paged_serving`) |
 | Pause on a full cache | `options: [paged_preempt:false]` |
-| Prefill budget | `options: [prefill_budget:N]` or `prefill_budget:auto` (also read as `max_prefill_tokens`) |
+| Keep other chats responsive while long prompts are read | Default (no entry), On or Off: `options: [prefill_budget:auto]` or `prefill_budget:0`. While it is on, the tokens per step box writes `prefill_budget:N` (also read as `max_prefill_tokens`) |
 | KV pool tokens | `options: [kv_pool_tokens:N]` |
 | Output reserve | `options: [kv_output_reserve:N]` (default 256) |
 | GPU sampling | `options: [backend_sampling:auto]` or `options: [backend_sampling:on]` |
 | GPU sampling minimum slots | `options: [backend_sampling_min_slots:N]` (default 16) |
 | Grammar engine | `options: [grammar_engine:auto]`, `gbnf` or `llguidance` (default auto; `llguidance` also covers the tool-call grammars of the chat template) |
 | Recurrent state snapshots | `options: [n_rs_seq:N]` (also read as `rs_seq`) |
+| Disk streaming | `options: [fit_stream:off]` (`auto`, `on` or `off`; the default is `auto`, and the default of the whole instance is the environment variable `LOCALAI_FIT_STREAM`) |
 
 A backend build without these features ignores the options.
+
+**Bundled engram placement.** With automatic memory fitting and `fit_stream:auto`, the llama.cpp backend checks the bundled `per_layer_token_embd.weight` across the GGUF shards before loading weights. The loader must mark the table for lazy reading; a tensor name alone is not enough. This includes Qwen4, DeepSeek 4.1, Gemma 4 and HY-V4-Flash models with a per-layer table. If keeping the table resident is the only obstacle at the requested context, the loader can map it on the CPU and read rows on demand. The log gives the stored table size in bytes and distinguishes `file-backed` (a fit intervention) from `loader-default`: upstream lazy mode already maps marked tables larger than 4 GiB on supported systems, even with ample memory.
+
+This policy uses the existing host reserve (2 GiB), cgroup-v2 headroom where available, and the per-device fit targets. It is not a hard RAM cap: the OS decides which mapped pages stay resident. Missing estimates, an explicit replacement shard, a matching placement rule, incompatible load settings, or a joint draft fit leave the existing fit path in control. A matching GPU placement rule takes precedence even when upstream lazy mode would normally map the table on CPU. An explicit CPU placement can still use lazy mmap. No different quantization or separate table file is needed.
 
 **GPU sampling** is one choice in the Speed group:
 
@@ -205,9 +214,11 @@ the model's backend is `llama-cpp` (or a build of it, or no backend at all),
 the **Interactive** tab has a **Runtime tuning** section with the badge
 `llama.cpp`.
 
-- **Quick setup.** Two choices at the top of the section: the **Batch**
-  (Balanced, Long prompts or **Custom**) and the **Concurrency** (Default, 8,
-  16 or 32+ streams). The chosen setup has one line that says what it is for.
+- **Quick setup.** Four choices at the top of the section: the **Placement**
+  (**Auto (recommended)** or **Custom**), the **Batch** (Balanced, Long prompts
+  or **Custom**), the **Concurrency** (Default, 8, 16 or 32+ streams) and the
+  **Drafting** (Off, Chat, Code or MTP, see
+  [Drafting setups](#drafting-setups)). The chosen setup has one line that says what it is for.
   Each other setup shows how much more (+) or less (−) memory it needs than
   the current values; a setup with about the same memory shows no figure. The
   figure is an estimate of the KV cache and the compute buffers, beside the
@@ -241,6 +252,7 @@ the **Interactive** tab has a **Runtime tuning** section with the badge
 
   | Setup | Unified memory | Discrete GPU | No GPU |
   |---|---|---|---|
+  | **Auto (recommended)** | Removes `gpu_layers`, the tensor placement (`-ot` and its other names), `n_cpu_ffn`, `moe_cache_cpu_share`, `fit`, and the MoE entries of the Placement section (`cpu_moe`, `n_cpu_moe`, `moe_cache_mib`). llama.cpp's fitting then decides, when the model loads, how many layers go to the GPU and which MoE experts stay in system memory. | Same. | Same. |
   | **Balanced** | Removes `parameters.batch` and `ubatch`. | Same. | Same. |
   | **Long prompts** | `parameters.batch: 2048`, `ubatch:2048`. | `parameters.batch: 2048`, `ubatch:1024` (the compute buffer must fit one card). | `parameters.batch: 2048`, `ubatch:512`. |
   | **Default** | Removes `parallel`, `paged_kv`, `paged_preempt`, and what a stream setup wrote. | Same. | Same. |
@@ -260,15 +272,20 @@ the **Interactive** tab has a **Runtime tuning** section with the badge
   mmap on CUDA, ROCm and Vulkan integrated GPUs, where a mapped model is held
   twice while it is copied to the GPU.
 
-  Batch and concurrency setups touch different settings, so one does not undo
-  the other. Within one choice, a switch removes only what the previous setup
+  **Auto** is the placement of a model that sets none of these. Setting any of
+  them, in a field, in the tensor placement block, in the Placement section or
+  with a preset such as **Big MoE on a small GPU**, shows **Custom**: you place
+  the model by hand.
+
+  Placement, batch, concurrency and drafting setups touch different settings,
+  so one does not undo the other. Within one choice, a switch removes only what the previous setup
   wrote: a flash attention value that you set stays. The choice shows the
   setup the file holds. A file with any other value of these settings shows
   **Custom**. **Custom** changes nothing: set the fields yourself. The section
   lists the settings a setup changed, with **Undo**.
 - **Fields.** Every option the llama.cpp backend of LocalAI reads has a field,
-  in the groups Memory, Speed, Concurrent serving, Sampling defaults and Chat
-  template, and in the Drafting section below. Rarely used or risky options
+  in the groups Memory, Speed, LocalAI speed patches, Concurrent serving,
+  Sampling defaults and Chat template, and in the Drafting section below. Rarely used or risky options
   are in a group that starts closed, **Advanced llama.cpp options** (for example
   `context_shift`, `cont_batching` and `kv_unified`, which turn paged serving
   off). A file that uses another name of an option (an alias such as
@@ -282,6 +299,10 @@ the **Interactive** tab has a **Runtime tuning** section with the badge
   setting out of the file. A value that does not fit the type or the range is
   marked, and **Save** stays off until you correct it.
 - **Drafting (speculative decoding).** See [Drafting](#drafting).
+- **LocalAI speed patches.** What the loaded model detected, a **Profile**
+  choice (**Recommended** or **Upstream llama.cpp**) and, folded, one switch for
+  each speed patch of LocalAI's llama.cpp that can be turned off. See
+  [LocalAI speed patches](#localai-speed-patches).
 - **Load mode.** One choice for `mmap`, `mmlock` and `direct_io`, as in the
   load mode table.
 - **Tensor placement.** Off by default. See [Tensor placement](#tensor-placement).
@@ -290,7 +311,8 @@ the **Interactive** tab has a **Runtime tuning** section with the badge
   **Max context** (128K context, flash attention, 8-bit KV cache) and **Low
   VRAM** (4K context, 4-bit KV cache, a small micro-batch). The section lists
   each setting it changed, with **Undo**. A setting you edit after the preset
-  keeps your value when you undo.
+  keeps your value when you undo. Turning every LocalAI speed patch off is a
+  choice of the **LocalAI speed patches** group, not a preset.
 - **Command preview.** The `llama-server` command that matches the form, with a
   **Copy** button. It follows your edits.
 - **Advanced options.** The other entries of `options`, one per row. An entry
@@ -313,13 +335,63 @@ tuning sets it up with one choice, so you do not need the llama.cpp flags.
 | **Off** (default) | Removes `spec_type`, `draft_model` and the drafting fields. For a model with an MTP head, it writes `spec_type:none`. | Normal chat. |
 | **N-gram** | `options: [spec_type:ngram-mod]` | Output that repeats its input, such as code edits or long quotes. It needs no extra model and no extra memory. On normal chat it gains little and can cost a few percent. |
 | **Draft model** | `draft_model: <file of the model you pick>`. llama.cpp reads the kind from the draft file. | A small model of the same family, for example a 0.6B or 1B model for a large model of the same series. It loads beside the model and uses its own memory. |
-| **MTP** | `options: [spec_type:draft-mtp, spec_n_max:6, spec_p_min:0.75]` | Only for a model whose file has a multi-token prediction head. LocalAI turns MTP on for such a model when the file sets no `spec_type`, and the section shows it as on by default. |
+| **MTP** | `options: [spec_type:draft-mtp]` | Only for a model whose file has a multi-token prediction head. LocalAI turns MTP on for such a model when the file sets no `spec_type`, and the section shows it as on by default. |
 
 Each mode shows only the fields that matter for it: the fewest and most draft
 tokens (`spec_ngram_mod_n_min` and `spec_ngram_mod_n_max` for N-gram,
 `spec_n_min` and `spec_n_max` for a draft model), the acceptance threshold
 (`spec_p_min`) and **Pause drafting above N streams** (`spec_max_streams`, 0
-never pauses). The other drafting options are under **More drafting options**.
+never pauses; on Automatic it defaults to 1 for MTP and to 0 for the other
+drafters, since Automatic already decides per number of streams; on Adaptive
+and Fixed it defaults to 4). On Automatic, the field shows the value the loaded
+model reports. To let more requests draft with MTP, type a higher number, or 0
+to never pause. To stop drafting, choose **Off**. The other drafting options are under **More drafting options**.
+
+**Draft vocabulary** (`spec_vocab_trim`) shows under MTP. The head that drafts
+scores every token of the vocabulary for each drafted token, which on a model
+with a vocabulary of about 250,000 tokens is the largest weight a drafting step
+reads. With **Auto** (the default) it scores a shortlist of the common tokens
+instead, an eighth of the vocabulary, and the server keeps whichever of the
+shortlist and the full vocabulary is faster for the text it is generating: it
+measures both in alternating windows of steps, so a conversation in a language
+the shortlist does not cover goes back to the full vocabulary. **Off** scores
+every token; a size (16384 to 65536) fixes the shortlist. The model still
+checks every drafted token over the whole vocabulary, so the answers do not
+change; only the number of accepted drafts, and so the speed, can.
+
+**Draft length** (`spec_mode`) shows under every mode except Off. It has
+three choices:
+
+| Choice | What it writes | What llama.cpp does |
+|---|---|---|
+| **Automatic** (default) | Nothing. | It chooses among plain decoding, drafts of the limit and drafts of half the limit, and keeps the fastest for the current load. It measures the step time of each choice and the acceptance of the current requests while it serves. In plain decoding the drafter rests; an MTP, EAGLE3 or DFlash drafter reads 32 batches before it drafts again. |
+| **Adaptive** | `spec_mode:adaptive` | It always drafts, and picks each draft length up to the most draft tokens. |
+| **Fixed** | `spec_mode:fixed` | It always drafts the most draft tokens, as upstream llama.cpp does. |
+
+The speed of Automatic is measured while serving, so this page gives no
+numbers for it.
+
+When the model does not set `spec_n_max`, Automatic picks the limit: 16 for a
+draft model, 6 for MTP (with `spec_p_min` 0.75), and 16 for DFlash-family
+drafters, but never more than their block size minus 1. N-gram drafting keeps
+its own limits. MTP drafts only while one request decodes: with more, plain
+decoding was as fast or faster on a GB10, and the head costs time even when
+it does not draft.
+
+After the model loads, the editor shows what llama.cpp reported, for example
+**Automatic: up to 6 tokens**. Before the model loads, it asks you to load it.
+The report is the decision at load time. The choice between drafting and plain
+decoding changes with the load, and only the backend log shows it (lines that
+start with `spec_auto: chose`).
+
+When the file sets a choice, the editor offers **Back to Automatic**, which
+removes `spec_mode` and `spec_adaptive`. The older option `spec_adaptive` still
+works: `true` reads as Adaptive and `false` as Fixed. `spec_mode` wins when the
+file has both. A change in the editor writes `spec_mode` and removes
+`spec_adaptive`.
+
+`spec_mode:off` turns drafting off even when a drafter is set. The editor shows
+such a file as the **Off** mode.
 
 For **Draft model**, pick one of the installed models that llama.cpp runs.
 Models of the same family as this one come first. The section then shows:
@@ -337,6 +409,158 @@ fields.
 
 `spec_max_streams` is read by builds with paged serving. Other builds ignore
 it.
+
+#### Drafting setups
+
+The **Drafting** choice of the Quick setup picks a mode with the settings that
+suit one kind of use. The choice shows the setup the file holds, and
+**Custom** for anything else.
+
+| Setup | What it writes | Best for |
+|---|---|---|
+| **Off** | The Off mode. | Many parallel requests, and speed comparisons. |
+| **Chat: draft model** | The Draft model mode with the draft length on Automatic. You pick the draft model in the Drafting section, which asks for it. | Chat and prose. |
+| **Code editing: n-gram** | `spec_type:ngram-mod` and `spec_mode:fixed`. | Code edits and other output that repeats its input. |
+| **MTP** | The MTP mode with its values. Offered only for a model with an MTP head. | Models with an MTP head: no second model to load. |
+
+A setup removes the settings that the previous drafting setup wrote and the
+new one does not list, as the other Quick setup choices do.
+
+### LocalAI speed patches
+
+LocalAI builds llama.cpp with some patches of its own
+(`backend/cpp/llama-cpp/PATCHES.md`). A patch that can be turned off has a
+switch in the **LocalAI speed patches** group. A switch works only on the
+hardware of the table below: elsewhere it does nothing, so a Metal switch has
+no effect on CUDA, and a ROCm switch has no effect on any other GPU.
+
+You do not have to set anything: turn a switch off only to compare speeds or
+to track down a problem. While the model is loaded, the group shows what
+llama.cpp detected (for example "Detected: NVIDIA GB10, shared memory
+(sm_121)") and the first choice of each switch says what happens on that
+hardware:
+
+| Choice reads | Meaning |
+|---|---|
+| **Automatic: on for this GPU** | No switch is set, and the patch runs for this load. |
+| **Automatic: off for this GPU** | No switch is set, and the upstream code runs. |
+| **Automatic: on for MXFP4, Q5_0** | The patch runs only for experts of these weight types. |
+| **Automatic: not used here** | This hardware has nothing that the patch changes. |
+| **Automatic: not used with mmap** | The model file is memory-mapped (`mmap`), so there is no extra copy to free. The switch frees memory only when the model is read into memory. |
+| **Automatic** | The model set the switch when it loaded, so the load did not report what Automatic does. |
+
+The words come from `loaded_models[].engine_defaults` in
+[`GET /system`]({{%relref "/reference/system-info" %}}). When the model is not
+loaded, the group asks you to load it. Then, and when the backend reports
+nothing, the first choice shows the default of the patch, for example
+**Default (On)**, and each switch shows the hardware it applies to. After you
+save a model, the editor reads the report again every 2 seconds until the
+reloaded model reports something new: for up to a minute, or, when the model
+was loaded and goes away to reload, for up to 5 minutes from then.
+
+Each switch has a short description of what you get and when to turn it off.
+**More** shows the technical details, the same as in the table below.
+
+The switches are folded. With a report, the switches for the detected hardware
+come first, and the others are under **Not used on this hardware** (**Not used
+here** when one of them is ruled out by the load mode). The list
+opens by itself when the model sets some switches one by one, or when the server
+environment sets one.
+
+The first choice keeps the option out of the file and the patch default applies;
+**On** and **Off** write the option. A switch that you set shows **Back to
+Automatic**, which removes the option. A switch that an `LLAMA_LOCALAI_*`
+variable sets is locked: the model option cannot override the environment. Turn
+on **Show llama.cpp flags** to see the option name and the environment variable
+of each switch.
+
+You do not have to choose. The **Profile** choice at the top of the group
+shows which setup the model has:
+
+- **Recommended (default).** No switch is set in the model file. Each patch
+  does what its own default says, and every default is the behaviour that
+  measured fastest on the hardware the patch is for. A model that sets none of
+  the switch options shows this profile.
+- **Upstream llama.cpp.** Every switch is off, so the model runs the upstream
+  llama.cpp code paths. Use it to compare speed with upstream llama.cpp or to
+  debug against it.
+- **Custom.** Some switches are set, on or off. **Custom** changes nothing:
+  set the switches yourself.
+
+Picking **Recommended** after **Upstream llama.cpp** removes the switch options
+from the model file again and keeps every other option. The section lists the
+settings the profile changed, with **Undo**.
+
+| Switch | Option | Environment variable | Default | Hardware | What it does |
+|---|---|---|---|---|---|
+| Quicker reading of long prompts | `localai_mmq_stream_k_order` | `LLAMA_LOCALAI_MMQ_STREAM_K_ORDER` | auto | NVIDIA CUDA | Prompt processing: when a quantized matmul has more tiles than GPU blocks, the column tiles are walked outermost, so blocks that read the same weight rows share them in L2. Backport of an open llama.cpp pull request. Auto runs it only on GB10, where prompt processing was 2% to 13% faster at micro-batch 256 and 512. On runs it on every NVIDIA GPU, where published runs on discrete cards show losses. Off runs the upstream code. Results differ slightly between the two orders. |
+| Quicker prompt reading for some model designs | `localai_fa_ncols2` | `LLAMA_LOCALAI_FA_NCOLS2` | auto | NVIDIA CUDA | Prompt processing from 32 tokens up for models whose attention head groups pad badly (5 or 6 query heads per KV head, for example): flash attention picks the tile width with the least padding. Backport of an open llama.cpp pull request. Auto runs it only on GB10, where Qwen3-14B prompt processing was 11% to 13% faster. On runs it on every NVIDIA GPU, where its author reports some batch sizes and masks at about half speed on a discrete card. Off runs the upstream code. |
+| Faster replies on newer NVIDIA GPUs | `localai_pdl_stage` | `LLAMA_LOCALAI_PDL_STAGE` | on | NVIDIA CUDA, Hopper and newer | The quantized mat-vec kernel prefetches its weights into L2 before it waits for the previous kernel. Decode 3% to 14% faster on GB10 and about 6% on Thor, with identical results. |
+| Faster replies with a few requests at once | `localai_mmq_few_start` | `LLAMA_LOCALAI_MMQ_FEW_START` | on | NVIDIA GB10 and Thor | With 2 to 8 tokens in a step (decoding sequences or a verify window), quantized matmuls move from the mat-vec kernel to the few-row MMQ kernel at the column count that measured fastest on each GPU. GB10: Qwen3-8B and Llama-3.1-8B Q4_K_M decoded 4% faster with 2 streams. Thor: 12% faster with 2 streams and 28% with 3. |
+| Faster mixture-of-experts models under load | `localai_moe_group_small` | `LLAMA_LOCALAI_MOE_GROUP_SMALL` | auto | NVIDIA CUDA | MoE models with 2 to 8 tokens in a step: each expert is read once for all the tokens routed to it. Auto runs it only for MXFP4 and Q5_0 experts on GB10, where gpt-oss-20b decoded 6.5% to 12.3% faster with 4 to 8 streams. On runs it for every supported type on every GPU, which was slower on Thor. Off runs the upstream code. |
+| Free the extra copy of the model in memory | `localai_drop_page_cache` | `LLAMA_LOCALAI_DROP_PAGE_CACHE` | on | Linux, GPU that shares memory with the CPU | On a GPU that shares memory with the CPU, a model that is read from its file leaves a second copy of the weights in the page cache. This drops that copy while the model loads, so the weights take their memory once and a bigger model or context fits. Speed does not change. Loading the same model again reads the file from disk. |
+| Faster choice of each next word | `localai_fast_sample` | `LLAMA_LOCALAI_FAST_SAMPLE` | on | Every backend | Sampling takes the largest logits straight from the output row instead of building and sorting a candidate list over the whole vocabulary. The sampled tokens are the same. Decode 2.7% to 3.8% faster on GB10 with Qwen3-8B at 1 and 8 streams; on Thor the change is within noise. |
+| Less preparation work between words | `localai_graph_arenas` | `LLAMA_LOCALAI_GRAPH_ARENAS` | on | Every backend | Decode and speculative verify steps keep the graph of each batch shape instead of rebuilding it whenever the number of streams or drafted tokens changes. Backport of an open llama.cpp pull request. With a draft model, decode 5% to 8% faster on GB10 with Qwen3-8B; plain and MTP decode unchanged or faster. |
+| Faster replies from small models on Jetson Thor | `localai_split_gate` | `LLAMA_LOCALAI_SPLIT_GATE` | auto | NVIDIA CUDA and AMD ROCm (not RDNA) | Decode of models with short rows (small models): the mat-vec kernel reads the gate weights in a loop of their own. Backport of an open llama.cpp pull request, with identical results. Auto runs it only on Jetson Thor, where Qwen2.5 1.5B and 3B decoded 3% to 4% faster. On runs it on every GPU that has this kernel: on GB10 it changed nothing, and its author reports 11% to 21% on an RTX 3060, which LocalAI did not measure. Off runs the upstream code. |
+| Faster replies from more small models on Jetson Thor | `localai_small_k_inclusive` | `LLAMA_LOCALAI_SMALL_K_INCLUSIVE` | auto | NVIDIA CUDA and AMD ROCm (not RDNA) | Decode of models whose rows are exactly at the short-row limit (2048 values for Q4_K, for example): they also take the short-row mat-vec kernel. From an earlier revision of an open llama.cpp pull request, with identical results. Auto runs it only on Jetson Thor, where Qwen2.5-3B Q4_K_M decoded 18% faster and OLMoE 7% faster, or 22% and 18% together with the gate weight loop. On runs it on every GPU that has this kernel: on GB10 it was 1% to 3% slower. Off runs the upstream code. |
+| Quicker prompt reading for Q6_K models on AMD | `localai_rdna35_q6k_mmq` | `LLAMA_LOCALAI_RDNA35_Q6K_MMQ` | on | AMD ROCm, RDNA3.5 | Q6_K weights with 257 to 512 prompt tokens use the quantized matmul kernel instead of a dequantize and a hipBLAS matmul. Prompt processing 8.7% to 10.1% faster for a Q6_K 8B model on Strix Halo. |
+| Quicker prompt reading for more models on AMD | `localai_rdna35_fa_wmma_nogqa` | `LLAMA_LOCALAI_RDNA35_FA_WMMA_NOGQA` | on | AMD ROCm, RDNA3.5 | Models without grouped-query attention, such as OLMoE, run prompt attention on the WMMA flash attention kernel. Prompt processing 2% to 6% faster for OLMoE on Strix Halo. |
+| Faster mixture-of-experts models on Apple | `localai_metal_moe_fewrow` | `LLAMA_LOCALAI_METAL_MOE_FEWROW` | on | Apple Metal | MoE models with Q8_0 experts: 8 to 31 tokens routed to the same expert share one read of its weights. OLMoE decoded 1.5 to 1.7x faster at 8 to 16 sequences. |
+| Faster replies in long chats on Apple | `localai_metal_fa_gqa` | `LLAMA_LOCALAI_METAL_FA_GQA` | on | Apple Metal | Decode attention reads each K/V element once for all query heads of a GQA group, from a KV of 4096 tokens. Up to 1.10x faster at a 32K context. |
+| Faster prompts for models too big for memory | `localai_moe_stream` | `LLAMA_LOCALAI_MOE_STREAM` | on | Any GPU, for mixture-of-experts models that run partly from disk | When a MoE model does not fit in memory, its experts stay in the model file and the MoE cache holds the ones in use; prompts read each expert once per 4096 tokens with several threads instead of one page fault at a time. On GB10 prompts ran 1.6x to 1.7x faster than experts on the CPU from the mapping and 2.5x to 5x faster than off, with the same output and half the peak RAM. Off streams the whole mapping as before. See [MoE streaming]({{%relref "/models/moe-streaming" %}}). |
+| Read the next experts of a model too big for memory early | `localai_moe_prefetch` | `LLAMA_LOCALAI_MOE_PREFETCH` | auto | Any GPU, for mixture-of-experts models that run partly from disk | While one layer of a streamed MoE model reads a prompt, the experts of the next layer that it used most are read from the disk, as many as the disk reads in that time, into 384 MiB of host memory taken from the device tier. On GB10, Jetson Thor and a 16 GB Apple M4, prompts read from the disk or under the memory fit ran 1.09x to 1.20x faster, and 0.99x to 1.06x with the model in the page cache, with the same output and decode within 2%. Auto reads ahead when the timing pays and the device tier has room; true reads ahead always; false reads each expert when the layer needs it. |
+
+The backend reads each patch's variable once per process, so it sets the
+variable from the option before it loads the model. A change applies the next
+time the model loads. A variable that is already set in the environment of
+LocalAI wins over the option.
+
+The default of **Quicker reading of long prompts** and
+**Quicker prompt reading for some model designs** is **Auto**:
+LocalAI runs them only on a GB10 (DGX Spark), where it measured them faster. Published llama.cpp runs on discrete NVIDIA cards show
+some cases slower with them, and LocalAI has not measured a discrete card.
+**On** runs the patch on every NVIDIA GPU; **Off** runs the upstream code
+everywhere. If you try **On** on a discrete card, compare prompt processing
+speed with **Off**.
+
+The default of **Faster mixture-of-experts models under load** is **Auto**, not on. The patch is
+faster only for MXFP4 and Q5_0 experts on a GB10 (DGX Spark), so those are the cases
+Auto turns it on for. On a Thor it was slower for every type, and on a GB10
+slower for Q2_K and IQ4_XS, so **On** is for testing: it runs the patch for
+every supported type on every NVIDIA GPU. **Off** runs the upstream code
+everywhere.
+
+The default of **Faster replies from small models on Jetson Thor** and
+**Faster replies from more small models on Jetson Thor** is **Auto**:
+LocalAI runs them only on a Jetson Thor (compute capability 11.0 with memory
+shared with the CPU), where it measured them faster. On a GB10 (DGX Spark) the
+first changed nothing and the second was 1% to 3% slower, so they stay off
+there. The llama.cpp pull request they come from reports gains on discrete
+NVIDIA cards, which LocalAI has not measured. **On** runs the patch on every
+GPU of the hardware column; **Off** runs the upstream code everywhere.
+
+In YAML, the options of the **Upstream llama.cpp** profile:
+
+```yaml
+options:
+  - localai_mmq_stream_k_order:false
+  - localai_fa_ncols2:false
+  - localai_pdl_stage:false
+  - localai_mmq_few_start:false
+  - localai_moe_group_small:false
+  - localai_drop_page_cache:false
+  - localai_fast_sample:false
+  - localai_graph_arenas:false
+  - localai_split_gate:false
+  - localai_small_k_inclusive:false
+  - localai_rdna35_q6k_mmq:false
+  - localai_rdna35_fa_wmma_nogqa:false
+  - localai_metal_moe_fewrow:false
+  - localai_metal_fa_gqa:false
+  - localai_moe_stream:false
+```
+
+A model with none of these options is on the **Recommended** profile.
 
 ### Paste a command
 
@@ -393,7 +617,7 @@ operations as the `parse_engine_command` and `preview_engine_command` tools.
 | Route | Purpose |
 |---|---|
 | `GET /api/engines` | The registered engines: id, name, binary, the backend names each serves, and the capabilities. With `?backend=<name>`, only the engine that serves that backend. An empty name is a model with no backend. |
-| `GET /api/engines/{engine}/settings-schema` | The schema of one engine: the flag table (key, target, YAML path, option name and aliases, CLI spellings, type, allowed values, limits, default, doc line, group, and `localai_only` for an option with no command-line flag), the groups, the combined controls, the presets (with `profile: true` for a quick setup, `set: concurrency` and `streams` for a concurrency setup, and `memory` for the values per memory kind), `memory` (the memory kinds, the fallback kind, the fit fraction and the advice per control), the reserved options, the `estimate` map, the capabilities, and `drafting` for an engine with that capability (the kind and model keys, the off kind, the streams option and the modes). |
+| `GET /api/engines/{engine}/settings-schema` | The schema of one engine: the flag table (key, target, YAML path, option name and aliases, CLI spellings, type, allowed values, named values, limits, default, doc line, group, and `localai_only` for an option with no command-line flag), the groups, the combined controls, the presets (with `profile: true` for a quick setup, `set: concurrency` and `streams` for a concurrency setup, `set: patches` for the LocalAI speed patches profile, and `memory` for the values per memory kind), `memory` (the memory kinds, the fallback kind, the fit fraction and the advice per control), the reserved options, the `estimate` map, the capabilities, and `drafting` for an engine with that capability (the kind and model keys, the off kind, the streams option and the modes). |
 | `POST /api/engines/{engine}/parse-command` | Needs `command-line`. Body `{"command": "..."}`. Returns `fields`, `options`, `unmapped` and `warnings`, plus `placements` for an engine with `tensor-placement`. |
 | `POST /api/engines/{engine}/command-preview` | Needs `command-line`. Body `{"config": {...}}` with model YAML keys. Returns `{"command": "...", "warnings": []}`. |
 | `POST /api/engines/{engine}/placement` | Needs `tensor-placement`. Body `{"placement": {...}, "layers": "0-6,18-23"}` returns the `options` entry. Body `{"option": "-ot:..."}` returns its structured form, or `raw: true`. |

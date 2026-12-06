@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/mudler/LocalAI/core/services/messaging"
 	"github.com/mudler/LocalAI/core/services/storage"
 	"github.com/mudler/LocalAI/core/services/workerctl"
@@ -115,10 +117,23 @@ func (s *S3FileStager) ensure(ctx context.Context, nodeID, key, sha string) (*wo
 	return fileVerb[workerctl.FileEnsureRequest, workerctl.FileEnsureReply](ctx, s, nodeID, workerctl.VerbFilesEnsure, workerctl.FileEnsureRequest{Key: key, SHA256: sha}, 10*time.Minute)
 }
 
+// fetchEphemeralKey returns a request-scoped key for a file a worker uploads so
+// the frontend can fetch it. Using the worker's path as the request ID put an
+// empty segment in the key (ephemeral/fetch//cache/...), which some S3 servers
+// reject, and embedded worker filesystem paths in object names.
+func fetchEphemeralKey(remotePath string) string {
+	name := path.Base(strings.ReplaceAll(remotePath, "\\", "/"))
+	// ".." would make a key segment that climbs out of the request folder.
+	if name == "." || name == ".." || name == "/" || name == "" {
+		name = "output"
+	}
+	return storage.EphemeralKey(uuid.NewString(), "fetch", name)
+}
+
 // FetchRemote tells the backend to upload a file to S3, then downloads it locally.
 func (s *S3FileStager) FetchRemote(ctx context.Context, nodeID, remotePath, localDst string) error {
 	// Tell backend to upload to S3
-	key := storage.EphemeralKey(remotePath, "fetch", "output")
+	key := fetchEphemeralKey(remotePath)
 	return s.fetchRemoteWithKey(ctx, nodeID, remotePath, key, localDst, true)
 }
 
@@ -240,6 +255,16 @@ func (s *S3FileStager) ReleaseRemoteRequest(ctx context.Context, nodeID, request
 		}
 	}
 	return errors.Join(deleteErrors...)
+}
+
+// ReleaseRemoteTemp removes an output file that AllocRemoteTemp allocated in
+// the cache of the worker. FetchRemote already deleted the shared object.
+func (s *S3FileStager) ReleaseRemoteTemp(ctx context.Context, nodeID, remotePath string) error {
+	name, err := validateOutputTempRelease(remotePath)
+	if err != nil {
+		return err
+	}
+	return s.releaseWorkerKeys(ctx, nodeID, workerctl.FileReleaseRequest{Key: name})
 }
 
 func (s *S3FileStager) releaseWorkerKeys(ctx context.Context, nodeID string, request workerctl.FileReleaseRequest) error {

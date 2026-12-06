@@ -54,6 +54,30 @@ async function open(page, { name = MODEL, configs = CONFIGS, estimate = 'ok', me
 }
 
 test.describe('Runtime tuning: quick setup', () => {
+  test('placement is Auto (recommended) by default, and Auto removes a placement set by hand', async ({ page }) => {
+    const configs = {
+      ...CONFIGS,
+      'placed-lab': 'name: placed-lab\nbackend: llama-cpp\nparameters:\n  model: placed.gguf\ngpu_layers: 30\noptions:\n  - keep_me:true\n  - n_cpu_moe:8\n  - fit:off\n',
+    }
+    await open(page)
+    const place = (id) => page.getByTestId(`rt-place-${id}`)
+    await expect(place('placementAuto')).toHaveAttribute('aria-checked', 'true')
+    await expect(place('placementAuto')).toHaveText('Auto (recommended)')
+    await expect(page.getByTestId('rt-place-line')).toContainText('fit the free memory')
+    // A layer count set by hand is Custom.
+    await field(page, 'gpu_layers').fill('12')
+    await expect(place('custom')).toHaveAttribute('aria-checked', 'true')
+
+    const state = await open(page, { name: 'placed-lab', configs })
+    await expect(place('custom')).toHaveAttribute('aria-checked', 'true')
+    await place('placementAuto').click()
+    await expect(place('placementAuto')).toHaveAttribute('aria-checked', 'true')
+    await save(page).click()
+    await expect.poll(() => state.patches.length).toBe(1)
+    expect(lastPatch(state).gpu_layers).toBeNull()
+    expect(lastPatch(state).options).toEqual(['keep_me:true'])
+  })
+
   test('a model with no profile setting is on Balanced, and each profile shows its memory change', async ({ page }) => {
     const state = await open(page)
     await expect(choice(page, 'balanced')).toHaveAttribute('aria-checked', 'true')
@@ -185,7 +209,10 @@ test.describe('Runtime tuning: quick setup', () => {
     await expect(field(page, 'options-backend_sampling_min_slots')).toHaveAttribute('placeholder', 'Default (16)')
     // Paged serving and its new fields.
     await expect(field(page, 'options-paged_kv-true')).toHaveAttribute('aria-checked', 'true')
-    await expect(field(page, 'options-prefill_budget')).toHaveValue('auto')
+    // The alias value adaptive and the alias name both read as Auto.
+    await expect(field(page, 'options-prefill_budget-auto')).toHaveAttribute('aria-checked', 'true')
+    // On with the adaptive budget: the box for experts holds no number.
+    await expect(field(page, 'options-prefill_budget')).toHaveValue('')
     await expect(field(page, 'options-kv_output_reserve')).toHaveAttribute('placeholder', 'Default (256)')
     await field(page, 'options-kv_pool_tokens').fill('65536')
     await field(page, 'options-kv_unified-true').click()

@@ -4,7 +4,7 @@ import OperationCard from '../OperationCard'
 import { Button, Callout } from '../ui'
 import { useOperations } from '../../hooks/useOperations'
 import { queueRows } from '../../utils/addonQueue'
-import { describeError } from './errors'
+import { describeInstallRefusal } from './errors'
 import '../../pages/operate.css'
 
 // The words for one refusal of the owner. A refusal is a typed answer; the
@@ -12,7 +12,7 @@ import '../../pages/operate.css'
 function refusalWords(error, t) {
   if (error && error.type === 'no_answer') return t('queue.noAnswer')
   if (error && error.type === 'not_in_library') return t('queue.notInLibrary')
-  return describeError(error && typeof error === 'object' && error.kind ? error : { kind: 'invalid', type: error && error.type, message: error && error.message }, t)
+  return describeInstallRefusal(error && typeof error === 'object' && error.kind ? error : { kind: 'invalid', ...error }, t)
 }
 
 // The installs that run in the background: one row per add-on, the same row as
@@ -24,16 +24,16 @@ export default function AddonQueue({ queue }) {
   const rows = queueRows(operations)
   if (rows.length === 0 && queue.notes.length === 0) return null
   return (
-    <section className="ad-queue" aria-labelledby="ad-queue-title" data-testid="addon-queue">
-      <h2 className="ad-queue__title" id="ad-queue-title">
-        {t('queue.title')} <span className="ad-queue__count">{rows.length}</span>
+    <section className="ao-queue" aria-labelledby="ao-queue-title" data-testid="addon-queue">
+      <h2 className="ao-queue__title" id="ao-queue-title">
+        {t('queue.title')} <span className="ao-queue__count">{rows.length}</span>
       </h2>
       {queue.notes.map(n => (
         <Callout
           key={n.id}
           tone="error"
           role="alert"
-          className="ad-queue__note"
+          className="ao-queue__note"
           testId="queue-refused"
           data-addon={n.addonId}
           actions={<Button size="sm" variant="ghost" onClick={() => queue.dismissNote(n.id)}>{t('catalog.close')}</Button>}

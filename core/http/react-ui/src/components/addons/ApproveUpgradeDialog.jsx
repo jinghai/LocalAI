@@ -7,11 +7,13 @@ import { approvalRequest } from './approvalRequest'
 import { UntrustedNotice } from './AddonBits'
 import { signedBy } from './addonState'
 import AddonOpStatus from './AddonOpStatus'
+import CredentialHosts from './CredentialHosts'
 import HostAccessList from './HostAccessList'
 import HostDialog from './HostDialog'
+import UnsignedTick from './UnsignedTick'
 import { useHostPreview } from './useHostPreview'
-import { approvalBody, approvalStage, installBlock } from './hostGrantsState'
-import { describeError } from './errors'
+import { approvalBody, approvalStage, installBlock, installBlockWords } from './hostGrantsState'
+import { describeError, lockWords } from './errors'
 import { upgradeFailureWords } from './updateReview'
 
 // The approval of an upgrade that asks for more than the old version holds. The
@@ -33,9 +35,13 @@ export default function ApproveUpgradeDialog({ addon, sourceId, upgrade, onClose
   const ready = host.status === 'ready'
   const block = ready ? installBlock(host.preview) : null
   const added = ready ? (host.preview.added.length > 0 ? host.preview.added : addon.pendingUpgrade.delta) : addon.pendingUpgrade.delta
+  // The tick holds for one preview: a new review starts unticked.
+  const [ackedFor, setAckedFor] = useState('')
+  const needsAck = ready && host.preview.acknowledgeUnsignedRequired
+  const acked = needsAck && ackedFor === host.preview.nonce
   const approve = async () => {
     setSending(true); setFailure(null)
-    const body = approvalBody(host.preview, host.ticked, { action: 'upgrade', sourceId: entry.sourceId, addonId: addon.id, version: entry.version })
+    const body = approvalBody(host.preview, host.ticked, { action: 'upgrade', sourceId: entry.sourceId, addonId: addon.id, version: entry.version, acknowledgeUnsigned: acked })
     const out = await upgrade.approve(addon, approvalRequest(addon, body, hostGrantsApi.queue))
     setSending(false)
     if (out && out.ok) { onDone?.(addon); return }
@@ -53,7 +59,7 @@ export default function ApproveUpgradeDialog({ addon, sourceId, upgrade, onClose
       actions={(
         <>
           <Button onClick={onClose} data-testid="approve-dismiss">{running ? t('catalog.close') : t('catalog.cancel')}</Button>
-          <Button variant="primary" busy={busy} disabled={!ready || busy || Boolean(block)} onClick={approve} data-autofocus="true" data-testid="approve-confirm">{t('hostAccess.approve.action')}</Button>
+          <Button variant="primary" busy={busy} disabled={!ready || busy || Boolean(block) || (needsAck && !acked)} onClick={approve} data-autofocus="true" data-testid="approve-confirm">{t('hostAccess.approve.action')}</Button>
         </>
       )}
     >
@@ -61,7 +67,7 @@ export default function ApproveUpgradeDialog({ addon, sourceId, upgrade, onClose
       {running && <Callout tone="info" role="status" testId="approve-running">{t('hostAccess.approve.running')}</Callout>}
       {op && !failedOp && <AddonOpStatus op={op} name={addon.title} version={addon.version} onCancel={upgrade.cancel} />}
       {!op && note && <AddonOpStatus note={note} name={addon.title} version={addon.version} onDismissNote={upgrade.closeNote} />}
-      {host.status === 'loading' && <p className="ad-quiet" role="status" data-testid="approve-loading">{t(host.slow ? 'hostAccess.loadingSlow' : 'hostAccess.loading')}</p>}
+      {host.status === 'loading' && <p className="ao-quiet" role="status" data-testid="approve-loading">{t(host.slow ? 'hostAccess.loadingSlow' : 'hostAccess.loading')}</p>}
       {host.status === 'error' && (
         <Callout tone="error" role="alert" testId="approve-preview-error" actions={<Button size="sm" icon="refresh" onClick={host.retry}>{t('catalog.retry')}</Button>}>
           {describeError(host.error, t)}
@@ -69,8 +75,15 @@ export default function ApproveUpgradeDialog({ addon, sourceId, upgrade, onClose
       )}
       {ready && host.preview.official !== true && <UntrustedNotice library={entry.sourceId} signer={signedBy(null, host.preview)} testId="approve-untrusted-source" />}
       {ready && <HostAccessList ops={host.preview.ops} ticked={host.ticked} onTick={host.setTick} added={added} testId="approve" locked={host.preview.locked} />}
-      {ready && host.preview.locked && <Callout tone="info" testId="approve-locked">{t(host.preview.lockedReason === 'no_auth' ? 'hostAccess.lockedNoAuth' : 'hostAccess.locked')}</Callout>}
-      {block && <Callout tone="error" role="alert" testId="approve-blocked">{t(block.kind === 'blocked' ? 'hostAccess.cannotInstallBlocked' : 'hostAccess.cannotInstallUnsupported', { ops: block.ops.join(', ') })}</Callout>}
+      {ready && <CredentialHosts hosts={host.preview.credentialHosts} testId="approve-credential-hosts" />}
+      {needsAck && (
+        <Callout tone="warn" testId="approve-unsigned-control">
+          {t('file.unsignedControlNotice')}
+          {!host.preview.locked && <UnsignedTick checked={acked} onChange={(on) => setAckedFor(on ? host.preview.nonce : '')} testId="approve-unsigned-ack" />}
+        </Callout>
+      )}
+      {ready && host.preview.locked && <Callout tone="info" testId="approve-locked">{lockWords(host.preview.lockedReason, t)}</Callout>}
+      {block && <Callout tone="error" role="alert" testId="approve-blocked">{installBlockWords(block, t)}</Callout>}
       {failedOp && !running && <Callout tone="error" role="alert" testId="approve-failed">{upgradeFailureWords(failedOp.errorKey, t)}</Callout>}
       {!failedOp && failure && <Callout tone="error" role="alert" testId="approve-failed">{failure}</Callout>}
     </HostDialog>
@@ -94,7 +107,7 @@ export function WaitingBanner({ addon, onReview, busy = false, op = null, note =
   if (stage === 'queued' || stage === 'running') {
     return (
       <Callout tone="info" icon="refresh" title={t('hostAccess.waiting.updatingTitle', names)} testId="host-waiting" data-stage={stage} data-app={addon.id}>
-        {stage === 'queued' && <p className="ad-entry__note" role="status" data-testid="host-waiting-progress">{t('hostAccess.waiting.queuedBody')}</p>}
+        {stage === 'queued' && <p className="ao-entry__note" role="status" data-testid="host-waiting-progress">{t('hostAccess.waiting.queuedBody')}</p>}
         <AddonOpStatus op={op} name={addon.title} version={addon.version} onCancel={upgrade ? upgrade.cancel : undefined} />
       </Callout>
     )
@@ -116,7 +129,7 @@ export function WaitingBanner({ addon, onReview, busy = false, op = null, note =
         data-app={addon.id}
         actions={review(t('hostAccess.waiting.reviewAgain'))}
       >
-        <p className="ad-entry__note" data-tone="error" role="alert" data-testid="host-waiting-failed">{upgradeFailureWords(op.errorKey, t)}</p>
+        <p className="ao-entry__note" data-tone="error" role="alert" data-testid="host-waiting-failed">{upgradeFailureWords(op.errorKey, t)}</p>
       </Callout>
     )
   }

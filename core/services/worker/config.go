@@ -85,7 +85,7 @@ type Config struct {
 	P2PBootstrap            []string `name:"p2p-bootstrap" env:"LOCALAI_P2P_BOOTSTRAP_PEERS_MADDRS" help:"Peers that the P2P host connects to at start, multiaddrs that end in /p2p/<peer ID>. With --join, give the address of the frontend on a network where the invite carries none (a LAN with no public address)" group:"registration"`
 	P2PListen               []string `name:"p2p-listen" env:"LOCALAI_P2P_LISTEN_MADDRS" help:"Listen multiaddrs of the P2P host of this worker (default: TCP and QUIC on every interface, random ports). Model-split workers attached to this node connect to it; a fixed, open port gives them a direct path" group:"registration"`
 	SplitServer             bool     `name:"split-server" env:"LOCALAI_SPLIT_SERVER" help:"Declare this worker a split server: it may serve model-split workers (llama.cpp RPC and MLX helpers). It then runs a P2P host with open ports, the frontend admits it on the relays it administers, and the helpers attached to it join the next model it loads. The admin can also turn it on or off on the Nodes page" group:"registration"`
-	AllowOpenRelay          bool     `env:"LOCALAI_ALLOW_OPEN_RELAY" help:"With --join: redeem an invite that names an open relay, which anyone can use" group:"registration"`
+	AllowOpenRelay          bool     `env:"LOCALAI_ALLOW_OPEN_RELAY" help:"With --join: redeem an invite that names an open relay for traffic or for establishing a direct connection" group:"registration"`
 	NodeName                string   `env:"LOCALAI_NODE_NAME" help:"Node name for registration (defaults to hostname)" group:"registration"`
 	RegistrationToken       string   `env:"LOCALAI_REGISTRATION_TOKEN" help:"Shared registration token of the frontend, if it has one. It is used to register only; after that the worker holds its own credential" group:"registration"`
 	JoinToken               string   `name:"join-token" env:"LOCALAI_JOIN_TOKEN" help:"Single-use join token that an admin minted on the frontend. It replaces the registration token for registering. The worker keeps the own credential that it gets in its state directory, so a restart needs no token" group:"registration"`
@@ -117,9 +117,10 @@ type Config struct {
 	// The memory settings of this node. Each one, when set, wins over the
 	// cluster value of Settings > Models in memory for this node; an admin
 	// override on the Nodes page wins over it. Empty: the cluster value.
-	MaxActiveBackends        string `env:"LOCALAI_MAX_ACTIVE_BACKENDS" help:"Models kept loaded on this node (0 = no limit). Empty uses the cluster setting." group:"registration"`
-	ModelSwap                string `env:"LOCALAI_MODEL_SWAP" help:"true or false: unload the least recently used idle model on this node to make room for another. Empty uses the cluster setting." group:"registration"`
-	MemoryReclaimerThreshold string `env:"LOCALAI_MEMORY_RECLAIMER_THRESHOLD" help:"Memory use (0 to 1) above which idle models on this node are unloaded. Empty uses the cluster setting." group:"registration"`
+	MaxActiveBackends         string `env:"LOCALAI_MAX_ACTIVE_BACKENDS" help:"Models kept loaded on this node (0 = no limit). Empty uses the cluster setting." group:"registration"`
+	ModelSwap                 string `env:"LOCALAI_MODEL_SWAP" help:"true or false: unload the least recently used idle model on this node to make room for another. Empty uses the cluster setting." group:"registration"`
+	DistributedMemoryEviction string `env:"LOCALAI_DISTRIBUTED_MEMORY_EVICTION" help:"allow or never (true or false): allow or forbid unloading idle models on this node to make room for a model whose size estimate is read from its weight file. Empty or inherit uses the cluster setting. An admin value set for the node wins over it." group:"registration"`
+	MemoryReclaimerThreshold  string `env:"LOCALAI_MEMORY_RECLAIMER_THRESHOLD" help:"Memory use (0 to 1) above which idle models on this node are unloaded. Empty uses the cluster setting." group:"registration"`
 
 	// Routes are the ways this worker reaches the cluster. Empty derives them
 	// from the other flags (see routes).

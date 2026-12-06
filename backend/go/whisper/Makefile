@@ -4,11 +4,11 @@ NATIVE?=false
 
 GOCMD?=go
 GO_TAGS?=
-JOBS?=$(shell nproc --ignore=1)
+JOBS?=$(shell nproc --ignore=1 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 
 # whisper.cpp version
 WHISPER_REPO?=https://github.com/ggml-org/whisper.cpp
-WHISPER_CPP_VERSION?=868e55578ea5f69550c046da22aefe11dc6e04c0
+WHISPER_CPP_VERSION?=197887742188b0ca0368e350b6815e57a80e1375
 SO_TARGET?=libgowhisper.so
 
 CMAKE_ARGS+=-DBUILD_SHARED_LIBS=OFF

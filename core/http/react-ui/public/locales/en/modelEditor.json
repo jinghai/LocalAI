@@ -40,6 +40,11 @@
         "hint": "Turn this on when the upstream model accepts images. LocalAI cannot check it. Attached images then go to the model with the message."
     },
     "engineSettings": {
+        "prefill": {
+            "tokens": "Tokens per step (for experts)",
+            "tokensAuto": "Adapts to the load",
+            "tradeoff": "On: other chats freeze less while a long prompt is read. The long prompt starts answering later, and total speed drops when many long prompts arrive together."
+        },
         "title": "Runtime tuning",
         "leadNoCommand": "How {{engine}} loads and runs this model. An empty field keeps the default.",
         "loading": "Loading the {{engine}} settings",
@@ -48,6 +53,7 @@
         "on": "On",
         "off": "Off",
         "auto": "Auto",
+        "fixed": "Fixed",
         "reset": "Reset {{name}}",
         "groups": {
             "memory": "Memory",
@@ -56,7 +62,8 @@
             "speed": "Speed",
             "serving": "Concurrent serving",
             "speculative": "Speculative decoding",
-            "engine_advanced": "Advanced llama.cpp options"
+            "engine_advanced": "Advanced llama.cpp options",
+            "localai_patches": "LocalAI speed patches"
         },
         "fields": {
             "context_size": "Context size",
@@ -69,6 +76,7 @@
             "threads": "Threads",
             "options_threads_batch": "Batch threads",
             "options_fit": "Fit to free memory",
+            "options_fit_stream": "Disk streaming",
             "options_no_op_offload": "No op offload",
             "parameters_temperature": "Temperature",
             "parameters_top_p": "Top-p",
@@ -79,7 +87,7 @@
             "options_ubatch": "Micro-batch size",
             "options_paged_kv": "Paged serving",
             "options_paged_preempt": "Pause on a full cache",
-            "options_prefill_budget": "Prefill budget",
+            "options_prefill_budget": "Keep other chats responsive while long prompts are read",
             "backend_sampling": "GPU sampling",
             "options_kv_pool_tokens": "KV pool tokens",
             "options_kv_output_reserve": "Output reserve",
@@ -107,6 +115,7 @@
             "options_fit_params_min_ctx": "Fit minimum context",
             "options_n_cpu_ffn": "Dense FFN layers on CPU",
             "options_moe_cache_cpu_share": "MoE cache CPU share",
+            "options_moe_cache_host_mib": "MoE cache host tier (MiB)",
             "options_lazy_mode": "Lazy loading",
             "options_split_mode": "Multi-GPU split",
             "options_device": "Devices",
@@ -131,6 +140,7 @@
             "options_spec_n_max": "Max draft tokens",
             "options_spec_n_min": "Min draft tokens",
             "options_spec_p_min": "Min draft probability",
+            "options_spec_vocab_trim": "Draft vocabulary",
             "options_spec_p_split": "Draft split probability",
             "options_draft_gpu_layers": "Draft GPU layers",
             "options_draft_threads": "Draft threads",
@@ -158,7 +168,25 @@
             "options_spec_lookup_cache_static": "Static n-gram cache file",
             "options_spec_lookup_cache_dynamic": "Dynamic n-gram cache file",
             "draft_model": "Draft model file",
-            "options_spec_max_streams": "Pause drafting above N streams"
+            "options_spec_max_streams": "Pause drafting above N streams",
+            "options_localai_mmq_stream_k_order": "Quicker reading of long prompts",
+            "options_localai_fa_ncols2": "Quicker prompt reading for some model designs",
+            "options_localai_pdl_stage": "Faster replies on newer NVIDIA GPUs",
+            "options_localai_mmq_few_start": "Faster replies with a few requests at once",
+            "options_localai_moe_group_small": "Faster mixture-of-experts models under load",
+            "options_localai_drop_page_cache": "Free the extra copy of the model in memory",
+            "options_localai_fast_sample": "Faster choice of each next word",
+            "options_localai_graph_arenas": "Less preparation work between words",
+            "options_localai_split_gate": "Faster replies from small models on Jetson Thor",
+            "options_localai_small_k_inclusive": "Faster replies from more small models on Jetson Thor",
+            "options_localai_rdna35_q6k_mmq": "Quicker prompt reading for Q6_K models on AMD",
+            "options_localai_rdna35_fa_wmma_nogqa": "Quicker prompt reading for more models on AMD",
+            "options_localai_metal_moe_fewrow": "Faster mixture-of-experts models on Apple",
+            "options_localai_metal_fa_gqa": "Faster replies in long chats on Apple",
+            "options_localai_moe_stream": "Faster prompts for models too big for memory",
+            "options_localai_moe_prefetch": "Read the next experts early for models too big for memory",
+            "options_spec_adaptive": "Adaptive draft length (older option)",
+            "options_spec_mode": "Draft length"
         },
         "choices": {
             "load_mode": {
@@ -323,7 +351,9 @@
             "estimateShort": "Estimate",
             "approximateShort": "Rough estimate",
             "moreShort": "+{{size}}",
-            "lessShort": "−{{size}}"
+            "lessShort": "−{{size}}",
+            "drafting": "Drafting",
+            "placement": "Placement"
         },
         "profiles": {
             "balanced": {
@@ -372,6 +402,56 @@
                 },
                 "short": "32+",
                 "line": "For batch jobs and many users. Most tokens per second in total."
+            },
+            "draftOff": {
+                "name": "Off",
+                "short": "Off",
+                "text": "No drafting: every token comes from the model alone.",
+                "bestFor": "Many parallel requests, and speed comparisons.",
+                "line": "No drafting."
+            },
+            "draftChat": {
+                "name": "Chat: draft model",
+                "short": "Chat",
+                "text": "A small draft model proposes tokens. The draft length is automatic: it is measured while serving.",
+                "bestFor": "Chat and prose.",
+                "line": "A draft model with an automatic draft length, for chat and prose.",
+                "note": "Pick the draft model in the Drafting section below."
+            },
+            "draftCode": {
+                "name": "Code editing: n-gram",
+                "short": "Code",
+                "text": "N-gram drafting proposes text that is already in the context. No extra model. The draft length stays fixed.",
+                "bestFor": "Code edits and other output that repeats its input.",
+                "line": "N-gram drafting with a fixed draft length, for code edits."
+            },
+            "draftMtp": {
+                "name": "MTP",
+                "short": "MTP",
+                "text": "The model's multi-token prediction head drafts, with the values LocalAI uses for MTP. Only for a model with an MTP head.",
+                "bestFor": "Models with an MTP head: no second model to load.",
+                "line": "The model's own MTP head drafts."
+            },
+            "placementAuto": {
+                "name": "Auto (recommended)",
+                "short": "Auto (recommended)",
+                "text": "llama.cpp fits the model to the free memory when it loads: how many layers go to the GPU, and which MoE experts stay in system memory.",
+                "bestFor": "Most models. Override it only to place the model by hand.",
+                "line": "llama.cpp places the model to fit the free memory when it loads."
+            },
+            "patchesRecommended": {
+                "name": "Recommended (default)",
+                "short": "Recommended (default)",
+                "text": "Every LocalAI speed patch does what its own default says: it runs on the hardware it measured faster on, and nowhere else.",
+                "bestFor": "Most models.",
+                "line": "Each patch decides for itself. No switch is set in the model file."
+            },
+            "patchesUpstream": {
+                "name": "Upstream llama.cpp",
+                "short": "Upstream llama.cpp",
+                "text": "Every LocalAI speed patch off, to compare with or debug against upstream llama.cpp.",
+                "bestFor": "Speed comparisons and bug reports.",
+                "line": "Every patch is off. The model runs the upstream code."
             }
         },
         "choiceHints": {
@@ -452,12 +532,18 @@
                     "options_spec_p_min": {
                         "label": "Acceptance threshold",
                         "hint": "The head stops a draft when it is less sure than this, from 0 to 1."
+                    },
+                    "options_spec_vocab_trim": {
+                        "label": "Draft vocabulary",
+                        "hint": "How many token ids the MTP head scores for each drafted token. Auto picks a shortlist of the common ids and keeps whichever of the shortlist and the full vocabulary is faster. Off scores every id. The model still checks every drafted token over the full vocabulary, so the output does not change."
                     }
                 }
             },
             "streams": {
                 "label": "Pause drafting above N streams",
-                "hint": "Drafting pauses while more requests than this generate at once, and resumes when the load drops. 0 never pauses."
+                "hint": "Drafting pauses while more requests than this generate at once, and resumes when the load drops. 0 never pauses.",
+                "autoDefault": "1 with MTP, 0 with other drafters",
+                "autoHint": "On Automatic, MTP drafts for one request at a time: to let more requests draft, set a higher number (0 never pauses), or choose Off to stop drafting. Other drafters do not pause: Automatic keeps drafting only where it is faster."
             },
             "picker": {
                 "label": "Draft model",
@@ -491,6 +577,30 @@
                 "split": "({{weights}} weights and {{kv}} KV cache at {{context}} tokens).",
                 "none": "No estimate for this model.",
                 "unmatched": "No estimate: expect about the file's size plus a KV cache as large as the model's context."
+            },
+            "length": {
+                "label": "Draft length",
+                "choices": {
+                    "auto": "Automatic",
+                    "adaptive": "Adaptive",
+                    "fixed": "Fixed"
+                },
+                "docs": {
+                    "auto": "Measured while serving: it drafts when that is faster for the current load, and picks each draft length.",
+                    "adaptive": "Always drafts, and picks each draft length up to the most draft tokens.",
+                    "fixed": "Always drafts the most draft tokens, as llama.cpp does."
+                },
+                "auto": {
+                    "upTo": "Automatic: up to {{count}} tokens",
+                    "drafts": "Automatic: {{engine}} drafts up to {{count}} tokens when drafting is faster for the current load, and decodes without the drafter otherwise.",
+                    "draftsNoCount": "Automatic: {{engine}} drafts when drafting is faster for the current load, and decodes without the drafter otherwise.",
+                    "adaptive": "Automatic: adaptive length",
+                    "fixed": "Automatic: fixed length",
+                    "off": "Automatic: no drafting",
+                    "flag": "A flag passed to the engine decides this."
+                },
+                "override": "Set to {{mode}} for this model.",
+                "notLoaded": "Load the model to see what Automatic does."
             }
         },
         "memory": {
@@ -523,6 +633,83 @@
         "flags": {
             "show": "Show {{engine}} flags"
         },
-        "more": "More"
+        "more": "More",
+        "groupLeads": {
+            "localai_patches": "Extra speed-ups that LocalAI adds to llama.cpp. On Automatic, each one is used only where it helps. Turn one off only to compare speeds or to track down a problem. Choose Upstream llama.cpp to turn them all off and compare. A change applies the next time the model loads."
+        },
+        "fieldDetails": {
+            "options_localai_mmq_stream_k_order": "Prompt processing: when a quantized matmul has more tiles than GPU blocks, the column tiles are walked outermost, so blocks that read the same weight rows share them in L2. Backport of an open llama.cpp pull request. Auto runs it only on GB10, where prompt processing was 2% to 13% faster at micro-batch 256 and 512. On runs it on every NVIDIA GPU, where published runs on discrete cards show losses. Off runs the upstream code. Results differ slightly between the two orders.",
+            "options_localai_fa_ncols2": "Prompt processing from 32 tokens up for models whose attention head groups pad badly (5 or 6 query heads per KV head, for example): flash attention picks the tile width with the least padding. Backport of an open llama.cpp pull request. Auto runs it only on GB10, where Qwen3-14B prompt processing was 11% to 13% faster. On runs it on every NVIDIA GPU, where its author reports some batch sizes and masks at about half speed on a discrete card. Off runs the upstream code.",
+            "options_localai_pdl_stage": "The quantized mat-vec kernel prefetches its weights into L2 before it waits for the previous kernel. Decode 3% to 14% faster on GB10 and about 6% on Thor, with identical results.",
+            "options_localai_mmq_few_start": "With 2 to 8 tokens in a step (decoding sequences or a verify window), quantized matmuls move from the mat-vec kernel to the few-row MMQ kernel at the column count that measured fastest on each GPU. GB10: Qwen3-8B and Llama-3.1-8B Q4_K_M decoded 4% faster with 2 streams. Thor: 12% faster with 2 streams and 28% with 3.",
+            "options_localai_moe_group_small": "MoE models with 2 to 8 tokens in a step: each expert is read once for all the tokens routed to it. Auto runs it only for MXFP4/Q5_0 experts on GB10, where gpt-oss-20b decoded 6.5% to 12.3% faster with 4 to 8 streams. On runs it for every supported type on every GPU, which was slower on Thor. Off runs the upstream code.",
+            "options_localai_drop_page_cache": "On a GPU that shares memory with the CPU, a model that is read from its file leaves a second copy of the weights in the page cache. This drops that copy while the model loads, so the weights take their memory once and a bigger model or context fits. Speed does not change. Loading the same model again reads the file from disk.",
+            "options_localai_fast_sample": "Sampling takes the largest logits straight from the output row instead of building and sorting a candidate list over the whole vocabulary. The sampled tokens are the same. Decode 2.7% to 3.8% faster on GB10 with Qwen3-8B at 1 and 8 streams; on Thor the change is within noise.",
+            "options_localai_graph_arenas": "Decode and speculative verify steps keep the graph of each batch shape instead of rebuilding it whenever the number of streams or drafted tokens changes. Backport of an open llama.cpp pull request. With a draft model, decode 5% to 8% faster on GB10 with Qwen3-8B; plain and MTP decode unchanged or faster.",
+            "options_localai_split_gate": "Decode of models with short rows (small models): the mat-vec kernel reads the gate weights in a loop of their own. Backport of an open llama.cpp pull request, with identical results. Auto runs it only on Jetson Thor, where Qwen2.5 1.5B and 3B decoded 3% to 4% faster. On runs it on every GPU that has this kernel: on GB10 it changed nothing, and its author reports 11% to 21% on an RTX 3060, which LocalAI did not measure. Off runs the upstream code.",
+            "options_localai_small_k_inclusive": "Decode of models whose rows are exactly at the short-row limit (2048 values for Q4_K, for example): they also take the short-row mat-vec kernel. From an earlier revision of an open llama.cpp pull request, with identical results. Auto runs it only on Jetson Thor, where Qwen2.5-3B Q4_K_M decoded 18% faster and OLMoE 7% faster, or 22% and 18% together with the gate weight loop. On runs it on every GPU that has this kernel: on GB10 it was 1% to 3% slower. Off runs the upstream code.",
+            "options_localai_rdna35_q6k_mmq": "Q6_K weights with 257 to 512 prompt tokens use the quantized matmul kernel instead of a dequantize and a hipBLAS matmul. Prompt processing 8.7% to 10.1% faster for a Q6_K 8B model on Strix Halo.",
+            "options_localai_rdna35_fa_wmma_nogqa": "Models without grouped-query attention, such as OLMoE, run prompt attention on the WMMA flash attention kernel. Prompt processing 2% to 6% faster for OLMoE on Strix Halo.",
+            "options_localai_metal_moe_fewrow": "MoE models with Q8_0 experts: 8 to 31 tokens routed to the same expert share one read of its weights. OLMoE decoded 1.5 to 1.7x faster at 8 to 16 sequences.",
+            "options_localai_metal_fa_gqa": "Decode attention reads each K/V element once for all query heads of a GQA group, from a KV of 4096 tokens. Up to 1.10x faster at a 32K context.",
+            "options_localai_moe_stream": "When a MoE model does not fit in memory, its experts stay in the model file and the MoE cache holds the ones in use. Prompts read each expert once per 4096 tokens with several threads instead of one page fault at a time. On GB10 prompts ran 1.6x to 1.7x faster than experts on the CPU from the mapping and 2.5x to 5x faster than off, with the same output and half the peak RAM. Off streams the whole mapping as before.",
+            "options_localai_moe_prefetch": "While one layer of a MoE model that runs partly from disk reads a prompt, the experts of the next layer that it used most are read from the disk, as many as the disk reads in that time, into 384 MiB of host memory taken from the device tier of the MoE cache. On GB10, Jetson Thor and a 16 GB Apple M4, prompts read from the disk ran 1.09x to 1.20x faster, and 0.99x to 1.06x with the model in the page cache, with the same output and decode within 2%. Off reads each expert when the layer needs it."
+        },
+        "fieldHints": {
+            "options_localai_mmq_stream_k_order": "The model starts answering long prompts a bit sooner; Automatic uses this only on NVIDIA GB10 (DGX Spark). Turn it off if you need exactly the same results as without it, because they can differ very slightly.",
+            "options_localai_fa_ncols2": "Some models, such as Qwen3-14B, read your prompt sooner; Automatic uses this only on NVIDIA GB10 (DGX Spark). Turn it off if prompts get slower, which can happen on other NVIDIA cards.",
+            "options_localai_pdl_stage": "Replies are written faster, with identical results.",
+            "options_localai_mmq_few_start": "Replies are written faster when a few requests run together on NVIDIA GB10 or Thor.",
+            "options_localai_moe_group_small": "Mixture-of-experts models such as gpt-oss answer faster when several requests run at the same time. Keep it on Automatic: it runs only where it was measured faster, and On can be slower elsewhere.",
+            "options_localai_drop_page_cache": "Where the processor and the GPU share memory, a bigger model or context fits. Turn it off if you reload the same model often and want it to start sooner.",
+            "options_localai_fast_sample": "Replies are written a little faster, with the same words chosen.",
+            "options_localai_graph_arenas": "Replies come a bit faster, mostly when you use a draft model.",
+            "options_localai_split_gate": "Small models write replies a little faster on NVIDIA Jetson Thor, with identical results. Automatic uses this only there.",
+            "options_localai_small_k_inclusive": "Some small models, such as Qwen2.5-3B, write replies clearly faster on NVIDIA Jetson Thor, with identical results. Automatic uses this only there.",
+            "options_localai_rdna35_q6k_mmq": "Prompts are read sooner with Q6_K model files on AMD RDNA3.5 graphics, such as Strix Halo.",
+            "options_localai_rdna35_fa_wmma_nogqa": "Some models, such as OLMoE, read prompts a little sooner on AMD RDNA3.5 graphics.",
+            "options_localai_metal_moe_fewrow": "Mixture-of-experts models in the Q8_0 format answer many requests at once faster on Apple GPUs.",
+            "options_localai_metal_fa_gqa": "Replies are written faster on Apple GPUs once the chat or document is long.",
+            "options_localai_moe_stream": "Mixture-of-experts models that run partly from disk read prompts sooner and need less memory.",
+            "options_localai_moe_prefetch": "Mixture-of-experts models that run partly from disk read prompts sooner, in the same memory.",
+            "options_fit_stream": "What to do when the model does not fit in system memory. Auto reads the experts from the SSD only when the model does not fit in memory. On always reads them from the SSD. Off refuses to load such a model, with a clear error, instead of reading from the SSD. The default of the whole instance is the environment variable LOCALAI_FIT_STREAM, and this setting wins over it. Streaming only reads from the SSD and never writes to it."
+        },
+        "hardware": "Changes only {{hardware}}. Elsewhere this setting does nothing.",
+        "patches": {
+            "environment": {
+                "off": "Fixed to Off by the server environment ({{env}}). The model setting has no effect.",
+                "on": "Fixed to On by the server environment ({{env}}). The model setting has no effect."
+            },
+            "backToAutomatic": "Back to Automatic",
+            "override": {
+                "off": "Set to Off for this model.",
+                "on": "Set to On for this model."
+            },
+            "auto": {
+              "plain": "Automatic",
+              "unused": "Automatic: not used here",
+              "unusedMmap": "Automatic: not used with mmap",
+              "onTypes": "Automatic: on for {{types}}",
+              "offHardware": "Automatic: off for this hardware",
+              "onHardware": "Automatic: on for this hardware",
+              "offGpu": "Automatic: off for this GPU",
+              "onGpu": "Automatic: on for this GPU"
+            },
+            "unused": "Not used on this hardware ({{count}})",
+            "all": "All switches ({{count}})",
+            "forHardware": "Switches for this hardware ({{count}})",
+            "forGpu": "Switches for this GPU ({{count}})",
+            "setHere": "Set in this model: {{count}}.",
+            "counts": "Loaded model: {{on}} on, {{off}} off, {{unused}} not used.",
+            "notLoaded": "Load the model to see what applies to this GPU.",
+            "memory": {
+                "separate": "{{name}}, separate GPU memory",
+                "shared": "{{name}}, shared memory"
+            },
+            "detected": "Detected: {{devices}}",
+            "unusedHere": "Not used here ({{count}})",
+            "mmapNote": "Not used because the model file is memory-mapped (mmap). It frees memory only when the model is read into memory.",
+            "title": "Profile"
+        }
     }
 }

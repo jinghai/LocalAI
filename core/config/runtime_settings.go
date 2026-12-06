@@ -34,6 +34,11 @@ type RuntimeSettings struct {
 	LRUEvictionMaxRetries    *int    `json:"lru_eviction_max_retries,omitempty"`    // Maximum number of retries when waiting for busy models to become idle (default: 30)
 	LRUEvictionRetryInterval *string `json:"lru_eviction_retry_interval,omitempty"` // Interval between retries when waiting for busy models (e.g., 1s, 2s) (default: 1s)
 	ModelSwap                *bool   `json:"model_swap,omitempty"`                  // Unload a model to make room for another when the limit or memory is reached (default: true)
+	// DistributedMemoryEviction lets the distributed scheduler unload idle
+	// models on a node to make room for a model whose size estimate comes
+	// from its local weight file (default: false). A worker can override it
+	// for its own node.
+	DistributedMemoryEviction *bool `json:"distributed_memory_eviction,omitempty"`
 
 	// Performance settings
 	Threads                     *int `json:"threads,omitempty"`
@@ -132,6 +137,8 @@ type RuntimeSettings struct {
 	// Jobs that an add-on starts for a paired client. Read when a job
 	// runs. By default such a job may only use tools that read.
 	ClientJobsAllowAllTools *bool `json:"client_jobs_allow_all_tools,omitempty"` // let jobs from a paired client use the write and act tools that the task's agent is set up with, no more (default: false)
+	// The approvals of the automations. Read before each step of a run.
+	AutomationsSkipApprovals *bool `json:"automations_skip_approvals,omitempty"` // run the steps whose approval is on without asking; each skip is logged in the run (default: false)
 	// The network of the commands the chats run in the Sandbox. Read at each
 	// check of the host proxy, so a change applies at once (a cached allow
 	// lives at most 30 seconds).
@@ -237,6 +244,7 @@ type RuntimeSettings struct {
 	LogoFile           *string `json:"logo_file,omitempty"`
 	LogoHorizontalFile *string `json:"logo_horizontal_file,omitempty"`
 	FaviconFile        *string `json:"favicon_file,omitempty"`
+	DefaultLanguage    *string `json:"default_language,omitempty"`
 
 	// Cloud-proxy MITM listener. MITMCADir is intentionally NOT
 	// exposed at runtime — the CA dir is a startup-only path and

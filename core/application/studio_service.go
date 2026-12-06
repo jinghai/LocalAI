@@ -125,6 +125,10 @@ func (a *Application) initStudioService() {
 		Provider:     a.studioProvider,
 		Users:        a.studioUsers(),
 		Allowed:      a.studioFeatureAllowed,
+		// The tools of an agent run that an add-on started are read from the
+		// delegation at each turn and at each call.
+		AddonRunPolicy: a.addonRunPolicy,
+		AddonRunLimit:  a.applicationConfig.EffectiveChatsTriggerRunLimit,
 		// Read at each turn, so the runtime setting applies at once.
 		SuggestionsDefault: func() bool { return !a.applicationConfig.DisableChatSuggestions },
 		StateDir:           stateDir,
@@ -147,6 +151,9 @@ func (a *Application) initStudioService() {
 		Collections:       studioCollections{a},
 		ContextTokens:     a.studioContextTokens,
 		RemoteModel:       a.studioRemoteModel,
+		ModelReach:        a.studioModelReach,
+		HelperModels:      a.studioHelperModels,
+		RemoteModels:      a.studioRemoteModels,
 		PageConsents:      a.studioPageConsents(),
 		PageErrors:        a.studioPageErrors(),
 		SharedFolderAudit: a.studioSharedFolderAudit(),
@@ -166,10 +173,13 @@ func (a *Application) initStudioService() {
 		MCPContent:        studioMCPContent{a: a},
 		AgentOptions:      a.studioAgentOptions,
 		PreserveThinking:  a.studioPreserveThinking,
+		NodeName:          a.studioNodeName,
 		Persistent:        a.studioStoreKind != "memory",
 		Files:             a.StudioFiles(),
 		Media:             media.New(a.studioProvider, media.UserLookup(a.studioUsers()), a.studioHelperModel).WithVisionChooser(a.studioVisionModel).WithClient(a.studioMediaClient),
 		Web:               a.studioWeb,
+
+		SandboxCustomProfiles: a.studioSandboxCustomProfiles,
 	}
 	if a.studioMCPConns != nil {
 		deps.MCPConnectors = a.studioMCPConns
@@ -428,6 +438,22 @@ func (a *Application) studioContextTokens(model string) int {
 	return corebackend.EffectiveRequestContextSize(cfg)
 }
 
+// studioNodeName returns the registry name of a worker node, for the chat to
+// show next to the node ID. It reads the registry at call time: the
+// distributed services start after the chat service. "" outside distributed
+// mode or when the node is gone.
+func (a *Application) studioNodeName(ctx context.Context, nodeID string) string {
+	d := a.Distributed()
+	if d == nil || d.Registry == nil {
+		return ""
+	}
+	node, err := d.Registry.Get(ctx, nodeID)
+	if err != nil || node == nil {
+		return ""
+	}
+	return node.Name
+}
+
 // studioPreserveThinking says whether a chat asks the model's chat template
 // to keep the reasoning of earlier turns. It does unless the model config sets
 // chat_template_kwargs.preserve_thinking to false. A model served by a remote
@@ -519,7 +545,7 @@ func studioAgentMCPServers(cfg *config.ModelConfig, permitted bool, only []strin
 // names that the model's configuration has, whether or not the model picks them
 // by itself; the names it cannot use come back as missing.
 func (a *Application) studioMCP(ctx context.Context, user, model string, only []string, limited bool) (mcpendpoint.ToolExecutor, []string) {
-	cfg, ok := a.ModelConfigLoader().GetModelConfig(model)
+	cfg, ok := a.studioMCPModelConfig(model)
 	if !ok || !cfg.MCP.HasMCPServers() || a.applicationConfig.DisableMCP {
 		return nil, only
 	}

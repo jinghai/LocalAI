@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"gopkg.in/yaml.v3"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -337,6 +338,12 @@ var _ = Describe("package rules", func() {
 	It("rejects an icon that is not an image of its type", func() {
 		s := readSpec(dir)
 		find(s, "ui").get("ui/icon.png").data = []byte("not a png")
+		rewrite(dir, s, nil)
+		expectCode(p.verify(dir, amd, "1.2.3"), "E_UI")
+	})
+	It("rejects a glyph that is not an image of its type", func() {
+		s := readSpec(dir)
+		find(s, "ui").get("ui/glyph.png").data = []byte("not a png")
 		rewrite(dir, s, nil)
 		expectCode(p.verify(dir, amd, "1.2.3"), "E_UI")
 	})
@@ -903,6 +910,17 @@ var _ = Describe("alias promotion", func() {
 })
 
 var _ = Describe("catalog template", func() {
+	expectManifestTools := func(e catalogRelease) {
+		GinkgoHelper()
+		m, _ := readManifest(e.ID)
+		tools := m.Capabilities.Tools
+		Expect(e.ToolCount).To(Equal(len(tools)), e.ID)
+		Expect(e.Tools).To(HaveExactElements(tools[:min(len(tools), MaxEntryTools)]), e.ID)
+		for _, admin := range m.Capabilities.AdminTools {
+			Expect(e.Tools).NotTo(ContainElement(admin), e.ID)
+		}
+	}
+
 	It("pins the digests that the registry holds, not the ones of a rebuilt layout", func() {
 		reg := newRegistry()
 		p := newProject(both)
@@ -1074,8 +1092,7 @@ var _ = Describe("catalog template", func() {
 		}
 	})
 	It("reports the chat tools of the manifest on each entry and not the admin tools", func() {
-		counts := map[string]int{"tables": 16, "fine-tuning": 8, "quantization": 6, "voice": 0, "office": 11, "sandbox": 6, "web": 5}
-		for id, want := range counts {
+		for _, id := range []string{"tables", "fine-tuning", "quantization", "voice", "office", "sandbox", "web"} {
 			p := newProjectFor(id, both)
 			m := p.merged("1.2.3", rev, nil)
 			out := filepath.Join(GinkgoT().TempDir(), "catalog.yaml")
@@ -1087,10 +1104,10 @@ var _ = Describe("catalog template", func() {
 			Expect(err).NotTo(HaveOccurred(), id)
 			Expect(entries).To(HaveLen(2), id)
 			for _, e := range entries {
-				Expect(e.ToolCount).To(Equal(want), id)
-				Expect(e.Tools).To(HaveLen(want), id)
+				Expect(e.ID).To(Equal(id))
+				expectManifestTools(e)
 			}
-			if want == 0 {
+			if entries[0].ToolCount == 0 {
 				Expect(string(b)).NotTo(ContainSubstring("toolCount"))
 			}
 			if id == "sandbox" {
@@ -1144,11 +1161,12 @@ var _ = Describe("catalog template", func() {
 		Expect(string(twice)).To(Equal(string(again)))
 		entries, err := readCatalogIndex(again)
 		Expect(err).NotTo(HaveOccurred())
-		got := map[string]int{}
+		seen := map[string]bool{}
 		for _, e := range entries {
-			got[e.ID] = e.ToolCount
+			expectManifestTools(e)
+			seen[e.ID] = true
 		}
-		Expect(got).To(Equal(map[string]int{"tables": 16, "fine-tuning": 8, "quantization": 6, "voice": 0, "face": 0, "studio": 0, "talk": 0, "telegram": 0, "slack": 0, "discord": 0, "github": 15, "gdrive": 8, "gmail": 7, "home-assistant": 11, "jellyfin": 16, "calendar": 12, "contacts": 11, "mail": 8, "office": 11, "pikvm": 8, "pirateface-search": 1, "ollama-search": 1, "sandbox": 6, "ssh": 3, "kubernetes": 20, "web": 5}))
+		Expect(slices.Collect(maps.Keys(seen))).To(ConsistOf(firstPartyAddons))
 	})
 	It("refuses missing inputs, backend repositories, bad channels and unknown placeholders", func() {
 		reg := newRegistry()
@@ -1359,12 +1377,17 @@ var _ = Describe("workflow policy", func() {
 		expect(mutate("    if: needs.plan.outputs.publish == 'true' && github.event_name != 'release'\n    runs-on: ubuntu-24.04\n    timeout-minutes: 60", "    if: needs.plan.outputs.publish == 'true'\n    runs-on: ubuntu-24.04\n    timeout-minutes: 60"), "P_RELEASE_BUILD")
 		expect(mutate("    # The release event stamps no package, so it needs no guest image.\n    if: github.event_name != 'release'\n", ""), "P_RELEASE_BUILD")
 	})
-	It("rejects a release promotion that does not wait for a green tag push run of the same commit", func() {
-		expect(mutate("    needs: [plan, tag-run]\n    if: github.event_name == 'release' && needs.plan.outputs.publish", "    needs: [plan]\n    if: github.event_name == 'release' && needs.plan.outputs.publish"), "P_RELEASE_GATE")
-		expect(mutate(`select(.status == "completed" and .conclusion == "success")`, `select(.status == "completed")`), "P_RELEASE_GATE")
-		expect(mutate(`select(.headSha == \"$SHA\")`, `select(.headSha != \"\")`), "P_RELEASE_GATE")
-		expect(mutate("    if: github.event_name == 'release' && needs.plan.outputs.publish == 'true' && needs.plan.outputs.aliases != ''", "    if: always() && github.event_name == 'release' && needs.plan.outputs.publish == 'true' && needs.plan.outputs.aliases != ''"), "P_TRUSTED_GATE")
-		expect(mutate("    needs: [plan, tag-run, promote-release]", "    needs: [plan, promote-release]"), "P_RELEASE_GATE")
+	It("rejects bypassing either event gate or using a deferred catalog", func() {
+		expect(mutate("  release:\n", "  workflow_run: {}\n  release:\n"), "P_TRIGGERS")
+		expect(mutate("    needs: [plan, catalog]", "    needs: [plan]"), "P_RELEASE_GATE")
+		expect(mutate("github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", "github.event_name == 'push'"), "P_RELEASE_GATE")
+		expect(mutate("needs.catalog.result == 'success'", "true"), "P_RELEASE_GATE")
+		expect(mutate("github.event.action == 'published'", "true"), "P_RELEASE_GATE")
+		expect(mutate("needs.tag-run.outputs.run != ''", "true"), "P_RELEASE_GATE")
+	})
+	It("rejects promotion without a fresh alias decision and catalog clobbering", func() {
+		expect(mutate("ALIASES=$(bash scripts/addons/finalize-release.sh aliases)", "ALIASES=$ALIAS"), "P_RELEASE_GATE")
+		expect(mutate("bash scripts/addons/finalize-release.sh attach", `gh release upload "$TAG" index/addons-index.yaml --clobber`), "P_RELEASE_GATE")
 	})
 	It("rejects a release promotion of a digest that verify-published did not print", func() {
 		expect(mutate("          DIGEST: ${{ steps.published.outputs.digest }}", "          DIGEST: ${{ needs.plan.outputs.digest }}"), "P_DIGEST")

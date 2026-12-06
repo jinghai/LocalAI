@@ -29,6 +29,8 @@
     },
     "loadFailedTitle": "Ayarlar yüklenemedi.",
     "egress": {
+      "controlUnavailable": "Ana makine ilkesi burada yalıtılmış komutların ağa erişmesine izin vermiyor. Sohbet bu kısıtlamayı kaldıramaz.",
+      "publicAccess": "Genel internet erişimi olan komutlar herkese açık sitelerden veri indirmenin yanı sıra bu sitelere veri gönderebilir.",
       "title": "Komutların ağı",
       "intro": "İzole çalışan komutlar ağa yalnızca, her bağlantıyı LocalAI'ye soran bir proxy üzerinden ulaşır. Sınırı, yeni bir sohbetin ön ayarını, portları, ek kayıt defterlerini ve denetim saklama süresini aşağıda belirle; her sohbetin ön ayarını sınıra kadar bir kişi o sohbetin Araçlar menüsünden seçer ve engellenmiş bir ana makineye bir kart üzerinden izin verir.",
       "serves": "Komutlar {{name}} eklentisinde izole çalışır",
@@ -216,7 +218,52 @@
       "followsDefault": "Bu kullanıcı varsayılanı izliyor.",
       "explicit": "Bu kullanıcı için ayarlandı: varsayılanın değişmesi ona uygulanmaz.",
       "useDefault": "Varsayılanı kullan",
-      "useDefaultFor": "{{feature}} için varsayılanı kullan"
+      "useDefaultFor": "{{feature}} için varsayılanı kullan",
+      "close": "Kapat",
+      "savedWarning": "Kaydedildi, ancak her şey tamamlanmadı",
+      "adminTitle": "Eklentiler ve modeller",
+      "adminNote": "Yöneticiler her eklentiyi ve her modeli kullanabilir.",
+      "addons": {
+        "title": "Eklentiler",
+        "access": "Eklenti erişimi",
+        "all": "Tüm eklentiler",
+        "only": "Yalnızca bunlar",
+        "allHint": "Sonradan yüklenenler dahil yüklü her eklenti.",
+        "onlyHint": "Yeni eklentiler siz ekleyene kadar dahil edilmez.",
+        "empty": "Eklenti seçilmedi. {{name}} hiçbir eklentiyi kullanamaz.",
+        "add": "Eklenti ekle",
+        "search": "Eklenti ara",
+        "noMatch": "Eşleşen eklenti yok",
+        "selected": "Seçili eklentiler",
+        "none": "Yüklü eklenti yok.",
+        "off": "Hangilerini seçeceğinizi belirlemek için özellikler altında {{feature}} seçeneğini açın.",
+        "unavailable": "Yüklü eklentiler okunamadı. Mevcut seçiminiz korunur."
+      },
+      "models": {
+        "title": "Modeller",
+        "access": "Model erişimi",
+        "all": "Tüm modeller",
+        "only": "Yalnızca bunlar",
+        "allHint": "Sonradan yüklenenler dahil yüklü her model.",
+        "onlyHint": "Yeni modeller siz ekleyene kadar dahil edilmez.",
+        "empty": "Model seçilmedi. {{name}} hiçbir modeli kullanamaz.",
+        "add": "Model ekle",
+        "search": "Model ara",
+        "noMatch": "Eşleşen model yok",
+        "selected": "Seçili modeller",
+        "none": "Yüklü model yok."
+      },
+      "save": "Erişimi kaydet",
+      "saving": "Kaydediliyor…",
+      "partial": "Yalnızca bir kısmı kaydedildi. Kaydedilen: {{saved}}.",
+      "step": {
+        "features": "özellikler",
+        "models": "modeller",
+        "addons": "eklentiler",
+        "someLimits": "bazı sınırlar"
+      },
+      "warnedNote": "Yeniden kaydetmek bu işi durdurmaz.",
+      "savedStillWarned": "Erişim kaydedildi. Yukarıdaki uyarı hâlâ geçerli."
     },
     "empty": {
       "title": "Henüz kullanıcı yok",

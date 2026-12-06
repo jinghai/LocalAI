@@ -67,7 +67,6 @@ Application shutdown has no context parameter; work that ignores cancellation ca
 | `--upload-path` | `TMPDIR/localai-UID/upload` | Path to store uploads from files API. Defaults under the OS temp dir (`$TMPDIR`, falling back to `/tmp`), scoped to the current user's UID. | `$LOCALAI_UPLOAD_PATH`, `$UPLOAD_PATH` |
 | `--localai-config-dir` | `BASEPATH/configuration` | Directory for dynamic loading of certain configuration files (currently runtime_settings.json, api_keys.json, and external_backends.json). See [Runtime Settings]({{%relref "/administration/runtime-settings" %}}) for web-based configuration. | `$LOCALAI_CONFIG_DIR` |
 | `--localai-config-dir-poll-interval` | | Time duration to poll the LocalAI Config Dir if your system has broken fsnotify events (example: `1m`) | `$LOCALAI_CONFIG_DIR_POLL_INTERVAL` |
-
 | `--models-config-file` | | YAML file containing a list of model backend configs (alias: `--config-file`) | `$LOCALAI_MODELS_CONFIG_FILE`, `$CONFIG_FILE` |
 | `--addon-host-ops` | `fine-tuning=finetune.,quantization=quantize.,sandbox=workspace.,sandbox=egress.,office=workspace.,web=workspace.,telegram=connector.` | Add-ons that may call host operations, as a comma list of `addon-id=operation-prefix`. An add-on that is not listed gets no host operation channel; an empty value lists none. See [Host operations]({{% relref "/addons/contract-reference" %}}) | `$LOCALAI_ADDON_HOST_OPS` |
 | `--addons-role` | `combined` | How this process takes part in the add-on owner: `combined` (the node is its own owner), `owner` or `frontend`. See [Turning the owner on or off]({{% relref "/addons/contract-reference/owner#turning-the-owner-on-or-off" %}}) | `$LOCALAI_ADDONS_ROLE` |
@@ -76,6 +75,7 @@ Application shutdown has no context parameter; work that ignores cancellation ca
 | `--addons-carrier-dir` | | Directory with the carrier key set from `local-ai util addons-carrier-keys`. Required for the `owner` and `frontend` roles | `$LOCALAI_ADDONS_CARRIER_DIR` |
 | `--addons-enabled` | `true` | Run the add-on owner. `--addons-enabled=false` turns add-ons off completely. See [The addons feature gate]({{% relref "/addons/contract-reference/owner#the-addons-feature-gate" %}}) | `$LOCALAI_ADDONS_ENABLED` |
 | `--addons-ownership-mode` | `local-owner` without authentication, `named-user` with it | `named-user` gives each account its own access to add-ons; `local-owner` makes every caller share one owner | `$LOCALAI_ADDONS_OWNERSHIP_MODE` |
+| `--addon-preinstall` | | Absolute path to a JSON file of add-ons to install at start from signed bundles. Single node only. See [Preinstall add-ons]({{% relref "/addons/install-and-update#preinstall-add-ons" %}}) | `$LOCALAI_ADDON_PREINSTALL` |
 | `--auto-upgrade-addons` | `false` | Upgrade installed add-ons on their own when a newer version appears in their library | `$LOCALAI_AUTO_UPGRADE_ADDONS` |
 | `--addons-official-library` | `true` | Register the official add-on library on the first start | `$LOCALAI_ADDONS_OFFICIAL_LIBRARY` |
 | `--addons-backend-library` | `true` | Register the backend library on the first start | `$LOCALAI_ADDONS_BACKEND_LIBRARY` |
@@ -190,6 +190,7 @@ settings bypasses this automatic default.
 | `--disable-gallery-endpoint` | `false` | Disable the gallery endpoints | `$LOCALAI_DISABLE_GALLERY_ENDPOINT`, `$DISABLE_GALLERY_ENDPOINT` |
 | `--disable-metrics-endpoint` | `false` | Disable the `/metrics` endpoint | `$LOCALAI_DISABLE_METRICS_ENDPOINT`, `$DISABLE_METRICS_ENDPOINT` |
 | `--machine-tag` | | If not empty, add that string to Machine-Tag header in each response. Useful to track responses from different machines, for example the members of a federation group | `$LOCALAI_MACHINE_TAG`, `$MACHINE_TAG` |
+| `--default-language` | | Default UI language code for the web interface (e.g., `bn`, `en`, `es`, `fr`, `de`, `it`, `zh-CN`, `id`, `ko`, `pt-BR`). Overridden by explicit `?lng=` URL parameters or saved browser preferences | `$LOCALAI_DEFAULT_LANGUAGE` |
 
 ## Collections Flags
 
@@ -236,9 +237,17 @@ The collections service is the knowledge base that the chats search. The old
 | `--oidc-client-id` | | OIDC Client ID (auto-enables auth when set) | `$LOCALAI_OIDC_CLIENT_ID` |
 | `--oidc-client-secret` | | OIDC Client Secret | `$LOCALAI_OIDC_CLIENT_SECRET` |
 | `--external-base-url` | | Base URL for OAuth callbacks (e.g. `http://localhost:8080`) | `$LOCALAI_BASE_URL` |
-| `--auth-admin-email` | | Email address to auto-promote to admin role on login | `$LOCALAI_ADMIN_EMAIL` |
+| `--auth-admin-email` | | Verified OAuth/OIDC email address to auto-promote; does not reserve bootstrap admin (the first account is admin) | `$LOCALAI_ADMIN_EMAIL` |
+| `--auth-legacy-owner-email` | | Email address of the account that keeps the data created while auth was off (root storage area) | `$LOCALAI_AUTH_LEGACY_OWNER` |
 | `--auth-registration-mode` | `open` | Registration mode: `open`, `approval`, or `invite` | `$LOCALAI_REGISTRATION_MODE` |
 | `--disable-local-auth` | `false` | Disable local email/password registration and login (for OAuth/OIDC-only setups) | `$LOCALAI_DISABLE_LOCAL_AUTH` |
+| `--link-verified-email` | `false` | Let a first OAuth or OIDC sign-in whose email the provider verified sign in to the local account with that email. When off, such a sign-in is refused | `$LOCALAI_AUTH_LINK_VERIFIED_EMAIL` |
+| `--smtp-host` | | Outbound SMTP server hostname for password reset and invite emails (needs `--external-base-url`) | `$LOCALAI_SMTP_HOST` |
+| `--smtp-port` | `587` | Outbound SMTP server port | `$LOCALAI_SMTP_PORT` |
+| `--smtp-user` | | Outbound SMTP username | `$LOCALAI_SMTP_USER` |
+| `--smtp-password` | | Outbound SMTP password | `$LOCALAI_SMTP_PASSWORD` |
+| `--smtp-from` | | Sender email address for outbound auth emails | `$LOCALAI_SMTP_FROM` |
+| `--smtp-tls` | `starttls` | Outbound SMTP TLS mode (`starttls`, `tls`, or `none`) | `$LOCALAI_SMTP_TLS` |
 
 See [Authentication & Authorization]({{%relref "/administration/authentication" %}}) for full documentation.
 
@@ -253,6 +262,8 @@ See [Authentication & Authorization]({{%relref "/administration/authentication" 
 | `--incognito-max-level` | | The highest incognito level the server honours: `memory-off` or `zero-retention`. Empty: `zero-retention` | `$LOCALAI_INCOGNITO_MAX_LEVEL` |
 | `--disable-triggers` | `false` | Turn off triggers. Chats stay on | `$LOCALAI_DISABLE_TRIGGERS` |
 | `--disable-connectors` | `false` | Turn off the connector bots (Telegram, Slack) and the connectors API; the rest of the chats stays on | `$LOCALAI_DISABLE_CONNECTORS` |
+| `--automations-skip-approvals` | `false` | Let every automation send and delete without asking a person first: the steps that would ask run at once, and each skipped approval is written to the log of its run. See [Approvals]({{% relref "/features/chats-and-agents/workflows#approvals" %}}) | `$LOCALAI_AUTOMATIONS_SKIP_APPROVALS` |
+| `--automations-poll-interval` | `60s` | Shortest time between two checks of an event that LocalAI polls, such as new mail. Values under one minute count as one minute. See [Automations]({{% relref "/features/chats-and-agents/chats-automations" %}}) | `$LOCALAI_AUTOMATIONS_POLL_INTERVAL` |
 | `--disable-connector-talkback` | `false` | Turn off the tool with which an agent writes to a chat of its connection, and the reports of triggers to a channel (the rest of the connectors stays on) | `$LOCALAI_DISABLE_CONNECTOR_TALKBACK` |
 | `--skip-binding-caps-migration` | `false` | Do not give the usual permissions, once, to connector bindings saved before permissions were enforced (they stay with none until the owner chooses); also skip the one-time add of loops.wait to existing bindings | `$LOCALAI_SKIP_BINDING_CAPS_MIGRATION` |
 | `--agent-job-retention-days` | `30` | Days to keep ended agent jobs | `$LOCALAI_AGENT_JOB_RETENTION_DAYS`, `$AGENT_JOB_RETENTION_DAYS` |
@@ -296,6 +307,7 @@ forwarded verbatim:
 ```bash
 local-ai chat plugin install https://github.com/user/plugin
 local-ai chat skill list
+local-ai chat login openai
 local-ai chat mcp add my-server -- npx -y @modelcontextprotocol/server-filesystem /tmp
 local-ai chat --config-dir /srv/agent plugin list   # flags first
 ```

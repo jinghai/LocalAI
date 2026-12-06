@@ -252,12 +252,23 @@ var runtimeSettingsFields = []fieldSpec{
 		func(s *RuntimeSettings) **bool { return &s.ModelSwap },
 		func(o *ApplicationConfig) bool { return !o.DisableModelSwap },
 		func(o *ApplicationConfig, v bool) { o.DisableModelSwap = !v }),
+	field("distributed_memory_eviction",
+		func(s *RuntimeSettings) **bool { return &s.DistributedMemoryEviction },
+		func(o *ApplicationConfig) bool { return o.DistributedMemoryEviction },
+		func(o *ApplicationConfig, v bool) { o.DistributedMemoryEviction = v }),
 
 	// Performance.
 	field("threads",
 		func(s *RuntimeSettings) **int { return &s.Threads },
 		func(o *ApplicationConfig) int { return o.Threads },
-		func(o *ApplicationConfig, v int) { o.Threads = v }),
+		func(o *ApplicationConfig, v int) {
+			// A saved value that differs from the detected default is the
+			// operator's choice, which workers must keep.
+			if v != o.Threads {
+				o.ThreadsAutoDetected = false
+			}
+			o.Threads = v
+		}),
 	field("context_size",
 		func(s *RuntimeSettings) **int { return &s.ContextSize },
 		func(o *ApplicationConfig) int { return o.ContextSize },
@@ -864,6 +875,10 @@ var runtimeSettingsFields = []fieldSpec{
 		func(s *RuntimeSettings) **bool { return &s.ChatsEgressAllowPrivate },
 		func(o *ApplicationConfig) bool { return o.ChatsEgressAllowPrivate },
 		func(o *ApplicationConfig, v bool) { o.ChatsEgressAllowPrivate = v }),
+	field("automations_skip_approvals",
+		func(s *RuntimeSettings) **bool { return &s.AutomationsSkipApprovals },
+		func(o *ApplicationConfig) bool { return o.AutomationsSkipApprovals },
+		func(o *ApplicationConfig, v bool) { o.AutomationsSkipApprovals = v }),
 	field("client_jobs_allow_all_tools",
 		func(s *RuntimeSettings) **bool { return &s.ClientJobsAllowAllTools },
 		func(o *ApplicationConfig) bool { return o.ClientJobsAllowAllTools },
@@ -1150,6 +1165,11 @@ var runtimeSettingsFields = []fieldSpec{
 		func(s *RuntimeSettings) **string { return &s.FaviconFile },
 		func(o *ApplicationConfig) string { return o.Branding.FaviconFile },
 		func(o *ApplicationConfig, v string) { o.Branding.FaviconFile = v },
+		fromFileAlways()),
+	field("default_language",
+		func(s *RuntimeSettings) **string { return &s.DefaultLanguage },
+		func(o *ApplicationConfig) string { return o.Branding.DefaultLanguage },
+		func(o *ApplicationConfig, v string) { o.Branding.DefaultLanguage = v },
 		fromFileAlways()),
 
 	field("mitm_listen",

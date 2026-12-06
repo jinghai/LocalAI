@@ -76,12 +76,17 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags=
 FROM ${DEBIAN} AS base-tools
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends bash ca-certificates curl file git jq poppler-utils python3 python3-pip \
+    apt-get install -y --no-install-recommends bash ca-certificates curl file git jq openssh-client poppler-utils python3 python3-pip \
       python3-pypdf python3-pandas python3-numpy python3-packaging python3-dateutil python3-pil ripgrep sqlite3 tree unzip zip; \
     rm -rf /var/lib/apt/lists/*; \
     groupadd --gid 1000 agent; \
     useradd --uid 1000 --gid 1000 --create-home --home-dir /home/agent --shell /bin/bash agent; \
     mkdir -p /workspace
+# OpenSSH does not use HTTP_PROXY. All profiles use the guest port handler;
+# the host, not this client configuration, decides which CONNECTs may pass.
+COPY addons/sandbox/images/guest/ssh-egress /usr/local/lib/localai/ssh-egress
+COPY addons/sandbox/images/guest/ssh-egress.conf /etc/ssh/ssh_config.d/10-sandbox-egress.conf
+RUN ssh -G git.test 2>/dev/null | grep -Fx "proxycommand /usr/local/lib/localai/ssh-egress 3128 '%h' %p"
 # The Paper office libraries and the PDF libraries, pinned with hashes. The
 # Paper packages import as docx, openpyxl and pptx, so the upstream packages
 # python-docx, openpyxl and python-pptx must not be installed next to them.

@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/mudler/LocalAI/core/services/addons/gateway"
+	"github.com/mudler/LocalAI/core/services/addons/hostops"
 	addontools "github.com/mudler/LocalAI/core/services/addons/tools"
 	"github.com/mudler/LocalAI/core/services/studio"
 	"github.com/mudler/LocalAI/core/services/studio/session"
@@ -33,12 +34,15 @@ type fakeAddons struct {
 	// held, when set, makes a call of the tool it names leave a write waiting,
 	// as the broker does for a connection that asks first. The fields below
 	// stand for the owner's proposal store.
-	held      *addontools.HeldProposal
-	heldTool  string
-	heldState map[string]string
-	heldErr   *studio.AddonHoldFailure
-	confirmed []string
-	cancelled []string
+	held          *addontools.HeldProposal
+	heldTool      string
+	heldState     map[string]string
+	outputResult  string
+	confirmedChat string
+	heldErr       *studio.AddonHoldFailure
+	confirmed     []string
+	cancelled     []string
+	cancelErr     error
 }
 
 // HeldState, ConfirmHeld and CancelHeld make the fake a studio.AddonHolds.
@@ -52,7 +56,7 @@ func (f *fakeAddons) HeldState(_ context.Context, _, id string) (studio.AddonHel
 	return studio.AddonHeld{State: st, Digest: f.held.Digest}, nil
 }
 
-func (f *fakeAddons) ConfirmHeld(_ context.Context, _, id, digest string) (studio.AddonHeldResult, error) {
+func (f *fakeAddons) ConfirmHeld(ctx context.Context, _, id, digest string) (studio.AddonHeldResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if digest != f.held.Digest {
@@ -66,12 +70,20 @@ func (f *fakeAddons) ConfirmHeld(_ context.Context, _, id, digest string) (studi
 	}
 	f.heldState[id] = "applied"
 	f.confirmed = append(f.confirmed, id)
+	if f.outputResult != "" {
+		b, _ := hostops.BindingOf(ctx)
+		f.confirmedChat = b.ChatID
+		return studio.AddonHeldResult{Applied: true, OutputResult: f.outputResult}, nil
+	}
 	return studio.AddonHeldResult{Applied: true, Link: "https://example.test/issues/7", ID: "#7"}, nil
 }
 
 func (f *fakeAddons) CancelHeld(_ context.Context, _, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.cancelErr != nil {
+		return f.cancelErr
+	}
 	if f.heldState == nil {
 		f.heldState = map[string]string{}
 	}

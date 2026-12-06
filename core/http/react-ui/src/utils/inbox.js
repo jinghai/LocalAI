@@ -68,6 +68,7 @@ export function iconOf(n) {
   if (n?.code === 'models.upgradeDone') return 'check-circle'
   if (n?.code === 'models.upgradeFailed') return 'alert-circle'
   if (n?.code === 'models.removedOld') return 'trash'
+  if (n?.code === 'models.evicted') return 'info'
   if (n?.code === 'models.updateAvailable') return 'arrow-up'
   if (n?.code === 'updates.opDone' || n?.code === 'updates.opFailed') return failed(n) ? 'alert-circle' : n.params?.outcome === 'cancelled' ? 'info' : 'check-circle'
   if (typeof n?.code === 'string' && n.code.startsWith('updates.')) return 'arrow-up'
@@ -200,6 +201,15 @@ function modelText(t, n, p) {
       const files = Number.isInteger(p.files) && p.files >= 0 ? p.files : -1
       return { title: t('inbox.codes.models.removed.title', { name }), body: files >= 0 ? t('inbox.codes.models.removed.body', { count: files }) : n.body }
     }
+    case 'models.evicted': {
+      // Idle models unloaded on a worker node to make room for another one.
+      const node = typeof p.node === 'string' ? p.node : ''
+      const model = typeof p.model === 'string' ? p.model : ''
+      const names = strings(p.names)
+      if (!node || !model || !names.length || !count(p.count)) return null
+      const items = listWithMore(t, 'inbox.codes.digest', names, p.count)
+      return { title: t('inbox.codes.models.evicted.title', { names: items, node, model }), body: n.body }
+    }
     default:
       return null
   }
@@ -281,6 +291,8 @@ export function textOf(n, t, locale) {
     }
   } else if (typeof n.code === 'string' && n.code.startsWith('watch.')) {
     out = watchText(t, n, p, locale)
+  } else if (typeof n.code === 'string' && n.code.startsWith('approval.')) {
+    out = approvalText(t, n, p)
   }
   return out || stored
 }
@@ -305,6 +317,21 @@ function watchText(t, n, p, locale) {
     if (!when) return null
   }
   return { title: n.title || '', body: t(`inbox.codes.watch.${code}`, { title, when }) }
+}
+
+// The codes of the request of an automation, after "approval.".
+const APPROVAL_CODES = ['step', 'agentCall', 'message']
+
+// The Inbox row of a step that waits for a person, from the names the owner
+// gave (the automation, the step and its message). A row without them keeps
+// the stored English line.
+function approvalText(t, n, p) {
+  const code = n.code.slice('approval.'.length)
+  const workflow = typeof p.workflow === 'string' ? p.workflow : ''
+  const step = typeof p.step === 'string' ? p.step : ''
+  if (!APPROVAL_CODES.includes(code) || !workflow || !step) return null
+  if (code === 'message' && typeof p.message !== 'string') return null
+  return { title: t('inbox.codes.approval.title', { workflow }), body: t(`inbox.codes.approval.${code}`, { step, message: p.message }) }
 }
 
 // The body of a failure is the reason as the server wrote it ("took longer

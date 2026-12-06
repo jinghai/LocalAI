@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 
 	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/pkg/functions"
@@ -238,7 +241,7 @@ var _ = Describe("grpcModelOpts NBatch", func() {
 
 	It("flags a hardware-chosen batch as managed", func() {
 		cfg := config.ModelConfig{Threads: &threads, LLMConfig: config.LLMConfig{ContextSize: &ctx}}
-		config.ApplyHardwareDefaults(&cfg, config.GPU{ComputeCapability: "12.1", VRAM: 119 * gib})
+		config.ApplyHardwareDefaults(&cfg, config.GPU{ComputeCapability: "12.1", VRAM: 119 * gib, UnifiedMemory: true})
 		opts := grpcModelOpts(cfg, "/tmp/models")
 		Expect(opts.NBatch).To(BeEquivalentTo(config.BlackwellPhysicalBatch))
 		Expect(opts.BatchManaged).To(BeTrue())
@@ -417,6 +420,23 @@ var _ = Describe("gRPCPredictOpts chat_template_kwargs metadata", func() {
 	It("omits the blob when there is nothing to forward", func() {
 		opts := gRPCPredictOpts(baseCfg(), "/tmp/models")
 		Expect(opts.Metadata).ToNot(HaveKey("chat_template_kwargs"))
+	})
+
+	It("forwards response_format metadata only when ResponseFormatGrammar is set, ignoring client spoofing", func() {
+		cfg := baseCfg()
+		cfg.ResponseFormatMap = map[string]any{"type": "json_object"}
+		cfg.ResponseFormatGrammar = true
+		cfg.RequestMetadata = map[string]string{"response_format": "{\"type\":\"text\"}"}
+
+		opts := gRPCPredictOpts(cfg, "/tmp/models")
+		Expect(opts.Metadata).To(HaveKey("response_format"))
+		var rf map[string]any
+		Expect(json.Unmarshal([]byte(opts.Metadata["response_format"]), &rf)).To(Succeed())
+		Expect(rf).To(HaveKeyWithValue("type", "json_object"))
+
+		cfg.ResponseFormatGrammar = false
+		optsNoRF := gRPCPredictOpts(cfg, "/tmp/models")
+		Expect(optsNoRF.Metadata).ToNot(HaveKey("response_format"))
 	})
 })
 
@@ -689,5 +709,33 @@ var _ = Describe("grpcModelOpts mmap", func() {
 		cfg.SetDefaults()
 		Expect(cfg.MMap).To(BeNil())
 		Expect(gRPCPredictOpts(cfg, "/tmp/models").MMap).To(BeTrue())
+	})
+})
+
+var _ = Describe("grpcModelOpts gpu_layers", func() {
+	opts := func(layers *int) *pb.ModelOptions {
+		threads := 1
+		cfg := config.ModelConfig{Threads: &threads}
+		cfg.NGPULayers = layers
+		return grpcModelOpts(cfg, "/tmp/models")
+	}
+
+	It("sends the unset value when the model config has no gpu_layers", func() {
+		Expect(opts(nil).NGPULayers).To(Equal(int32(config.DefaultNGPULayers)))
+	})
+
+	It("keeps an explicit gpu_layers, a preset's 999 included", func() {
+		for _, n := range []int{0, 20, 999, config.DefaultNGPULayers - 1} {
+			Expect(opts(&n).NGPULayers).To(Equal(int32(n)), "gpu_layers %d", n)
+		}
+	})
+
+	// The llama.cpp backend maps the unset value to its auto value (-1) so
+	// that its memory fit can place layers and experts. The two constants
+	// live in different languages; this keeps them equal.
+	It("matches the unset value the llama.cpp backend maps to auto", func() {
+		src, err := os.ReadFile(filepath.Join("..", "..", "backend", "cpp", "llama-cpp", "fit_report.h"))
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(src)).To(ContainSubstring(fmt.Sprintf("kUnsetGPULayers = %d;", config.DefaultNGPULayers)))
 	})
 })

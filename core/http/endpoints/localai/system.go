@@ -2,6 +2,7 @@ package localai
 
 import (
 	"context"
+	"encoding/json"
 	"strconv"
 
 	"github.com/labstack/echo/v4"
@@ -36,10 +37,44 @@ func SystemInformations(cl *config.ModelConfigLoader, ml *model.ModelLoader, app
 			availableBackends = append(availableBackends, b)
 		}
 
+		// In distributed mode the workers' registry rows carry the memory fit
+		// of each replica; a model held here has it on the loaded instance.
+		var remote []nodes.NodeModel
+		if remoteLoaded != nil {
+			var err error
+			remote, err = remoteLoaded(c.Request().Context())
+			if err != nil {
+				xlog.Warn("Could not list models loaded on workers", "error", err)
+			}
+		}
+		remoteFit := map[string][]byte{}
+		remoteDefaults := map[string][]byte{}
+		for _, nm := range remote {
+			if nm.State != "loaded" {
+				continue
+			}
+			if _, ok := remoteFit[nm.ModelName]; !ok && len(nm.MemoryFit) > 0 {
+				remoteFit[nm.ModelName] = nm.MemoryFit
+			}
+			if _, ok := remoteDefaults[nm.ModelName]; !ok && len(nm.EngineDefaults) > 0 {
+				remoteDefaults[nm.ModelName] = nm.EngineDefaults
+			}
+		}
+
 		sysmodels := []schema.SysInfoModel{}
 		live := map[int32]struct{}{}
 		for _, m := range loadedModels {
 			entry := schema.SysInfoModel{ID: m.ID}
+			if raw := m.MemoryFit(); len(raw) > 0 {
+				entry.MemoryFit = parseMemoryFit(raw)
+			} else if raw, ok := remoteFit[m.ID]; ok {
+				entry.MemoryFit = parseMemoryFit(raw)
+			}
+			if raw := m.EngineDefaults(); len(raw) > 0 {
+				entry.EngineDefaults = parseEngineDefaults(raw)
+			} else if raw, ok := remoteDefaults[m.ID]; ok {
+				entry.EngineDefaults = parseEngineDefaults(raw)
+			}
 			// The loader tracks only the ID. Which engine is serving a model is
 			// the first thing an operator wants beside its name, and it is one
 			// config lookup away.
@@ -63,10 +98,6 @@ func SystemInformations(cl *config.ModelConfigLoader, ml *model.ModelLoader, app
 			sampler.Retain(live)
 		}
 		if remoteLoaded != nil {
-			remote, err := remoteLoaded(c.Request().Context())
-			if err != nil {
-				xlog.Warn("Could not list models loaded on workers", "error", err)
-			}
 			seen := make(map[string]struct{}, len(sysmodels))
 			for _, m := range sysmodels {
 				seen[m.ID] = struct{}{}
@@ -80,6 +111,12 @@ func SystemInformations(cl *config.ModelConfigLoader, ml *model.ModelLoader, app
 				}
 				seen[nm.ModelName] = struct{}{}
 				entry := schema.SysInfoModel{ID: nm.ModelName}
+				if raw, ok := remoteFit[nm.ModelName]; ok {
+					entry.MemoryFit = parseMemoryFit(raw)
+				}
+				if raw, ok := remoteDefaults[nm.ModelName]; ok {
+					entry.EngineDefaults = parseEngineDefaults(raw)
+				}
 				if cfg, ok := cl.GetModelConfig(nm.ModelName); ok {
 					entry.Backend = cfg.Backend
 				}
@@ -107,4 +144,27 @@ func localPID(m *model.Model) (int32, bool) {
 		return 0, false
 	}
 	return int32(pid), true
+}
+
+// parseMemoryFit decodes a backend's memory fit report. A report that does not
+// decode is dropped: it is information only and must not fail the listing.
+func parseMemoryFit(raw []byte) *schema.MemoryFit {
+	var fit schema.MemoryFit
+	if err := json.Unmarshal(raw, &fit); err != nil || fit.Status == "" {
+		xlog.Debug("Ignoring a memory fit report that does not decode", "error", err)
+		return nil
+	}
+	return &fit
+}
+
+// parseEngineDefaults decodes a backend's engine defaults report (the devices
+// a model is on and what each patch switch does there). A report that does not
+// decode is dropped, like a memory fit report.
+func parseEngineDefaults(raw []byte) *schema.EngineDefaults {
+	var d schema.EngineDefaults
+	if err := json.Unmarshal(raw, &d); err != nil {
+		xlog.Debug("Ignoring an engine defaults report that does not decode", "error", err)
+		return nil
+	}
+	return &d
 }

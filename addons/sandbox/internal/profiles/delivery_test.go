@@ -2,7 +2,9 @@ package profiles_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +25,10 @@ type fakeCache struct {
 	forgot  []string
 	failing map[string]error
 	gate    map[string]chan struct{} // a pull waits for its gate to close
+	// forgetErr fails every deletion; forgetGate holds it until closed.
+	forgetErr     error
+	forgetGate    chan struct{}
+	forgetEntered chan struct{} // gets one value when a held deletion starts
 }
 
 func newCache() *fakeCache {
@@ -55,13 +61,26 @@ func (f *fakeCache) PrepareImage(ctx context.Context, ref string) error {
 
 func (f *fakeCache) ForgetImage(_ context.Context, ref string) error {
 	f.mu.Lock()
+	g, entered := f.forgetGate, f.forgetEntered
+	f.mu.Unlock()
+	if g != nil {
+		entered <- struct{}{}
+		<-g
+	}
+	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.forgetErr != nil {
+		return f.forgetErr
+	}
 	delete(f.cached, ref)
 	f.forgot = append(f.forgot, ref)
 	return nil
 }
 
-func ref(n string) string { return "reg.example/" + n + "@sha256:" + strings.Repeat(n[:1], 64) }
+// ref is an image of its own: the cache is keyed by digest, not by name.
+func ref(n string) string {
+	return fmt.Sprintf("reg.example/%s@sha256:%x", n, sha256.Sum256([]byte(n)))
+}
 
 func newDelivery(t *testing.T, c *fakeCache, images profiles.Images, mod func(*profiles.Options)) *profiles.Delivery {
 	t.Helper()
@@ -241,13 +260,32 @@ func TestAdminPinRunsThePreviousImage(t *testing.T) {
 	}
 }
 
+func TestFreshPrepullWarmsOnlyMediaDefaultAndReusesCache(t *testing.T) {
+	c := newCache()
+	d := newDelivery(t, c, profiles.Images{"base": ref("base1"), "media": ref("media1")}, nil)
+	hint := &contract.PreparationHint{Default: "media", Eligible: []string{"base", "media"}}
+	d.Prepull(context.Background(), nil)
+	if len(c.pulls) != 0 {
+		t.Fatal("no startup hint must not pull")
+	}
+	d.Prepull(context.Background(), hint)
+	if c.pulls[ref("media1")] != 1 {
+		t.Fatal("startup must pull the media default before any command")
+	}
+	d.Prepull(context.Background(), hint)
+	mustResolve(t, d, "media")
+	if c.pulls[ref("base1")] != 0 || c.pulls[ref("media1")] != 1 {
+		t.Fatalf("unexpected startup pulls: %v", c.pulls)
+	}
+}
+
 func TestPrepullPullsOnlyProfilesUsedBefore(t *testing.T) {
 	dir := t.TempDir()
 	c := newCache()
 	old := newDelivery(t, c, profiles.Images{"base": ref("base1"), "media": ref("media1")}, func(o *profiles.Options) { o.DataDir = dir })
 	mustResolve(t, old, "base") // media was never used
 	d := newDelivery(t, c, profiles.Images{"base": ref("base2"), "media": ref("media2")}, func(o *profiles.Options) { o.DataDir = dir })
-	d.Prepull(context.Background())
+	d.Prepull(context.Background(), &contract.PreparationHint{Eligible: []string{"base", "media"}})
 	if !c.cached[ref("base2")] {
 		t.Fatal("base was used before, so its new image must be pulled ahead")
 	}
@@ -287,4 +325,36 @@ func TestSlowFirstPullIsWaitedFor(t *testing.T) {
 	g.Expect(err).ToNot(HaveOccurred())
 	g.Expect(got.Image).To(Equal(ref("base1")))
 	g.Expect(got.Fallback).To(BeFalse())
+}
+
+func TestImageWaitBelongsToTheJoiningCaller(t *testing.T) {
+	c := newCache()
+	image := ref("media1")
+	gate := make(chan struct{})
+	c.gate[image] = gate
+	d := newDelivery(t, c, profiles.Images{"media": image, "base": ref("base1")}, nil)
+	c.cached[ref("base1")] = true
+	warm := make(chan struct{})
+	go func() { defer close(warm); d.Prepare(context.Background(), "media") }()
+	defer func() { close(gate); <-warm }()
+	g := NewWithT(t)
+	g.Eventually(func() int { c.mu.Lock(); defer c.mu.Unlock(); return c.pulls[image] }).Should(Equal(1))
+	waits := make(chan *contract.ToolProgress, 4)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx = profiles.WithImageWait(ctx, func(w *contract.ToolProgress) { waits <- w })
+	done := make(chan struct{})
+	go func() { defer close(done); _, _ = d.Resolve(ctx, "media", false, profiles.Caps{}) }()
+	var w *contract.ToolProgress
+	g.Eventually(waits).Should(Receive(&w))
+	g.Expect(w).NotTo(BeNil())
+	g.Expect(w.Message).To(Equal("Preparing the Media image"))
+	g.Expect(w.Percent).To(BeNil())
+	cancel()
+	g.Eventually(done).Should(BeClosed())
+	g.Expect(waits).To(Receive(BeNil()))
+	g.Expect(waits).NotTo(Receive())
+	g.Expect(warm).NotTo(BeClosed())
+	_, err := d.Resolve(profiles.WithImageWait(context.Background(), func(*contract.ToolProgress) { t.Fatal("cache hit reported a wait") }), "base", false, profiles.Caps{})
+	g.Expect(err).NotTo(HaveOccurred())
 }

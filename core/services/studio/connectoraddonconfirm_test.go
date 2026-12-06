@@ -3,6 +3,7 @@ package studio_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -103,6 +104,24 @@ var _ = Describe("a held write of an add-on in a messaging chat", func() {
 		Expect(sh.addons.confirmed).To(BeEmpty())
 	})
 
+	It("delivers the confirmed add-on receipt to the messaging chat and its next turn", func() {
+		setup()
+		path := "/workspace/output/0123456789abcdef0123456789abcdef/report.txt"
+		payload, _ := json.Marshal(map[string]any{"untrusted": true, "status": map[string]int{"rows": 7}, "files": []map[string]string{{"name": "report.txt", "path": path, "preview": strings.Repeat("preview", 600)}}})
+		sh.addons.outputResult = addontools.HeldOutputResult("reports", "generate", "op1", "resource", payload)
+		sayIn(asker, "open", 2)
+		reply := sayIn(paired, "yes", 1)[0]
+		Expect(reply).To(ContainSubstring(path))
+		Expect(reply).To(ContainSubstring(`"rows":7`))
+		Expect(reply).To(ContainSubstring("preview"))
+		Expect(len(sh.addons.outputResult)).To(BeNumerically("<=", 2048))
+		chat := sh.addons.confirmedChat
+		Expect(chat).NotTo(BeEmpty())
+		sayIn(asker, "read the output", 1)
+		sent := r.h.SentRaw(chat)
+		Expect(sent[len(sent)-1]).To(ContainSubstring(path))
+		Expect(sh.addons.confirmed).To(Equal([]string{"op1"}))
+	})
 	DescribeTable("who answers, and what the answer does",
 		func(sender, text string, wantPrefix string, confirmed, cancelled int, mutate func()) {
 			setup()
@@ -191,6 +210,18 @@ var _ = Describe("a held write of an add-on in a messaging chat", func() {
 		Expect(sh.addons.cancelled).To(Equal([]string{"op1"}))
 		Expect(sayIn(paired, "yes", 1)[0]).To(HavePrefix("Done:"))
 		Expect(sh.addons.confirmed).To(Equal([]string{"op2"}))
+	})
+
+	It("does not say cancelled when the stored write could not be withdrawn, and keeps waiting", func() {
+		setup()
+		sayIn(asker, "open", 2)
+		sh.addons.cancelErr = errors.New("refused")
+		out := sayIn(paired, "no", 1)[0]
+		Expect(out).To(HavePrefix("I could not do that"))
+		Expect(out).NotTo(ContainSubstring("Cancelled"))
+		sh.addons.cancelErr = nil
+		Expect(sayIn(paired, "no", 1)[0]).To(HavePrefix("Cancelled."))
+		Expect(sh.addons.cancelled).To(Equal([]string{"op1"}))
 	})
 
 	It("says the plain reason when the service refuses", func() {

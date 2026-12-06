@@ -61,14 +61,18 @@ i18n
     ns: ['common', 'nav', 'errors'],
     defaultNS: 'common',
     debug: import.meta.env.DEV,
-    interpolation: { escapeValue: false },
+    // Sentences that name the product take {{appName}}; setAppName follows
+    // the branding. Interpolated values are not parsed again, so a name cannot
+    // pull in another string.
+    interpolation: { escapeValue: false, defaultVariables: { appName: 'LocalAI' } },
     backend: {
       loadPath: apiUrl('/locales/{{lng}}/{{ns}}.json'),
     },
     detection: {
-      order: ['localStorage', 'navigator', 'htmlTag'],
+      order: ['querystring', 'localStorage', 'navigator', 'htmlTag'],
+      lookupQuerystring: 'lng',
       lookupLocalStorage: 'localai-language',
-      caches: ['localStorage'],
+      caches: [],
     },
     react: {
       useSuspense: true,
@@ -78,5 +82,13 @@ i18n
 i18n.on('languageChanged', (lng) => {
   document.documentElement.setAttribute('lang', lng)
 })
+
+export function setAppName(name) {
+  const variables = i18n.options.interpolation.defaultVariables
+  if (variables.appName === name) return
+  variables.appName = name
+  // What is on screen was translated with the old name.
+  i18n.emit('languageChanged', i18n.language)
+}
 
 export default i18n

@@ -8,6 +8,7 @@ import RequireAuthEnabled from './components/RequireAuthEnabled'
 import RequireFeature from './components/RequireFeature'
 import RouteError from './components/RouteError'
 import { recoverFromChunkError } from './utils/chunkReload'
+import i18n from './i18n'
 
 // Pages are code-split: each becomes its own chunk loaded on demand, so a route
 // no longer drags every other page (and its heavy deps — CodeMirror, the MCP
@@ -25,13 +26,19 @@ const preloaders = {}
 
 // A failed page import reloads the app once (utils/chunkReload.js): a deploy
 // has replaced the chunk this tab still names.
-function page(key, loader) {
+//
+// `namespaces` are the translation files the page reads on its first render.
+// useTranslation suspends until they are in, so a preload fetches them with
+// the chunk; otherwise a preloaded page still suspends on its first render
+// and shows the route placeholder.
+function page(key, loader, namespaces = []) {
   // The module once a load has finished. A page that was preloaded then
   // renders at once: React.lazy takes a thenable that answers synchronously
   // as resolved, so the route does not suspend and flash its fallback (React
   // shows a fallback for at least 300 ms once it has shown one).
   let loaded = null
-  const load = () => loader().then((mod) => { loaded = mod; return mod })
+  const load = () => Promise.all([loader(), namespaces.length ? i18n.loadNamespaces(namespaces) : null])
+    .then(([mod]) => { loaded = mod; return mod })
   // Several pages can share a segment (the chat page, connectors and conversion
   // under /app/chats/): a preload warms each of them, the chat page included.
   if (key !== null) (preloaders[key] ||= []).push(load)
@@ -49,7 +56,9 @@ export function preloadRoute(path) {
 }
 
 const Home = page('', () => import('./pages/Home'))
-const Chats = page('chats', () => import('./pages/Chat'))
+// Home sends its first message into the chat page and slides it in; the page
+// must not suspend on that first render (useComposerTransition.js).
+const Chats = page('chats', () => import('./pages/Chat'), ['chat', 'chats', 'workspace', 'pages', 'projects'])
 const AllChats = page(null, () => import('./pages/AllChats'))
 const Workspace = page('workspace', () => import('./pages/Workspace'))
 const Pages = page('pages', () => import('./pages/Pages'))
@@ -64,7 +73,8 @@ const AgentPage = page(null, () => import('./pages/AgentPage'))
 const Skills = page('skills', () => import('./pages/Skills'))
 const SkillEdit = page(null, () => import('./pages/SkillEdit'))
 const AgentJobs = page('triggers', () => import('./pages/AgentJobs'))
-const AgentTaskDetails = page(null, () => import('./pages/AgentTaskDetails'))
+const AutomationNew = page('automation-new', () => import('./pages/AutomationNew'))
+const AutomationEditor = page('automation-editor', () => import('./pages/AutomationEditor'))
 const AgentTasks = page('agent-tasks', () => import('./pages/AgentTasks'))
 const ChatsAdmin = page('chats-admin', () => import('./pages/ChatsAdmin'))
 const ChatConnectors = page('chats', () => import('./pages/ChatConnectors'))
@@ -138,6 +148,9 @@ const AddonRoute = page(null, () => import('./addons/AddonRoute'))
 // eslint-disable-next-line no-unused-vars
 const MCPConnectors = page('mcp-connectors', () => import('./pages/MCPConnectors'))
 
+// Only referenced from JSX below, which eslint cannot see.
+// eslint-disable-next-line no-unused-vars
+import SetupBar from './components/addons/SetupBar'
 import HubLayout from './components/hub/HubLayout'
 // Only referenced from JSX below, which eslint cannot see.
 // eslint-disable-next-line no-unused-vars
@@ -175,6 +188,17 @@ function ChatsRoute() {
 function AgentRedirect() {
   const { id } = useParams()
   return <Navigate to={`/app/agents/${encodeURIComponent(id)}`} replace />
+}
+
+// The old trigger pages open the editor of the automation.
+function NewTriggerRedirect() {
+  const { search } = useLocation()
+  return <Navigate to={`/app/automations/new${search}`} replace />
+}
+
+function TriggerRedirect() {
+  const { id } = useParams()
+  return <Navigate to={`/app/automations/${encodeURIComponent(id)}`} replace />
 }
 
 function BrowseRedirect() {
@@ -269,10 +293,14 @@ const appChildren = [
   { path: 'skills', element: <Feature feature="chats"><Skills /></Feature> },
   { path: 'skills/new', element: <Feature feature="chats"><SkillEdit /></Feature> },
   { path: 'skills/edit/:layer/:name', element: <Feature feature="chats"><SkillEdit /></Feature> },
-  { path: 'triggers', element: <Feature feature="triggers"><AgentJobs /></Feature> },
-  { path: 'triggers/new', element: <Feature feature="triggers"><AgentTaskDetails /></Feature> },
-  { path: 'triggers/:id/edit', element: <Feature feature="triggers"><AgentTaskDetails /></Feature> },
-  { path: 'triggers/:id', element: <Feature feature="triggers"><AgentTaskDetails /></Feature> },
+  { path: 'automations', element: <Feature feature="triggers"><AgentJobs /></Feature> },
+  { path: 'automations/new', element: <Feature feature="triggers"><AutomationNew /></Feature> },
+  { path: 'triggers', element: <Navigate to="/app/automations" replace /> },
+  { path: 'automations/workflows/:wid', element: <Feature feature="triggers"><AutomationEditor /></Feature> },
+  { path: 'automations/:id', element: <Feature feature="triggers"><AutomationEditor /></Feature> },
+  { path: 'triggers/new', element: <NewTriggerRedirect /> },
+  { path: 'triggers/:id/edit', element: <TriggerRedirect /> },
+  { path: 'triggers/:id', element: <TriggerRedirect /> },
   { path: 'agent-tasks', element: <Feature feature="mcp_jobs"><ServerSwitch name="agent_jobs" to="/app/agents"><AgentTasks /></ServerSwitch></Feature> },
   { path: 'account', element: <Account /> },
   // The Add-ons drawer. A viewer without the addons feature still reaches it
@@ -283,7 +311,7 @@ const appChildren = [
     element: <AddonsShell />,
     children: [
       { path: 'addons', element: <DrawerGate><Addons /></DrawerGate> },
-      { path: 'addons/:addonId/*', element: <Feature feature="addons"><AddonRoute /></Feature> },
+      { path: 'addons/:addonId/*', element: <Feature feature="addons"><SetupBar /><AddonRoute /></Feature> },
     ],
   },
 
@@ -363,6 +391,11 @@ export const router = createBrowserRouter([
   },
   {
     path: '/invite/:code',
+    element: <Login />,
+    errorElement: <RouteError />,
+  },
+  {
+    path: '/reset-password',
     element: <Login />,
     errorElement: <RouteError />,
   },

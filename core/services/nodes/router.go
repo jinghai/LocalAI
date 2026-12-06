@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mudler/LocalAI/core/config"
@@ -127,6 +128,16 @@ type SmartRouterOptions struct {
 	// (LOCALAI_NATS_MODEL_LOAD_TIMEOUT) and always wins over the derived budget,
 	// in BOTH directions: an operator who wants faster failure gets it.
 	ModelLoadTimeout time.Duration
+	// ModelLoadTimeoutFor returns the per-model `load_timeout` of a model
+	// (by tracking key), or zero when the model sets none. A non-zero value
+	// is the budget of the load phase for that model and wins over both
+	// ModelLoadTimeout and the size-derived budget.
+	ModelLoadTimeoutFor func(modelID string) time.Duration
+	// BackendInstallTimeout is the NATS deadline of backend.install. The
+	// installing phase of a cold load gets this plus a small margin, so the
+	// install's own, more specific error reaches the caller first. Zero
+	// selects config.DefaultBackendInstallTimeout.
+	BackendInstallTimeout time.Duration
 	// StagingStallWindow is how long file staging may report zero bytes before
 	// the cold load is declared wedged and the advisory lock released. While
 	// bytes keep moving the hold extends, so transfer size no longer bounds the
@@ -207,6 +218,9 @@ type SmartRouter struct {
 	// pinnedResolver feeds the eviction paths the set of pinned model names
 	// (see SmartRouterOptions.PinnedResolver). nil disables the exclusion.
 	pinnedResolver PinnedModelResolver
+	// onMemoryEviction, when set, hears each eviction for GPU memory (see
+	// SetMemoryEvictionHook).
+	onMemoryEviction atomic.Pointer[func(MemoryEvictionEvent)]
 	// modelFiles resolves a model's declared files (see
 	// SmartRouterOptions.ModelFiles). nil stages the path fields alone.
 	modelFiles func(modelName string) []string
@@ -248,6 +262,12 @@ type SmartRouter struct {
 	// LoadModel deadline, or zero to derive it per model from the checkpoint
 	// size (see SmartRouterOptions.ModelLoadTimeout and loadTimeoutFor).
 	modelLoadTimeout time.Duration
+	// perModelLoadTimeout reads a model's load_timeout (see
+	// SmartRouterOptions.ModelLoadTimeoutFor). May be nil.
+	perModelLoadTimeout func(modelID string) time.Duration
+	// installTimeout is the backend.install deadline (see
+	// SmartRouterOptions.BackendInstallTimeout).
+	installTimeout time.Duration
 	// stagingStallWindow and modelLoadAbsoluteMax turn modelLoadCeiling from a
 	// hard countdown into a progress-extended hold (see load_deadline.go).
 	stagingStallWindow   time.Duration
@@ -296,7 +316,7 @@ func NewSmartRouter(registry ModelRouter, opts SmartRouterOptions) *SmartRouter 
 	loadTimeout := max(opts.ModelLoadTimeout, 0)
 	ceiling := opts.ModelLoadCeiling
 	if ceiling <= 0 {
-		ceiling = ModelLoadCeilingFor(config.DefaultBackendInstallTimeout, loadTimeout)
+		ceiling = ModelLoadCeilingFor(opts.BackendInstallTimeout, loadTimeout)
 	}
 	// Default ON: a nil provider must not silently disable a safety check.
 	diskHeadroom := opts.DiskHeadroomEnabled
@@ -324,6 +344,8 @@ func NewSmartRouter(registry ModelRouter, opts SmartRouterOptions) *SmartRouter 
 		diskHeadroomEnabled: diskHeadroom,
 		modelLoadCeiling:    ceiling,
 		modelLoadTimeout:    loadTimeout,
+		perModelLoadTimeout: opts.ModelLoadTimeoutFor,
+		installTimeout:      opts.BackendInstallTimeout,
 		// Zero values are resolved to their defaults inside
 		// newLoadDeadlineContext, which also clamps the stall window to the
 		// ceiling, so nothing to normalize here.
@@ -362,8 +384,12 @@ type scheduleLoadResult struct {
 // an upstream host (the GPU-less frontend in distributed mode) guessed higher.
 // Only a batch flagged as managed is touched, so an explicit user batch is never
 // overridden, even one that equals a managed value such as 2048.
+//
+// The context size and the thread count that LocalAI chose for the frontend
+// (the config sets neither) are chosen again for the node, the same way the
+// node would choose them for itself.
 func applyNodeHardwareDefaults(opts *pb.ModelOptions, node *BackendNode, backend string) {
-	if opts == nil || node == nil || config.HardwareDefaultsDisabled() {
+	if opts == nil || node == nil {
 		return
 	}
 	// Gate the throughput heuristics on the node's BUDGETED ceiling, not its
@@ -376,10 +402,15 @@ func applyNodeHardwareDefaults(opts *pb.ModelOptions, node *BackendNode, backend
 	if node.VRAMBudgetBytes > 0 && node.VRAMBudgetBytes < usableVRAM {
 		usableVRAM = node.VRAMBudgetBytes
 	}
+	applyNodeContextAndThreads(opts, node, usableVRAM)
+	if config.HardwareDefaultsDisabled() {
+		return
+	}
 	gpu := config.GPU{
 		Vendor:            node.GPUVendor,
 		ComputeCapability: node.GPUComputeCapability,
 		VRAM:              usableVRAM,
+		UnifiedMemory:     node.UnifiedMemory,
 	}
 	if opts.BatchManaged && config.IsManagedPhysicalBatch(int(opts.NBatch)) {
 		// Gate the raised batch on the selected node's per-device VRAM at this
@@ -411,6 +442,31 @@ func applyNodeHardwareDefaults(opts *pb.ModelOptions, node *BackendNode, backend
 // can set it without a GGUF file.
 var recurrentStateOf = config.RecurrentStateForModelFile
 
+// autoContextSizeForNode chooses the window of a model file for a host; a var
+// so tests can set it without a GGUF file.
+var autoContextSizeForNode = config.AutoContextSizeForHost
+
+// applyNodeContextAndThreads replaces the context size and the thread count
+// that the frontend chose for itself with the ones the node would choose.
+// A value the user set is never touched: the frontend marks only the values it
+// chose (AutoContextTarget, ThreadsManaged). A node that reports no memory, or
+// a worker that reports no default thread count (an older one), keeps the
+// frontend's value, as before.
+func applyNodeContextAndThreads(opts *pb.ModelOptions, node *BackendNode, usableVRAM uint64) {
+	if opts.ThreadsManaged && node.DefaultThreads > 0 {
+		opts.Threads = int32(node.DefaultThreads)
+	}
+	if opts.AutoContextTarget <= 0 || (usableVRAM == 0 && node.TotalRAM == 0) {
+		return
+	}
+	hw := config.HostMemory{PerDeviceVRAM: usableVRAM, SystemRAM: node.TotalRAM}
+	if ctx := autoContextSizeForNode(opts.ModelFile, hw, int(opts.AutoContextTarget)); ctx > 0 && int32(ctx) != opts.ContextSize {
+		xlog.Debug("Context size chosen for the node that runs the model",
+			"model", opts.Model, "node", node.Name, "frontend_context", opts.ContextSize, "node_context", ctx)
+		opts.ContextSize = int32(ctx)
+	}
+}
+
 // scheduleAndLoad is the shared core for loading a model on a new node.
 // Used by both Route() (for first-time loads) and ScheduleAndLoadModel() (for reconciler scale-ups).
 //
@@ -423,6 +479,32 @@ var recurrentStateOf = config.RecurrentStateForModelFile
 // scheduleNewModel). placed, when not nil, is a placement chosen before the
 // load job was claimed: the load goes there and restrictTo is not used.
 func (r *SmartRouter) scheduleAndLoad(ctx context.Context, backendType, trackingKey, modelName string,
+	configRevision string, modelOpts *pb.ModelOptions, parallel bool, initialInFlight int, restrictTo []string, placed *replicaPlacement) (*scheduleLoadResult, error) {
+	res, err := r.scheduleAndLoadPhases(ctx, backendType, trackingKey, modelName, configRevision, modelOpts, parallel, initialInFlight, restrictTo, placed)
+	return res, withLoadPhaseTimeout(ctx, err)
+}
+
+// withLoadPhaseTimeout names the phase whose budget ran out when err is the
+// result of the cold-load hold expiring. Without it the caller sees only
+// "context deadline exceeded" from whichever step happened to be waiting.
+// The original error stays in the chain, so errors.Is(err,
+// context.DeadlineExceeded) and the gRPC status checks still hold.
+func withLoadPhaseTimeout(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	pe := loadPhaseTimeout(ctx)
+	if pe == nil {
+		return err
+	}
+	var already *LoadPhaseTimeoutError
+	if errors.As(err, &already) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", pe, err)
+}
+
+func (r *SmartRouter) scheduleAndLoadPhases(ctx context.Context, backendType, trackingKey, modelName string,
 	configRevision string, modelOpts *pb.ModelOptions, parallel bool, initialInFlight int, restrictTo []string, placed *replicaPlacement) (*scheduleLoadResult, error) {
 
 	// With a database every cold load runs under a job row. Mark the path so a
@@ -461,7 +543,9 @@ func (r *SmartRouter) scheduleAndLoad(ctx context.Context, backendType, tracking
 	if err := r.setNodeModelState(ctx, node.ID, trackingKey, replicaIndex, "staging", backendAddr, 0, configRevision, ""); err != nil {
 		return nil, fmt.Errorf("recording staging state: %w", err)
 	}
-	reportLoadPhase(ctx, LoadJobStateStaging, node, replicaIndex)
+	// Staging has no budget of its own: it runs as long as bytes move, and
+	// ends a stall window after they stop.
+	enterLoadPhase(ctx, LoadJobStateStaging, node, replicaIndex, 0)
 	lifecycleSettled := false
 	defer func() {
 		if lifecycleSettled {
@@ -485,7 +569,7 @@ func (r *SmartRouter) scheduleAndLoad(ctx context.Context, backendType, tracking
 	// path fields to their remote equivalents on a clone, and only the local
 	// paths can be stat'ed here.
 	payloadBytes := r.stagingPayloadBytes(trackingKey, modelOpts)
-	loadTimeout := r.loadTimeoutFor(payloadBytes)
+	loadTimeout, budgetSource := r.loadTimeoutFor(trackingKey, payloadBytes)
 
 	// Pre-stage model files via FileStager before loading
 	loadOpts := modelOpts
@@ -511,6 +595,7 @@ func (r *SmartRouter) scheduleAndLoad(ctx context.Context, backendType, tracking
 	client := r.buildClientForAddr(node, backendAddr, parallel)
 
 	// Load the model on the remote node
+	var memoryFit, engineDefaults []byte
 	if loadOpts != nil {
 		xlog.Info("Loading model on remote node", "node", node.Name, "model", modelName, "addr", backendAddr,
 			"payloadBytes", payloadBytes, "loadBudget", loadTimeout)
@@ -519,33 +604,36 @@ func (r *SmartRouter) scheduleAndLoad(ctx context.Context, backendType, tracking
 		if err := r.setNodeModelState(ctx, node.ID, trackingKey, replicaIndex, "loading", backendAddr, 0, configRevision, effectiveOptionsHash); err != nil {
 			return nil, fmt.Errorf("recording loading state: %w", err)
 		}
-		reportLoadPhase(ctx, LoadJobStateLoading, node, replicaIndex)
-
-		// The cold-load hold above this call extends on STAGING progress, and
-		// the remote LoadModel reports none — so once the last byte lands the
-		// hold expires a stall window later and would cancel a load that is
-		// still well inside its own budget (#11026 in miniature). Widen the hold
-		// to cover the load phase before entering it.
-		extendLoadDeadline(ctx, loadTimeout+modelLoadStagingMargin)
+		// The load phase gets its own budget: the clock restarts here, so the
+		// time staging took does not count against it. A backend that reports
+		// load progress extends it while the progress moves (see
+		// load_job_runner.go); one that reports none has the budget alone.
+		enterLoadPhase(ctx, LoadJobStateLoading, node, replicaIndex, loadTimeout)
 
 		sendOpts, err := r.optionsToSend(ctx, trackingKey, loadOpts)
 		if err != nil {
 			return nil, fmt.Errorf("preparing the load of model %s: %w", modelName, err)
 		}
 
-		loadCtx, cancel := context.WithTimeout(ctx, loadTimeout)
-		defer cancel()
+		// Under a cold-load hold the phase deadline bounds LoadModel, and
+		// progress can move it. A gRPC deadline could not move: it is fixed
+		// when the call starts. Without a hold (a context built by a test or
+		// a caller outside the load paths), the budget is a plain timeout.
+		loadCtx := ctx
+		if !hasLoadDeadline(ctx) {
+			var cancel context.CancelFunc
+			loadCtx, cancel = context.WithTimeout(ctx, loadTimeout)
+			defer cancel()
+		}
 
 		res, err := client.LoadModel(loadCtx, sendOpts)
 		if err != nil {
 			// A bare "context deadline exceeded" tells the operator nothing
 			// about which of the several budgets in a cold load ran out, and
-			// cost real debugging time in production. Name the budget, the
-			// payload it was derived from, and the knob that overrides it.
-			if isDeadlineExceeded(err) {
-				err = fmt.Errorf("model load budget of %s for a %s checkpoint exceeded; "+
-					"raise it with LOCALAI_NATS_MODEL_LOAD_TIMEOUT (%s): %w",
-					loadTimeout, humanFileSize(payloadBytes), config.FlagModelLoadTimeout, err)
+			// cost real debugging time in production. Name the phase, the
+			// budget, where the budget came from, and the knobs that set it.
+			if isDeadlineExceeded(err) || loadPhaseTimeout(ctx) != nil {
+				err = loadBudgetError(loadPhaseTimeout(ctx), loadTimeout, budgetSource, payloadBytes, err)
 			}
 			// A gRPC deadline only cancels the CLIENT side of the call. A
 			// backend blocked in a synchronous weight load never observes its
@@ -559,11 +647,13 @@ func (r *SmartRouter) scheduleAndLoad(ctx context.Context, backendType, tracking
 			if _, owned := ctx.Value(loadOwnershipKey{}).(LoadJobRef); !owned && loadAbandonedOnWorker(err) {
 				r.reapAbandonedLoad(node, trackingKey, replicaIndex)
 			}
-			return nil, fmt.Errorf("loading model %s on node %s: %w", modelName, node.Name, err)
+			return nil, fmt.Errorf("loading model %s on node %s: %w%s", modelName, node.Name, err, r.outOfMemoryHint(node, err.Error()))
 		}
 		if !res.Success {
-			return nil, fmt.Errorf("loading model %s on node %s: %s", modelName, node.Name, res.Message)
+			return nil, fmt.Errorf("loading model %s on node %s: %s%s", modelName, node.Name, res.Message, r.outOfMemoryHint(node, res.Message))
 		}
+		memoryFit = model.MemoryFitFromLoadMetadata(res.Metadata)
+		engineDefaults = model.EngineDefaultsFromLoadMetadata(res.Metadata)
 	}
 
 	// Record the model as loaded on this node (specific replica slot). From
@@ -577,6 +667,8 @@ func (r *SmartRouter) scheduleAndLoad(ctx context.Context, backendType, tracking
 	}
 	lifecycleSettled = true
 	r.recordReplicaSize(ctx, node.ID, trackingKey, replicaIndex, r.replicaSize(ctx, placed, modelOpts))
+	r.recordReplicaFitReport(ctx, node.ID, trackingKey, replicaIndex, memoryFit)
+	r.recordReplicaEngineDefaults(ctx, node.ID, trackingKey, replicaIndex, engineDefaults)
 
 	// Store load metadata for future replica scale-ups by the reconciler.
 	// Writes both per-replica (NodeModel.model_opts_blob) for backward compat
@@ -814,8 +906,12 @@ func (p *preparedReplica) Node() *BackendNode { return p.placed.node }
 func (p *preparedReplica) Load(ctx context.Context) (*BackendNode, error) {
 	var node *BackendNode
 	err := p.r.runLoadOwner(ctx, p.ref, func(ownerCtx context.Context) error {
+		// The same phase deadlines as a load a request started: a scale-up
+		// that wedges in one phase must fail and release the model too.
+		loadCtx, cancelLoad := p.r.newColdLoadContext(ownerCtx)
+		defer cancelLoad()
 		// initialInFlight=0: reconciler is pre-loading, not serving a request.
-		result, err := p.r.scheduleAndLoad(ownerCtx, p.backendType, p.model, p.model, p.revision, p.opts, false, 0, nil, p.placed)
+		result, err := p.r.scheduleAndLoad(loadCtx, p.backendType, p.model, p.model, p.revision, p.opts, false, 0, nil, p.placed)
 		if err != nil {
 			return err
 		}
@@ -1331,19 +1427,24 @@ func restrictCandidates(candidates, allowed []string) []string {
 
 // narrowByGroupAntiAffinity removes candidate nodes that already host a model
 // declared as concurrent-conflicting with modelID via concurrency_groups
-// (#9659). This is a soft filter: when *every* candidate would be excluded,
-// the original set is returned and the per-node watchdog evicts on arrival.
+// (#9659). When *every* candidate would be excluded, it plans the eviction
+// of the least recently used idle conflicting replica among them, as
+// single-node mode evicts a conflict before loading, and narrows the set to
+// that replica's node. makeRoom evicts it once the load is claimed. With
+// model swap off on every candidate it fails with ErrModelSwapDisabled. When
+// no conflict can be evicted (busy or pinned), the original set is returned
+// and nothing is planned.
 //
 // candidates may be nil ("any healthy node" — registry helpers treat nil as
 // no filter). nil is returned unchanged: hard-narrowing the implicit "all
 // nodes" set would silently exclude every node we know nothing about.
-func (r *SmartRouter) narrowByGroupAntiAffinity(ctx context.Context, modelID string, candidates []string) ([]string, error) {
+func (r *SmartRouter) narrowByGroupAntiAffinity(ctx context.Context, modelID string, candidates []string) ([]string, *NodeModel, error) {
 	if r.conflictResolver == nil || candidates == nil {
-		return candidates, nil
+		return candidates, nil, nil
 	}
 	conflicts := r.conflictResolver.GetModelsConflictingWith(modelID)
 	if len(conflicts) == 0 {
-		return candidates, nil
+		return candidates, nil, nil
 	}
 
 	excluded := make(map[string]struct{})
@@ -1360,7 +1461,7 @@ func (r *SmartRouter) narrowByGroupAntiAffinity(ctx context.Context, modelID str
 		}
 	}
 	if len(excluded) == 0 {
-		return candidates, nil
+		return candidates, nil, nil
 	}
 
 	narrowed := candidates[:0:0]
@@ -1371,16 +1472,24 @@ func (r *SmartRouter) narrowByGroupAntiAffinity(ctx context.Context, modelID str
 		narrowed = append(narrowed, id)
 	}
 	if len(narrowed) == 0 {
-		// Soft fallback: every candidate has a conflict. Return the original
-		// set and let the per-node watchdog evict on arrival rather than
-		// failing the request.
-		xlog.Debug("Group anti-affinity: all candidates conflict, falling back to original set",
-			"model", modelID, "conflicts", conflicts)
-		return candidates, nil
+		// Every candidate has a conflict. No watchdog enforces the group on
+		// a worker, so plan to evict one here. With model swap off the load
+		// is refused, as in single-node mode. If none can be evicted (busy
+		// or pinned), keep the original set rather than failing the request.
+		conflict, node, err := r.planLRUEvictionOf(ctx, candidates, conflicts)
+		if errors.Is(err, ErrModelSwapDisabled) {
+			return nil, nil, swapDisabledError(modelID, "every node hosts a model of its concurrency group")
+		}
+		if err != nil {
+			xlog.Debug("Group anti-affinity: all candidates conflict and none can be evicted, falling back to original set",
+				"model", modelID, "conflicts", conflicts, "error", err)
+			return candidates, nil, nil
+		}
+		return []string{node.ID}, conflict, nil
 	}
 	xlog.Debug("Group anti-affinity narrowed candidates",
 		"model", modelID, "before", len(candidates), "after", len(narrowed))
-	return narrowed, nil
+	return narrowed, nil, nil
 }
 
 // nodeMatchesScheduling checks if a node satisfies the scheduling constraints for a model.
@@ -1444,12 +1553,21 @@ type replicaPlacement struct {
 type roomPlan struct {
 	// memory lists the idle replicas on the node to evict for GPU memory.
 	memory []NodeModel
+	// advisory says memory was planned for an advisory size estimate (read
+	// from a local weight file). It evicts only replicas that serve no
+	// request, and a replica that stopped being idle does not refuse the
+	// load: the estimate can be too high.
+	advisory bool
 	// lru is the idle replica on the node to evict for capacity when no node
 	// was free, or for a replica slot.
 	lru *NodeModel
 	// slotPending means the node had no free replica slot for the model, so
 	// the slot is chosen after the eviction.
 	slotPending bool
+	// group is the idle replica on the node of a model that shares a
+	// concurrency group with the one being placed. It is evicted whether or
+	// not memory is short, as single-node mode evicts a group conflict.
+	group *NodeModel
 }
 
 // scheduleNewModel places a new replica (placeNewReplica) and installs its
@@ -1498,6 +1616,12 @@ func (r *SmartRouter) placeNewReplica(ctx context.Context, modelID string, model
 			estimatedVRAM = r.estimateModelVRAM(ctx, modelOpts)
 		}
 	}
+	// An estimate read from a local weight file is advisory: it picks a node
+	// with that much free memory when there is one, but it does not refuse
+	// the load or evict for memory. The GGUF estimate is too high for some
+	// models (hybrid and shared-KV layouts, embeddings kept on the host), and
+	// a strict fit would refuse loads that fit.
+	advisoryEstimate := estimatedVRAM > 0 && hasLocalModelFile(modelOpts)
 
 	// Check for scheduling constraints (node selector). If a selector is set,
 	// we restrict the candidate pool to matching nodes; otherwise nil means
@@ -1524,10 +1648,10 @@ func (r *SmartRouter) placeNewReplica(ctx context.Context, modelID string, model
 	}
 
 	// Apply concurrency-group anti-affinity (#9659): prefer nodes that don't
-	// already host a model declared exclusive with this one. Soft filter — if
-	// every candidate has a conflict, the original set is returned and the
-	// per-node watchdog evicts on arrival.
-	candidateNodeIDs, err = r.narrowByGroupAntiAffinity(ctx, modelID, candidateNodeIDs)
+	// already host a model declared exclusive with this one. If every
+	// candidate has a conflict, the eviction of one is planned and the
+	// candidates narrow to its node (see narrowByGroupAntiAffinity).
+	candidateNodeIDs, groupEvict, err := r.narrowByGroupAntiAffinity(ctx, modelID, candidateNodeIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -1581,12 +1705,16 @@ func (r *SmartRouter) placeNewReplica(ctx context.Context, modelID string, model
 	// memoryEvict is the eviction that makes room on the node selectNode
 	// returned, when it chose a node only because evicting frees enough memory.
 	var memoryEvict []NodeModel
+	// advisoryEvict says memoryEvict was planned for an advisory estimate:
+	// it takes only idle replicas and never refuses the load.
+	advisoryEvict := false
 	selectNode := func(candidateNodeIDs []string) *BackendNode {
 		var candidate *BackendNode
 		var selErr error
 		selectErr = nil
 		memoryShort = false
 		memoryEvict = nil
+		advisoryEvict = false
 		if estimatedVRAM > 0 {
 			// With a size estimate the model goes only where it fits: a node
 			// with that much free GPU memory now, a node where evicting idle
@@ -1606,7 +1734,28 @@ func (r *SmartRouter) placeNewReplica(ctx context.Context, modelID string, model
 				selectErr = selErr
 				return nil
 			}
-			plan, perr := r.planMemoryFit(ctx, estimatedVRAM, candidateNodeIDs)
+			if advisoryEstimate {
+				// Evict for the estimate only on a node that allows it
+				// (distributed_memory_eviction). When no node can make
+				// room, the old placement applies: the estimate can be too
+				// high, so it never refuses the load.
+				plan, perr := r.planAdvisoryMemoryFit(ctx, estimatedVRAM, candidateNodeIDs, groupEvict)
+				if perr != nil {
+					xlog.Warn("Could not plan an eviction to make room for a model", "model", modelID, "error", perr)
+				} else if plan != nil {
+					memoryEvict = plan.evict
+					advisoryEvict = true
+					if len(plan.evict) > 0 {
+						xlog.Info("No node has the free memory the model's weight file suggests; planning to evict idle models",
+							"model", modelID, "node", plan.node.Name, "required_vram", vram.FormatBytes(estimatedVRAM),
+							"free_vram", vram.FormatBytes(freeVRAM(&plan.node)), "evict", replicaModelNames(plan.evict))
+					}
+					node := plan.node
+					return &node
+				}
+				return r.selectByLoad(ctx, candidateNodeIDs, &selectErr)
+			}
+			plan, perr := r.planMemoryFit(ctx, estimatedVRAM, candidateNodeIDs, groupEvict)
 			if perr != nil {
 				xlog.Warn("Could not plan an eviction to make room for a model", "model", modelID, "error", perr)
 			} else if plan != nil {
@@ -1628,23 +1777,7 @@ func (r *SmartRouter) placeNewReplica(ctx context.Context, modelID string, model
 			candidateNodeIDs = unknown
 		}
 
-		if candidate == nil {
-			if candidateNodeIDs != nil {
-				candidate, selErr = r.registry.FindIdleNodeFromSet(ctx, candidateNodeIDs)
-				if selErr != nil {
-					candidate, selErr = r.registry.FindLeastLoadedNodeFromSet(ctx, candidateNodeIDs)
-				}
-			} else {
-				candidate, selErr = r.registry.FindIdleNode(ctx)
-				if selErr != nil {
-					candidate, selErr = r.registry.FindLeastLoadedNode(ctx)
-				}
-			}
-			if candidate == nil {
-				selectErr = selErr
-			}
-		}
-		return candidate
+		return r.selectByLoad(ctx, candidateNodeIDs, &selectErr)
 	}
 
 	// A node whose only route is a data-limited public relay is a last resort
@@ -1683,7 +1816,7 @@ func (r *SmartRouter) placeNewReplica(ctx context.Context, modelID string, model
 		return nil, insufficientMemoryError(modelID, estimatedVRAM)
 	}
 
-	room := roomPlan{memory: memoryEvict}
+	room := roomPlan{memory: memoryEvict, advisory: advisoryEvict, group: groupEvict}
 
 	// 4. Preemptive eviction: if no suitable node found, plan to evict the LRU
 	// model with zero in-flight, and place the replica on its node. A model
@@ -1698,7 +1831,7 @@ func (r *SmartRouter) placeNewReplica(ctx context.Context, modelID string, model
 			return nil, fmt.Errorf("no healthy nodes available and eviction failed: %w", errors.Join(evictErr, ErrNoAvailableNodes))
 		}
 		node = lruNode
-		room = roomPlan{lru: lru}
+		room = roomPlan{lru: lru, group: groupEvict}
 	}
 
 	// Allocate the replica slot before sending backend.install so the worker
@@ -1741,6 +1874,11 @@ func (r *SmartRouter) placeNewReplica(ctx context.Context, modelID string, model
 		node = lruNode
 		room.lru = lru
 		room.slotPending = true
+	}
+
+	// The group eviction holds only for the node it was planned on.
+	if room.group != nil && room.group.NodeID != node.ID {
+		room.group = nil
 	}
 
 	return &replicaPlacement{node: node, replicaIdx: replicaIdx, estimatedVRAM: estimatedVRAM, sched: sched, room: room}, nil
@@ -1871,6 +2009,39 @@ func (r *SmartRouter) narrowByDiskHeadroom(ctx context.Context, modelID string, 
 	return diskCandidates, nil
 }
 
+// selectByLoad picks an idle node, else the least loaded one, from
+// candidateNodeIDs (any node when nil). When it finds none it stores the
+// lookup error in selectErr.
+func (r *SmartRouter) selectByLoad(ctx context.Context, candidateNodeIDs []string, selectErr *error) *BackendNode {
+	var candidate *BackendNode
+	var selErr error
+	if candidateNodeIDs != nil {
+		candidate, selErr = r.registry.FindIdleNodeFromSet(ctx, candidateNodeIDs)
+		if selErr != nil {
+			candidate, selErr = r.registry.FindLeastLoadedNodeFromSet(ctx, candidateNodeIDs)
+		}
+	} else {
+		candidate, selErr = r.registry.FindIdleNode(ctx)
+		if selErr != nil {
+			candidate, selErr = r.registry.FindLeastLoadedNode(ctx)
+		}
+	}
+	if candidate == nil {
+		*selectErr = selErr
+	}
+	return candidate
+}
+
+// hasLocalModelFile reports whether the model file of opts exists on this
+// frontend, so the size estimate is read from it.
+func hasLocalModelFile(opts *pb.ModelOptions) bool {
+	if opts == nil || opts.ModelFile == "" {
+		return false
+	}
+	_, err := os.Stat(opts.ModelFile)
+	return err == nil
+}
+
 // estimateModelVRAM estimates the VRAM required for a model using the unified estimator.
 func (r *SmartRouter) estimateModelVRAM(ctx context.Context, opts *pb.ModelOptions) uint64 {
 	estCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -1881,26 +2052,7 @@ func (r *SmartRouter) estimateModelVRAM(ctx context.Context, opts *pb.ModelOptio
 		ctxSize = 8192
 	}
 
-	input := vram.ModelEstimateInput{
-		Options: vram.EstimateOptions{
-			GPULayers: int(opts.NGPULayers),
-		},
-	}
-
-	// Try model file as a local file for GGUF metadata estimation
-	if opts.ModelFile != "" {
-		if _, err := os.Stat(opts.ModelFile); err == nil {
-			input.Files = append(input.Files, vram.FileInput{URI: opts.ModelFile, Size: 0})
-		}
-	}
-
-	// Try HF repo from model name (e.g. "org/model")
-	if opts.Model != "" {
-		if repoID, ok := vram.ExtractHFRepoID(opts.Model); ok {
-			input.HFRepo = repoID
-		}
-	}
-
+	input := estimateInput(opts)
 	if len(input.Files) == 0 && input.HFRepo == "" && input.Size == "" {
 		return 0
 	}
@@ -1910,6 +2062,34 @@ func (r *SmartRouter) estimateModelVRAM(ctx context.Context, opts *pb.ModelOptio
 		return 0
 	}
 	return result.VRAMForContext(ctxSize)
+}
+
+// estimateInput is the estimator input for the options of a model load.
+func estimateInput(opts *pb.ModelOptions) vram.ModelEstimateInput {
+	input := vram.ModelEstimateInput{
+		Options: vram.EstimateOptions{
+			GPULayers: int(opts.NGPULayers),
+			// The cache types change the KV cache size: without them the
+			// estimate assumes f16 and is too high for a quantized cache.
+			CacheTypeK: opts.CacheTypeKey,
+			CacheTypeV: opts.CacheTypeValue,
+		},
+	}
+
+	// Try model file as a local file for GGUF metadata estimation. The
+	// estimator reads local files only through a file:// URI; a bare path is
+	// an unsupported scheme and the estimate silently comes out as 0.
+	if hasLocalModelFile(opts) {
+		input.Files = append(input.Files, vram.FileInput{URI: "file://" + opts.ModelFile, Size: 0})
+	}
+
+	// Try HF repo from model name (e.g. "org/model")
+	if opts.Model != "" {
+		if repoID, ok := vram.ExtractHFRepoID(opts.Model); ok {
+			input.HFRepo = repoID
+		}
+	}
+	return input
 }
 
 // installBackendOnNode sends a NATS backend.install request-reply to the node
@@ -1928,7 +2108,7 @@ func (r *SmartRouter) installBackendOnNode(ctx context.Context, node *BackendNod
 		return "", fmt.Errorf("no NATS connection for backend installation")
 	}
 	snapshot := installEnvSnapshot(env)
-	reportLoadPhase(ctx, LoadJobStateInstalling, node, replicaIndex)
+	enterLoadPhase(ctx, LoadJobStateInstalling, node, replicaIndex, r.installPhaseBudget())
 
 	key := fmt.Sprintf("%s|%s|%s|%d|%s", node.ID, backendType, modelID, replicaIndex, installEnvIdentity(snapshot))
 	// DoChan rather than Do so this wait honors ctx cancellation. InstallBackend
@@ -2267,18 +2447,75 @@ func (r *SmartRouter) withStagingCallback(ctx context.Context, trackingKey, file
 	})
 }
 
-// loadTimeoutFor resolves the gRPC deadline for one remote LoadModel call.
+// Where the budget of the load phase came from, for the error that names it.
+const (
+	loadBudgetFromModel = "model"
+	loadBudgetFromFlag  = "flag"
+	loadBudgetFromSize  = "size"
+)
+
+// loadTimeoutFor resolves the budget of the load phase (the remote LoadModel)
+// of one model, and says where it came from.
 //
-// An explicit LOCALAI_NATS_MODEL_LOAD_TIMEOUT wins outright — including when it
+// The model's own load_timeout wins: it is the most specific setting. Then an
+// explicit LOCALAI_NATS_MODEL_LOAD_TIMEOUT wins outright — including when it
 // is SHORTER than the derived value, because an operator who deliberately wants
 // fast failure must not have a size heuristic silently extend their loads.
 // Otherwise the budget scales with the checkpoint, which is what the worker
 // actually spends its time reading.
-func (r *SmartRouter) loadTimeoutFor(payloadBytes int64) time.Duration {
-	if r.modelLoadTimeout > 0 {
-		return r.modelLoadTimeout
+func (r *SmartRouter) loadTimeoutFor(trackingKey string, payloadBytes int64) (time.Duration, string) {
+	if r.perModelLoadTimeout != nil {
+		if d := r.perModelLoadTimeout(trackingKey); d > 0 {
+			return d, loadBudgetFromModel
+		}
 	}
-	return config.ModelLoadTimeoutForSize(payloadBytes)
+	if r.modelLoadTimeout > 0 {
+		return r.modelLoadTimeout, loadBudgetFromFlag
+	}
+	return config.ModelLoadTimeoutForSize(payloadBytes), loadBudgetFromSize
+}
+
+// installPhaseMargin is added to the backend.install deadline to make the
+// budget of the installing phase. The install's own timeout then fires first
+// and its error, which names the worker's install, reaches the caller.
+const installPhaseMargin = time.Minute
+
+// installPhaseBudget is the budget of the installing phase: backend install,
+// process start and the first health check. It never exceeds the starting
+// budget of the hold, so an operator who tightens ModelLoadCeiling still gets
+// fast failure on a worker that dies mid-install.
+func (r *SmartRouter) installPhaseBudget() time.Duration {
+	install := r.installTimeout
+	if install <= 0 {
+		install = config.DefaultBackendInstallTimeout
+	}
+	budget := install + installPhaseMargin
+	if r.modelLoadCeiling > 0 {
+		budget = min(budget, r.modelLoadCeiling)
+	}
+	return budget
+}
+
+// loadBudgetError explains a LoadModel that ran out of budget: the phase, the
+// budget, where it came from, and the setting that changes it.
+func loadBudgetError(pe *LoadPhaseTimeoutError, budget time.Duration, source string, payloadBytes int64, err error) error {
+	var origin string
+	switch source {
+	case loadBudgetFromModel:
+		origin = "the model's load_timeout"
+	case loadBudgetFromFlag:
+		origin = "LOCALAI_NATS_MODEL_LOAD_TIMEOUT"
+	default:
+		origin = "a " + humanFileSize(payloadBytes) + " checkpoint"
+	}
+	const raise = "raise it with load_timeout in the model config or LOCALAI_NATS_MODEL_LOAD_TIMEOUT (%s)"
+	if pe != nil {
+		// Wrapped, not copied as text: withLoadPhaseTimeout finds the phase
+		// error in the chain and does not name the phase a second time.
+		return fmt.Errorf("%w (budget from %s); "+raise+": %w", pe, origin, config.FlagModelLoadTimeout, err)
+	}
+	return fmt.Errorf("model load budget of %s (from %s) exceeded; "+raise+": %w",
+		budget, origin, config.FlagModelLoadTimeout, err)
 }
 
 // modelPayloadBytes totals the on-disk size of everything the worker will have
@@ -2825,6 +3062,12 @@ func (r *SmartRouter) evictLRUAndFreeNodeFrom(ctx context.Context, candidateNode
 // when none does. makeRoom evicts it later, after
 // the load is claimed, and checks again that it is still evictable.
 func (r *SmartRouter) planLRUEviction(ctx context.Context, candidateNodeIDs []string) (*NodeModel, *BackendNode, error) {
+	return r.planLRUEvictionOf(ctx, candidateNodeIDs, nil)
+}
+
+// planLRUEvictionOf is planLRUEviction limited to replicas of the models
+// named in models (any model when empty), for a concurrency-group conflict.
+func (r *SmartRouter) planLRUEvictionOf(ctx context.Context, candidateNodeIDs, models []string) (*NodeModel, *BackendNode, error) {
 	if r.db == nil {
 		return nil, nil, ErrEvictionBusy // no DB means no row-level locking for safe eviction
 	}
@@ -2835,9 +3078,11 @@ func (r *SmartRouter) planLRUEviction(ctx context.Context, candidateNodeIDs []st
 	maxEvictionRetries, evictionRetryInterval := r.placementRetries(ctx)
 	for attempt := range maxEvictionRetries {
 		var lru NodeModel
-		err := r.evictableReplicas(r.db.WithContext(ctx).Model(&NodeModel{}), candidateNodeIDs).
-			Order(r.evictionOrder()).
-			First(&lru).Error
+		q := r.evictableReplicas(r.db.WithContext(ctx).Model(&NodeModel{}), candidateNodeIDs)
+		if len(models) > 0 {
+			q = q.Where("node_models.model_name IN ?", models)
+		}
+		err := q.Order(r.evictionOrder()).First(&lru).Error
 		if err == nil {
 			node, nodeErr := r.registry.Get(ctx, lru.NodeID)
 			if nodeErr != nil {
@@ -2866,6 +3111,13 @@ func (r *SmartRouter) planLRUEviction(ctx context.Context, candidateNodeIDs []st
 // candidateNodeIDs means every node. Both the LRU eviction and the memory-fit
 // eviction plan use it, so the two can never disagree about what is protected.
 func (r *SmartRouter) evictableReplicas(db *gorm.DB, candidateNodeIDs []string) *gorm.DB {
+	return r.evictableReplicasOf(db, candidateNodeIDs, r.forceEviction())
+}
+
+// evictableReplicasOf is evictableReplicas with the force_eviction_when_busy
+// choice given: with force false, a replica serving a request is never
+// evictable.
+func (r *SmartRouter) evictableReplicasOf(db *gorm.DB, candidateNodeIDs []string, force bool) *gorm.DB {
 	// The replica-floor guard matches a rule to a replica through
 	// sc.target_model, so a rule keyed by an alias protects the model the
 	// alias points at. It falls back to sc.model_name when the stored target
@@ -2885,7 +3137,7 @@ func (r *SmartRouter) evictableReplicas(db *gorm.DB, candidateNodeIDs []string) 
          AND (NOT EXISTS (SELECT 1 FROM model_config_states mcs2 WHERE mcs2.model_name = nm2.model_name)
               OR nm2.config_revision = (SELECT mcs3.config_revision FROM model_config_states mcs3 WHERE mcs3.model_name = nm2.model_name)))
        > COALESCE((SELECT MAX(sc2.min_replicas) FROM model_scheduling_configs sc2 WHERE COALESCE(NULLIF(sc2.target_model, ''), sc2.model_name) = node_models.model_name), 1)
-  )`, r.forceEviction(), "loaded", StatusHealthy)
+  )`, force, "loaded", StatusHealthy)
 	if len(candidateNodeIDs) > 0 {
 		q = q.Where("node_models.node_id IN ?", candidateNodeIDs)
 	}

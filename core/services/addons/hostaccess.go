@@ -3,6 +3,8 @@ package addons
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"slices"
 	"sort"
@@ -10,10 +12,21 @@ import (
 	"time"
 
 	"github.com/mudler/LocalAI/core/services/addons/catalog"
+	"github.com/mudler/LocalAI/core/services/addons/hostops"
 	"github.com/mudler/LocalAI/core/services/addons/packages"
 	addonruntime "github.com/mudler/LocalAI/core/services/addons/runtime"
 	"github.com/mudler/LocalAI/pkg/addons/zipformat"
 )
+
+// sourceFingerprint binds a review to the exact configured library URL without
+// copying potentially private registry or repository names into the approval.
+func sourceFingerprint(url string) string {
+	if url == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(url))
+	return hex.EncodeToString(sum[:])
+}
 
 // OfficialReceipt reports whether a package came from the official add-on
 // library that LocalAI ships and carries the official signature. The source ID
@@ -25,7 +38,11 @@ func OfficialReceipt(r packages.PackageReceipt) bool {
 // HostAccessInstalled is an installed add-on as the host access page needs it.
 type HostAccessInstalled struct {
 	AddonID, Title, Version, State, Identity, SourceID string
-	Generation                                         uint64
+	// Package and Key are the library identity and grant key of the installed
+	// package.
+	Key        string
+	Package    string
+	Generation uint64
 	// OperationID is the lifecycle operation that completed the installed
 	// generation.
 	OperationID        string
@@ -74,7 +91,7 @@ func (m *Manager) HostAccessInstalled(ctx context.Context) ([]HostAccessInstalle
 		if !ok || !st.Installed {
 			continue
 		}
-		in := HostAccessInstalled{AddonID: id, Title: id, Version: r.Manifest.Version, Identity: st.Identity, SourceID: r.SourceID,
+		in := HostAccessInstalled{AddonID: id, Title: id, Version: r.Manifest.Version, Identity: st.Identity, SourceID: r.SourceID, Package: r.LibraryIdentity(), Key: r.GrantKey(),
 			Generation: st.Generation, Official: OfficialReceipt(r), State: addonruntime.StateStopped}
 		if u := r.Manifest.Capabilities.UI; u != nil && u.Title != nil && u.Title.Default() != "" {
 			in.Title = u.Title.Default()
@@ -117,11 +134,27 @@ func (m *Manager) HostAccessInstalled(ctx context.Context) ([]HostAccessInstalle
 
 // HostAccessRelease is what the verified, staged package of a release asks for.
 type HostAccessRelease struct {
+	SourceFingerprint               string
 	AddonID, Title, Version, Digest string
 	Official, Installed             bool
+	InstallDefaults                 []string
 	// Signer is who signed the package, for a source that is not official.
-	Signer             string
+	Signer string
+	// SignedSourceID is the library a signed file names, empty otherwise. The
+	// approval of that file is held to it.
+	SignedSourceID     string
 	Required, Optional []string
+	// Package is the library identity of the staged package. The index hint
+	// has none: nothing is verified yet.
+	Package string
+	// Key is its grant key.
+	Key string
+	// CredentialHosts are the registry hosts the manifest asks to set
+	// credentials for.
+	CredentialHosts []string
+	// AcknowledgeUnsignedRequired is set for an unsigned package that asks for
+	// control of the instance: its approval needs a separate confirmation.
+	AcknowledgeUnsignedRequired bool
 	// FromIndex says the answer comes from the host operations the library
 	// index lists, with no download. Unpinned says the index gives no digest
 	// (a mutable entry), so Digest is empty. See HostApproval.FromIndex.
@@ -136,7 +169,7 @@ const previewKeep = 10 * time.Minute
 // previewMax bounds the answers kept.
 const previewMax = 32
 
-type previewKey struct{ source, addon, version, digest, artifact string }
+type previewKey struct{ source, sourceURL, addon, version, digest, artifact string }
 
 type previewEntry struct {
 	rel  HostAccessRelease
@@ -168,7 +201,7 @@ func (m *Manager) PreviewRelease(ctx context.Context, sourceID, addonID, version
 		m.mu.Unlock()
 		return HostAccessRelease{}, e
 	}
-	installed := m.journal.Addons[addonID].Installed
+	st := m.journal.Addons[addonID]
 	m.mu.Unlock()
 	if sourceID == zipformat.SourceID {
 		// A local file: the version field names the staged file.
@@ -189,12 +222,15 @@ func (m *Manager) PreviewRelease(ctx context.Context, sourceID, addonID, version
 		// A moving tag names no fixed bytes: always read it.
 		out, e = m.stagePreview(ctx, r)
 	} else {
-		out, e = m.previews.get(ctx, previewKey{sourceID, addonID, version, r.Digest, r.Artifact}, func() (HostAccessRelease, error) { return m.stagePreview(ctx, r) })
+		out, e = m.previews.get(ctx, previewKey{sourceID, r.SourceURL, addonID, version, r.Digest, r.Artifact}, func() (HostAccessRelease, error) { return m.stagePreview(ctx, r) })
 	}
 	if e != nil {
 		return HostAccessRelease{}, e
 	}
-	out.Installed = installed
+	out.Installed = st.Installed
+	if store := m.grantStore(); store != nil && store.InstallDefaultsEnabled() {
+		out.InstallDefaults = firstInstallDefaults(out.AddonID, out.Official, st)
+	}
 	return out, nil
 }
 
@@ -282,8 +318,13 @@ func indexHint(r catalog.Release) (HostAccessRelease, bool) {
 	if r.HostOperations == nil || (r.Digest == "" && !r.Mutable) {
 		return HostAccessRelease{}, false
 	}
+	// What the deployment grants of a privileged operation depends on the
+	// verified signer, which only the package itself can show.
+	if h := r.HostOperations; slices.ContainsFunc(h.Required, hostops.Privileged) || slices.ContainsFunc(h.Optional, hostops.Privileged) {
+		return HostAccessRelease{}, false
+	}
 	out := HostAccessRelease{AddonID: r.ID, Title: r.ID, Version: r.Version, FromIndex: true,
-		Official: r.Official && r.Policy.RequireSignature, Signer: r.Signer,
+		SourceFingerprint: sourceFingerprint(r.SourceURL), Official: r.Official && r.Policy.RequireSignature, Signer: r.Signer,
 		Required: slices.Clone(r.HostOperations.Required), Optional: slices.Clone(r.HostOperations.Optional)}
 	if r.Mutable {
 		out.Unpinned = true
@@ -313,10 +354,12 @@ func (m *Manager) stagePreview(ctx context.Context, r catalog.Release) (HostAcce
 		return HostAccessRelease{}, e
 	}
 	out := HostAccessRelease{AddonID: rc.Manifest.ID, Title: rc.Manifest.ID, Version: rc.Manifest.Version, Digest: rc.Digest,
-		Official: OfficialReceipt(rc), Signer: rc.Signer}
+		SourceFingerprint: sourceFingerprint(rc.SourceURL), Official: OfficialReceipt(rc), Signer: rc.Signer, Package: rc.LibraryIdentity(), Key: rc.GrantKey()}
 	if u := rc.Manifest.Capabilities.UI; u != nil && u.Title != nil && u.Title.Default() != "" {
 		out.Title = u.Title.Default()
 	}
 	out.Required, out.Optional = declared(rc)
+	out.CredentialHosts = slices.Clone(rc.Manifest.Capabilities.CredentialHosts)
+	out.AcknowledgeUnsignedRequired = needsUnsignedAck(rc)
 	return out, nil
 }

@@ -14,6 +14,8 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/mudler/LocalAI/addons/sandbox/internal/backends"
@@ -22,7 +24,9 @@ import (
 	"github.com/mudler/LocalAI/core/services/studio/sandbox/runner"
 	"github.com/mudler/LocalAI/core/services/studio/workspace/workfiles"
 	"github.com/mudler/LocalAI/pkg/addons/contract"
+	"github.com/mudler/LocalAI/pkg/addons/sdk/progress"
 	"github.com/mudler/LocalAI/pkg/addons/sdk/protocol"
+	"github.com/mudler/LocalAI/pkg/sandboxpolicy"
 )
 
 // Tools are the action tools a model may call in a chat: bash only.
@@ -53,6 +57,7 @@ func Runs(acquire runner.Acquire) []runner.Tool {
 // confirm-host are for the Settings page only (UIOnly), so no model is offered
 // them, and each asks the host whether the caller is an administrator.
 const (
+	ToolPrepareProfile  = "prepare-profile"
 	ToolExecutionStatus = "execution-status"
 	ToolStatus          = "status"
 	ToolSetBackend      = "set-backend"
@@ -61,7 +66,7 @@ const (
 
 // Declared is everything the manifest lists under capabilities.tools.
 func Declared() []string {
-	return append(append([]string{}, Tools...), ToolExecutionStatus, ToolStatus, ToolSetBackend, ToolConfirmHost, ToolJob)
+	return append(append([]string{}, Tools...), ToolExecutionStatus, ToolStatus, ToolSetBackend, ToolConfirmHost, ToolJob, ToolPrepareProfile, contract.ToolProgressTool)
 }
 
 // JobSchema is the arguments schema of the job tool: contract.JobArgs. The
@@ -122,10 +127,12 @@ var _ Runner = (*runner.Manager)(nil)
 var operationShape = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 type runtime struct {
-	run      Runner
-	settings Settings
-	admin    Admin
-	jobs     *jobTable
+	run       Runner
+	settings  Settings
+	admin     Admin
+	jobs      *jobTable
+	progress  progress.Store
+	preparing sync.Map // preparation -> active background preparation
 }
 
 // New returns the runtime of the executable. settings and admin may be nil:
@@ -161,7 +168,8 @@ func Execution() *contract.ExecutionDescriptor {
 		Title:  "Sandbox",
 		Skills: &contract.ExecutionSkills{ProvidesRuntimeFor: []string{contract.SkillKindDocuments}},
 		// The note of the programs is built from the profile of the chat.
-		Profiles: profiles.Declared(),
+		Profiles:       profiles.Declared(),
+		CustomProfiles: true,
 	}
 }
 
@@ -169,6 +177,10 @@ func Execution() *contract.ExecutionDescriptor {
 // tools themselves, with the strictness the contract asks of an arguments
 // schema.
 func Definitions() []contract.ToolDefinition {
+	var keys []string
+	for _, p := range profiles.Declared() {
+		keys = append(keys, p.ID)
+	}
 	var out []contract.ToolDefinition
 	for _, t := range Runs(nil) {
 		var schema map[string]any
@@ -214,7 +226,12 @@ func Definitions() []contract.ToolDefinition {
 		Name: ToolJob, Kind: contract.ToolKindAction, UIOnly: true,
 		Description: "Background jobs of the chat: start, list, read, input, kill. The host's job tool calls it; no model does.",
 		InputSchema: json.RawMessage(JobSchema),
-	})
+	}, contract.ToolDefinition{
+		Preparation: &contract.ResourcePreparation{Kind: sandboxpolicy.ImageResources, Keys: keys},
+		Name:        ToolPrepareProfile, Kind: contract.ToolKindAction, UIOnly: true,
+		Description: "Prepare the image of an accepted sandbox profile selection without running a command.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"key":{"type":"string","maxLength":32}},"required":["key"],"additionalProperties":false}`),
+	}, contract.ProgressDefinition())
 }
 
 // ExecutionProvider is what the manifest declares under
@@ -243,6 +260,9 @@ func (r *runtime) Read(ctx context.Context, env contract.Envelope) (contract.Res
 	op := env.Request.OperationID
 	if !operationShape.MatchString(op) {
 		return contract.Result{}, protocol.ErrBadRequest
+	}
+	if a.Tool == contract.ToolProgressTool {
+		return r.progress.Read(env)
 	}
 	refuse := func(msg string) (contract.Result, error) {
 		return contract.Result{Payload: protocol.Payload(map[string]any{"ok": false, "error": msg})}, nil
@@ -284,7 +304,13 @@ func (r *runtime) Read(ctx context.Context, env contract.Envelope) (contract.Res
 			out["backends"], out["hostConfirmed"], out["note"] = st.Backends, st.HostConfirmed, st.Note
 		}
 		if pi, ok := r.settings.(ProfileInfo); ok {
-			out["profiles"] = pi.ProfileStates(ctx)
+			states := r.profileStates(ctx, pi)
+			// A model can call status, in an administrator's chat too, so
+			// being an administrator is not enough: the host must ask.
+			if !admin || !asksImageErrors(env.Request.Arguments) {
+				states = hideImageErrors(states)
+			}
+			out["profiles"] = states
 			// The sandbox of the caller's own chat: the user is the actor of
 			// the request, so a chat of somebody else is not found.
 			if a.Conversation != "" {
@@ -314,6 +340,24 @@ func (r *runtime) Read(ctx context.Context, env contract.Envelope) (contract.Res
 		return contract.Result{Payload: protocol.Payload(map[string]any{"ok": true})}, nil
 	}
 	return contract.Result{}, protocol.ErrBadRequest
+}
+
+// asksImageErrors reports the host's flag, by its exact key and value.
+func asksImageErrors(arguments json.RawMessage) bool {
+	var in map[string]json.RawMessage
+	return json.Unmarshal(arguments, &in) == nil && string(in[sandboxpolicy.ImageErrorsArg]) == "true"
+}
+
+// hideImageErrors replaces the errors of custom profiles: a pull error holds
+// the image reference, which only the settings of an administrator may show.
+func hideImageErrors(states []profiles.State) []profiles.State {
+	out := slices.Clone(states)
+	for i, s := range out {
+		if s.Rev != "" && s.Error != "" {
+			out[i].Error = "its image could not be prepared"
+		}
+	}
+	return out
 }
 
 func (*runtime) Preview(context.Context, contract.Envelope) (contract.Preview, error) {
@@ -349,6 +393,9 @@ func (r *runtime) Act(ctx context.Context, env contract.Envelope) (contract.Resu
 	if tool == ToolJob {
 		return r.actJob(ctx, env, a)
 	}
+	if tool == ToolPrepareProfile {
+		return r.prepareProfile(env, a)
+	}
 	known := false
 	for _, t := range Tools {
 		known = known || t == tool
@@ -370,6 +417,9 @@ func (r *runtime) Act(ctx context.Context, env contract.Envelope) (contract.Resu
 		delete(a, sandbox.CallArgKey)
 	}
 	args, _ := json.Marshal(a)
+	report, finish := r.progress.Begin(env)
+	defer finish()
+	ctx = profiles.WithImageWait(ctx, report)
 	out, err := r.run.Run(ctx, runner.Request{User: user, Conversation: conv, Operation: op, Tool: tool, Args: bytes.TrimSpace(args), Call: call})
 	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):

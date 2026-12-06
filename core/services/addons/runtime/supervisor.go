@@ -43,6 +43,11 @@ var ErrConflict = fmt.Errorf("addon refused the request as a conflict: %w", ErrR
 // first request byte may have been written is never an ErrNotSent.
 var ErrNotSent = fmt.Errorf("addon request was not sent: %w", ErrRuntime)
 
+// ErrUndeliverable is the ErrNotSent of a delivery that no later attempt can
+// send: the add-on is of a feature level that does not take deliveries, or the
+// event is not valid for it.
+var ErrUndeliverable = fmt.Errorf("the add-on cannot take this event: %w", ErrNotSent)
+
 // ErrRefused is the add-on's own refusal (HTTP 400 or 422) of a request it
 // judged invalid. It is deterministic: the add-on changed nothing and the same
 // request is refused again, so it is neither an outage nor an unknown outcome.
@@ -61,8 +66,10 @@ var ErrDenied = fmt.Errorf("addon denied the request: %w", contract.ErrDenied)
 // another reason keeps its old meaning.
 var ErrCredentialRejected = fmt.Errorf("addon reported the credential as rejected: %w", contract.ErrCredentialRejected)
 
-// Refusal is the typed form of ErrRefused. Reason is a short printable class
-// taken from the add-on's answer and bounded, so it is safe to log.
+// Refusal is the typed form of ErrRefused. Reason is the first line of the
+// add-on's answer, reduced to printable ASCII and bounded by MaxRefusalReason.
+// It holds no control bytes, but it is the add-on's text: it can quote the
+// request, and a sink that gives characters a meaning must escape it.
 type Refusal struct {
 	Status int
 	Reason string
@@ -90,6 +97,8 @@ type Config struct {
 	// declares one in its manifest, a host operation endpoint. Nil means no
 	// add-on gets one.
 	HostOps *HostOps
+	// Preparation resolves owner-authorized launch hints for declared resources.
+	Preparation func(context.Context, contract.Manifest, contract.ResourcePreparation) *contract.PreparationHint
 	// Output receives each line an add-on writes to its standard output
 	// (stream "stdout") or error ("stderr"). Nil sends the lines to the LocalAI
 	// log with the add-on ID as a prefix.
@@ -113,14 +122,24 @@ type HostOps struct {
 }
 
 // wants reports whether the add-on gets a host operation endpoint.
-func (h *HostOps) wants(id string, declared *contract.HostOperations) bool {
-	if h == nil || h.Broker == nil || h.InFlight == nil || h.Authority == nil {
+func (h *HostOps) wants(id string, declared *contract.HostOperations, auth hostops.Authority) bool {
+	if h == nil || h.Broker == nil || h.InFlight == nil || auth == nil {
 		return false
 	}
 	if declared != nil && len(declared.Required)+len(declared.Optional) > 0 {
 		return true
 	}
-	return h.Authority.Entitled(id)
+	return auth.Entitled(id)
+}
+
+// authorityFor is the Authority of one incarnation. It answers for the package
+// that was launched, so the old process during an upgrade and the candidate
+// never use each other's privileged grants.
+func (h *HostOps) authorityFor(pkg packages.PackageReceipt) hostops.Authority {
+	if h == nil {
+		return nil
+	}
+	return hostops.ForPackage(h.Authority, pkg.HostPackage())
 }
 
 type Registration struct {
@@ -147,8 +166,9 @@ type Startup struct {
 	// HostEndpoint and HostCredential give an add-on that the host setting
 	// names a loopback endpoint for host operations, with a credential of its
 	// own. Both are absent for every other add-on.
-	HostEndpoint   string `json:"hostEndpoint,omitempty"`
-	HostCredential string `json:"hostCredential,omitempty"`
+	HostEndpoint   string                     `json:"hostEndpoint,omitempty"`
+	HostCredential string                     `json:"hostCredential,omitempty"`
+	Preparation    []contract.PreparationHint `json:"preparation,omitempty"`
 }
 type Instance struct {
 	PID         int
@@ -386,7 +406,8 @@ func (s *Supervisor) launch(ctx context.Context, pkg packages.PackageReceipt, ge
 	var hostListener net.Listener
 	var hostCredential string
 	hostReady := false
-	if s.config.HostOps.wants(pkg.Manifest.ID, pkg.Manifest.Capabilities.HostOperations) {
+	hostAuthority := s.config.HostOps.authorityFor(pkg)
+	if s.config.HostOps.wants(pkg.Manifest.ID, pkg.Manifest.Capabilities.HostOperations, hostAuthority) {
 		hostListener, e = net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 		if e != nil {
 			return nil, failed(StageHostEndpoint, "the host operation endpoint cannot listen: "+reasonOf(e))
@@ -589,13 +610,14 @@ func (s *Supervisor) launch(ctx context.Context, pkg packages.PackageReceipt, ge
 		return nil, failed(StageHandshakeProtocol, "the endpoint the process reported is not a loopback http endpoint; "+detail)
 	}
 	p.client = c
+	c.featureLevel = pkg.Manifest.RequiredFeatureLevel()
 	if hostListener != nil {
 		if hostCredential == c.credential {
 			s.terminate(p)
 			return nil, failed(StageRandomSource, "the host credential equals the add-on credential")
 		}
 		c.inflight = s.config.HostOps.InFlight
-		s.serveHostOps(p, hostListener, pkg.Manifest.ID, hostCredential)
+		s.serveHostOps(p, hostListener, pkg.Manifest.ID, hostCredential, hostAuthority)
 	}
 	ident, identityErr := identity(cmd.Process.Pid)
 	ident.Incarnation = r.Incarnation
@@ -630,6 +652,7 @@ func (s *Supervisor) launch(ctx context.Context, pkg packages.PackageReceipt, ge
 	// The startup object is bounded; write with a deadline so even a child that
 	// never reads its inherited pipe cannot hang the owner.
 	startupObject := Startup{Registration: r, Credential: c.credential, Limits: s.config.Limits, DataDir: dataDir}
+	startupObject.Preparation = s.config.preparationHints(ctx, pkg.Manifest)
 	if hostListener != nil {
 		startupObject.HostEndpoint, startupObject.HostCredential = "http://"+hostListener.Addr().String(), hostCredential
 	}
@@ -652,6 +675,11 @@ func (s *Supervisor) launch(ctx context.Context, pkg packages.PackageReceipt, ge
 	defer ticker.Stop()
 	// lastProbe is what the last readiness probe found, for the cause.
 	lastProbe := "no probe was made"
+	// rejected is the last health answer that did not repeat the
+	// registration. The probes go on until the deadline, and the probe that
+	// the deadline cuts fails without an answer: that failure must not hide
+	// the answers the process gave before it.
+	var rejected *LaunchFailure
 	for {
 		probe := c.health(ctx, r)
 		if probe == nil {
@@ -673,6 +701,15 @@ func (s *Supervisor) launch(ctx context.Context, pkg packages.PackageReceipt, ge
 		switch {
 		case errors.As(probe, &lf):
 			lastProbe = lf.Cause()
+			if lf.Stage == StageRegistrationRejected {
+				rejected = lf
+			}
+		case ctx.Err() != nil:
+			// The end of the launch context stopped this probe, not the
+			// process: keep what the probes before it found.
+			if lastProbe == "no probe was made" {
+				lastProbe = "no probe ended before the deadline"
+			}
 		case errors.Is(probe, ErrNotSent):
 			lastProbe = "the process did not accept a connection"
 		default:
@@ -682,8 +719,8 @@ func (s *Supervisor) launch(ctx context.Context, pkg packages.PackageReceipt, ge
 		case <-ctx.Done():
 			detail := how()
 			s.terminate(p)
-			if lf != nil && lf.Stage == StageRegistrationRejected {
-				return nil, failed(StageRegistrationRejected, lf.Reason+"; "+detail)
+			if rejected != nil {
+				return nil, failed(StageRegistrationRejected, rejected.Reason+"; "+detail)
 			}
 			if ctx.Err() == context.DeadlineExceeded {
 				return nil, failed(StageReadinessTimeout, "no good health answer within "+s.config.ReadyTimeout.String()+"; last probe: "+lastProbe+"; "+detail)
@@ -701,8 +738,8 @@ func (s *Supervisor) launch(ctx context.Context, pkg packages.PackageReceipt, ge
 // serveHostOps serves the host operation channel of one incarnation and
 // stops admission when the process ends. Cleanup drains active requests before
 // releasing correlations; a handler ignoring cancellation cannot block terminate.
-func (s *Supervisor) serveHostOps(p *process, l net.Listener, id, credential string) {
-	endpoint := s.config.HostOps.Broker.EndpointForRuntime(id, credential, s.config.HostOps.Authority, p.registration.Generation, p.registration.Incarnation)
+func (s *Supervisor) serveHostOps(p *process, l net.Listener, id, credential string, auth hostops.Authority) {
+	endpoint := s.config.HostOps.Broker.EndpointForRuntime(id, credential, auth, p.registration.Generation, p.registration.Incarnation)
 	srv := &http.Server{Handler: endpoint, ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 16 << 10}
 	go func() { _ = srv.Serve(l) }()
 	go func() {

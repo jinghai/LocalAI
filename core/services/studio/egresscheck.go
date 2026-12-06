@@ -108,7 +108,7 @@ func (s *Service) egressPolicyOf(ctx context.Context, rec session.ChatRecord, op
 		owner = parent
 		preset = parent.Egress.Preset
 	}
-	if owner.Origin != "" {
+	if owner.Origin != "" && !owner.Egress.ExplicitOff {
 		preset = s.agentNetwork(ctx, owner)
 	}
 	now := s.now()
@@ -121,7 +121,7 @@ func (s *Service) egressPolicyOf(ctx context.Context, rec session.ChatRecord, op
 		owner.Egress = st
 	}
 	return egressPolicy{rec: owner, attended: attended, chat: egress.Chat{
-		Preset: preset, Rules: st.Rules, Once: st.Grants(op, now), Attended: attended, Pending: live,
+		Preset: preset, ExplicitOff: st.ExplicitOff, Rules: st.Rules, Once: st.Grants(op, now), Attended: attended, Pending: live,
 	}}, nil
 }
 
@@ -169,6 +169,7 @@ func (s *Service) EgressCheck(ctx context.Context, user, rid, op string, r egres
 	if err != nil {
 		return egress.Verdict{Action: egress.Block, Reason: "policy_unavailable"}, err
 	}
+	r.ExactDestinations = s.supportsDestinations(ctx, p, r.AddonID, set)
 	v := egress.Decide(set, pol.chat, r, egress.BuiltinRegistries())
 	if v.Action == egress.Ask {
 		// A card asks the person: see the cards. Without one, a block.

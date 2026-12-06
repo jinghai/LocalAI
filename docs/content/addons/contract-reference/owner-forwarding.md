@@ -258,7 +258,10 @@ them as `tool_outcomes`. They reset when the server restarts.
 ### Confirming a held write in the chat
 
 A write tool waits for a person when the write mode of its connection is **ask first**.
-In the web UI the owner confirms it on the Add-ons page. In a messaging chat the host
+In the web UI the owner confirms it on the Add-ons page, or right from the web chat that
+made the call: the card of the held change has a **Review and confirm** button that opens
+the host approval of that proposal (see [Changes that wait in a web
+chat]({{% relref "/features/chats-and-agents/chats-tools#changes-that-wait-in-a-web-chat" %}})). In a messaging chat the host
 now asks in the chat itself, when the bot has `proposals.confirm` enabled and at least one
 sender is paired with it.
 
@@ -403,6 +406,7 @@ definition replaces one with `"shadows": "<name>"`:
   the state of, and download, a private file result of the caller. See
   [Private file results]({{% relref "/addons/contract-reference/proposals-and-resources#private-file-results" %}}).
 - `GET /api/addons/apps`, `GET /api/addons/apps/{id}/icon?generation=N`,
+  `GET /api/addons/apps/{id}/glyph?generation=N`,
   `POST /api/addons/apps/{id}/start` and `.../stop` list and control the addons as
   apps. See [Apps]({{% relref "/addons/contract-reference/apps-and-pages#apps" %}}).
 - `GET`/`POST /api/addons/resources`, `.../resources/{resourceId}/grants`,

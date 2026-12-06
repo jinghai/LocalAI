@@ -291,6 +291,7 @@ grants that operation. The tool that runs commands does not have to shadow
 
 | Field | Meaning |
 |---|---|
+| `exactDestinations` | Optional boolean, default false. The proxy supports exact destination grants. The apps list exposes this as `network.exactDestinations`; declaring it grants nothing. The operator must grant the authenticated add-on ID each DNS host and TCP port in `chats_egress_allowed_destinations`. |
 | `kind` | Required. `egress-check`: the add-on's proxy calls the host operation `egress.check` for each connection, and the add-on blocks what the host refuses. The manifest must list `egress.check` in `hostOperations`. |
 | `title` | Optional, at most 40 characters of plain text. The host names the network by it in the text the model reads ("The server's setting for the Runbox network") and in the `network` object of the API. Without it, the host uses the title of the commands tool, then the add-on's own title. |
 | `presets` | Optional, at most three entries of `id` (`off`, `registries` or `all`, no repeats) and `title` (at most 40 characters). The chat Tools menu and the network cards show these titles for the host's presets (here "Closed" for `off` and "Open web" for `all`). A preset you leave out keeps the host's title. |
@@ -346,6 +347,7 @@ The generic binary selects no policy automatically.
 | Web | None | `workspace.admin` |
 | Home Assistant | None | `workspace.admin` |
 | PiKVM | None | `workspace.admin` |
+| Mail, Gmail | None | `events.emit` (the host polls their new messages under this grant) |
 | Face, Slack, SSH, Studio, Tables, Talk, Telegram, Voice | None; omit `hostOperations` | None |
 
 Fine-tuning and Quantization include operation names passed through mutation and undo wrappers.
@@ -828,3 +830,30 @@ service of its own: when the owner cannot be reached, the person's routes
 answer `503` and the callback ends with the class `unavailable`. An owner
 that predates the calls answers `503` with the reason that it must be
 upgraded.
+
+### Preparing a provider resource (feature level 13)
+
+A provider can mark a page-only action tool with `"preparation": {"kind": "search-index", "keys": ["products", "articles"]}`. The tool name is the provider's choice. Its schema takes one required string, `key`. A provider may declare multiple resource kinds, but only one action per kind. Keys are bounded identifiers, not paths or URLs. Neither an execution provider nor a progress tool is required. See `tests/addons/fixtures/contracts/search-preparation.json` for a complete manifest.
+
+The host feature that accepts a selection checks its own policy before dispatching that action as the actor. On launch an owner may instead pass a `preparation` hint for a declared kind, naming a default key and eligible keys for cache refresh. No hint means no startup preparation. A declaration by itself does not authorize an action or a background download. An older host cannot serve a package requiring level 13; an older provider without a declaration remains usable without preparation.
+
+For non-execution resources the administrator opts in through `POST /api/addons/dispatch`. First read `host-settings-read` to obtain the current revision. Send `host-settings-update` with a fresh operation ID and these arguments (replace `7` with that revision):
+
+```json
+{"expectedRevision":7,"patch":{"preparation_defaults":[{"addon":"catalog-search","kind":"search-index","key":"products"}]}}
+```
+
+This replaces the whole list; `[]` clears it. Each entry authorizes exactly one key per add-on and kind. On the next provider launch the owner supplies that default only if the installed manifest still declares the key. To prepare it immediately without restarting, send the following request to the same endpoint, using the current installed generation and a fresh operation ID:
+
+```json
+{"action":"host-prepare-resource","addonId":"catalog-search","generation":1,"operationId":"warm-products","arguments":{"kind":"search-index","key":"products"}}
+```
+
+The owner checks administrator authority, the persisted choice, and the live declaration before delivering `{"tool":"build-index","key":"products"}` to the add-on. The action does not change policy. `execution-image` is reserved for the sandbox profile policy and cannot be opted in through this list.
+
+A feature-level 13 provider can report progress for a running tool by declaring
+`contract.ProgressDefinition()` (`"progress": true` on the UI-only `tool-progress`
+read). The name alone does not opt in. The read receives the provider's invocation
+ID and returns `{"progress":{"message":"Indexing documents","percent":40}}`;
+omit `percent` when unknown and return `{"progress":null}` to clear. The SDK's
+`progress.Store` scopes these snapshots to the authenticated actor and invocation.

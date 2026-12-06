@@ -82,12 +82,21 @@
 #include "grammar_engine.h"
 #include "parallel_params.h"
 #include "serving_policy.h"
+#include "draft_vocab_policy.h"
 #include "slot_cache.h"
 #include "prompt_cache_policy.h"
+#include "load_progress.h"
 #include "message_content.h"
 #include "moe_cache_option.h"
+#include "fit_report.h"
+#if LOCALAI_HAS_FIT_REPORT || LOCALAI_HAS_MODEL_DEVICES
+#include "src/llama-ext.h" // llama_model_n_devices, llama_model_get_device
+#endif
 #include "option_parse.h"
+#include "patch_switches.h"
+#include "patch_report.h"
 #include "passthrough_options.h"
+#include "cached_tokens.h"
 #include "stream_peer.h"
 #include "realtime_session.h"
 #include "tts_request_options.h"
@@ -236,6 +245,29 @@ static constexpr bool built_with_llguidance = true;
 #else
 static constexpr bool built_with_llguidance = false;
 #endif
+
+// When the Jinja template pipeline is active and the Go layer forwarded the
+// serialized response_format metadata (because Grammar was derived from
+// response_format), delegate response_format to oaicompat_chat_params_parse
+// instead of enforcing the raw JSON grammar from token 0, so thinking-enabled
+// models can close reasoning before JSON constraints engage.
+static bool apply_template_response_format(
+        const google::protobuf::Map<std::string, std::string> & metadata,
+        bool use_jinja,
+        json & data) {
+    const auto it = metadata.find(llama_grpc::response_format_metadata_key);
+    if (it == metadata.end() || !llama_grpc::use_template_response_format(use_jinja, it->second)) {
+        return false;
+    }
+    try {
+        data["response_format"] = json::parse(it->second);
+        data.erase("grammar");
+        return true;
+    } catch (const std::exception & e) {
+        SRV_WRN("failed to parse response_format metadata: %s\n", e.what());
+        return false;
+    }
+}
 
 // Completion requests that run now. backend_sampling:auto counts them as the
 // active slots, since a request holds a slot while it generates.
@@ -711,12 +743,66 @@ static void add_rpc_devices(std::string servers) {
 #define LOCALAI_SET_TASK_PRIORITY(task, request) ((void) 0)
 #endif
 
+// Who set each patch switch of this load ("model" or "environment"; absent:
+// the patch default), filled by params_parse for engine_defaults_report.
+static llama_grpc::switch_origin patch_switch_origin;
+
+// The draft decision of this load (spec_mode, serving_policy.h), filled by
+// params_parse for engine_defaults_report. Null without a drafter.
+static nlohmann::json draft_mode_report;
+
+// The prefill budget entry of engine_defaults_report, filled by params_parse;
+// null when this build has no paged serving hooks.
+static nlohmann::json prefill_budget_report;
+
 // Set by params_parse when the model asks for paged_kv:true together with an
 // option paged serving cannot run with; LoadModel fails with it.
 static std::string paged_load_error;
 
 static void params_parse(server_context& /*ctx_server*/, const backend::ModelOptions* request,
                                 common_params & params) {
+
+    // Switches of LocalAI's llama.cpp patches (patch_switches.h). Each patch
+    // reads its variable once, the first time its code runs. Set them first,
+    // before the options below can load a ggml backend and before LoadModel
+    // initializes the backends and runs the warmup. A variable that is already
+    // set in the environment is kept.
+    // Who set each switch, for the patch report (patch_report.h): a variable
+    // already in the environment wins over the model option.
+    patch_switch_origin.clear();
+    for (const auto & sw : llama_grpc::patch_switches) {
+        if (std::getenv(sw.env) != nullptr) {
+            patch_switch_origin[sw.option] = "environment";
+        }
+    }
+    for (int i = 0; i < request->options_size(); i++) {
+        const std::string & opt = request->options(i);
+        const auto colon = opt.find(':');
+        const std::string name = opt.substr(0, colon);
+        const auto * sw = llama_grpc::find_patch_switch(name.c_str());
+        if (sw == nullptr) {
+            continue;
+        }
+        const std::string value = colon == std::string::npos ? "true" : opt.substr(colon + 1);
+        const auto on = llama_grpc::parse_switch(value);
+        if (!on) {
+            SRV_WRN("%s: ignoring invalid value '%s' (expected true or false)\n", sw->option, value.c_str());
+            continue;
+        }
+        const char * env = std::getenv(sw->env);
+        if (const auto v = llama_grpc::patch_switch_value(on, env)) {
+            patch_switch_origin[sw->option] = "model";
+#ifdef _WIN32
+            // MinGW and MSVC have no setenv. _putenv_s changes the C runtime
+            // environment that getenv in the patch reads.
+            _putenv_s(sw->env, v->c_str());
+#else
+            setenv(sw->env, v->c_str(), 1);
+#endif
+        } else {
+            SRV_INF("%s: %s is set in the environment (%s), keeping it\n", sw->option, sw->env, env);
+        }
+    }
 
     // this is comparable to: https://github.com/ggerganov/llama.cpp/blob/d9b33fe95bd257b36c84ee5769cc048230067d6f/examples/server/server.cpp#L1809
 
@@ -759,7 +845,9 @@ static void params_parse(server_context& /*ctx_server*/, const backend::ModelOpt
     params.n_ctx = request->contextsize();
     //params.memory_f16 = request->f16memory();
     params.cpuparams.n_threads = request->threads();
-    params.n_gpu_layers = request->ngpulayers();
+    // A model config without gpu_layers sends kUnsetGPULayers; llama.cpp's
+    // memory fit places layers and MoE experts only from -1 (auto).
+    params.n_gpu_layers = llama_grpc::gpu_layers_from_request(request->ngpulayers());
     params.n_batch = request->nbatch();
     //params.verbosity = INT_MAX;
     // Enable all debug logs by setting verbosity threshold to maximum
@@ -796,6 +884,21 @@ static void params_parse(server_context& /*ctx_server*/, const backend::ModelOpt
     // Prefix sharing between live slots and load-adaptive drafting (serving_policy.h).
     std::optional<bool> slot_attach;
     std::optional<int> spec_max_streams;
+    // Adaptive draft length (draft_policy.h, patches/0017). Unset means the
+    // model did not say: decided after the passthrough flags, from the
+    // drafter types (serving_policy::resolve_spec_adaptive).
+    std::optional<bool> spec_adaptive;
+    // Draft mode (spec_mode: auto, adaptive, fixed, off; patches/0017). Unset
+    // means automatic, decided in llama.cpp while it serves
+    // (serving_policy::resolve_spec_mode).
+    std::optional<serving_policy::spec_mode> spec_mode_opt;
+    // Whether the model sets the draft length or the acceptance threshold;
+    // automatic mode picks its own ceiling only when neither does.
+    bool spec_n_max_set = false, spec_p_min_set = false;
+    // Draft vocabulary trim (draft_vocab_policy.h, patches/0018 and 0019):
+    // auto, off, a size or a list file. Unset means auto.
+    std::optional<draft_vocab_policy::option> spec_vocab_trim;
+    int fit_stream = -1; // unset: the llama.cpp default (auto)
     // Order of waiting requests and the per-request prefill cap (serving_policy.h).
     std::optional<bool> admission_order;
     std::optional<int> prefill_cap;
@@ -1033,6 +1136,32 @@ static void params_parse(server_context& /*ctx_server*/, const backend::ModelOpt
                 spec_max_streams = *n;
             } else {
                 SRV_WRN("spec_max_streams: ignoring invalid value '%s' (expected a non-negative integer)\n", optval_str.c_str());
+            }
+        } else if (!strcmp(optname, "fit_stream")) {
+            // Host-memory part of the memory fit (patches/0061): auto, on or off.
+            if (const auto v = llama_grpc::parse_fit_stream(optval_str)) {
+                fit_stream = *v;
+            } else {
+                SRV_WRN("fit_stream: ignoring invalid value '%s' (expected auto, on or off)\n", optval_str.c_str());
+            }
+        } else if (!strcmp(optname, "spec_vocab_trim")) {
+            draft_vocab_policy::option o;
+            if (draft_vocab_policy::parse(optval_str, o)) {
+                spec_vocab_trim = o;
+            } else {
+                SRV_WRN("spec_vocab_trim: ignoring invalid value '%s' (expected auto, off, a number of token ids or a file name)\n", optval_str.c_str());
+            }
+        } else if (!strcmp(optname, "spec_mode")) {
+            if (const auto v = serving_policy::parse_spec_mode(optval_str)) {
+                spec_mode_opt = *v;
+            } else {
+                SRV_WRN("spec_mode: ignoring invalid value '%s' (expected auto, adaptive, fixed or off)\n", optval_str.c_str());
+            }
+        } else if (!strcmp(optname, "spec_adaptive")) {
+            if (const auto v = llama_grpc::parse_switch(optval_str)) {
+                spec_adaptive = *v;
+            } else {
+                SRV_WRN("spec_adaptive: ignoring invalid value '%s' (expected true or false)\n", optval_str.c_str());
             }
         } else if (!strcmp(optname, "paged_preempt")) {
             if (const auto v = llama_grpc::parse_switch(optval_str)) {
@@ -1424,7 +1553,7 @@ static void params_parse(server_context& /*ctx_server*/, const backend::ModelOpt
             }
         } else if (!strcmp(optname, "spec_n_max") || !strcmp(optname, "draft_max")) {
             if (optval != NULL) {
-                try { params.speculative.draft.n_max = std::stoi(optval_str); } catch (...) {}
+                try { params.speculative.draft.n_max = std::stoi(optval_str); spec_n_max_set = true; } catch (...) {}
             }
         } else if (!strcmp(optname, "spec_n_min") || !strcmp(optname, "draft_min")) {
             if (optval != NULL) {
@@ -1432,7 +1561,7 @@ static void params_parse(server_context& /*ctx_server*/, const backend::ModelOpt
             }
         } else if (!strcmp(optname, "spec_p_min") || !strcmp(optname, "draft_p_min")) {
             if (optval != NULL) {
-                try { params.speculative.draft.p_min = std::stof(optval_str); } catch (...) {}
+                try { params.speculative.draft.p_min = std::stof(optval_str); spec_p_min_set = true; } catch (...) {}
             }
         } else if (!strcmp(optname, "spec_p_split")) {
             if (optval != NULL) {
@@ -1583,6 +1712,23 @@ static void params_parse(server_context& /*ctx_server*/, const backend::ModelOpt
 #endif
                 }
             }
+        } else if (!strcmp(optname, "moe_cache_host_mib")) {
+            // Host tier of the MoE cache (patches/0080, upstream --moe-cache-host-mib): the routed
+            // experts stay in the model file and are read into this much pinned RAM on demand.
+            // Needs a device tier (moe_cache_mib, or the one fit_stream reserves). Whole MiB, 0
+            // (off) by default, and fit_stream sizes it when it streams.
+            if (optval != NULL) {
+                const auto bytes = llama_grpc::parse_moe_cache_bytes(optval_str);
+                if (!bytes) {
+                    SRV_WRN("moe_cache_host_mib: ignoring invalid value '%s' (expected a non-negative integer in MiB)\n", optval_str.c_str());
+                } else {
+#if LOCALAI_HAS_MOE_CACHE_HOST
+                    params.moe_cache_host_size = *bytes;
+#else
+                    SRV_WRN("%s", "moe_cache_host_mib: this llama.cpp build has no MoE cache host tier, ignoring\n");
+#endif
+                }
+            }
         } else if (!strcmp(optname, "moe_cache_cpu_share")) {
             // Share of MoE cache misses the CPU computes from the host experts instead of
             // uploading them (upstream --moe-cache-cpu-share). A float from 0 to 1;
@@ -1604,6 +1750,9 @@ static void params_parse(server_context& /*ctx_server*/, const backend::ModelOpt
             // (upstream -lzm / --lazy-mode). Accepts on, auto or off; "on" needs mmap.
 #if LOCALAI_HAS_LAZY_MODE
             if (optval != NULL) {
+#if LOCALAI_HAS_ENGRAM_FIT
+                if (optval_str == "auto" || optval_str == "on" || optval_str == "off") params.localai_lazy_explicit = true;
+#endif
                 if (optval_str == "on") {
                     params.lazy_mode = LLAMA_LAZY_MODE_ON;
                 } else if (optval_str == "auto") {
@@ -2200,10 +2349,12 @@ static void params_parse(server_context& /*ctx_server*/, const backend::ModelOpt
     }
 #endif
 
-    // Paged serving and the prefill budget are on unless the model turns them
-    // off. Decided here, after the passthrough flags, on the final kv_unified,
-    // context_shift and cont_batching.
+    // Paged serving is on unless the model turns it off, and the prefill
+    // budget follows it unless the model sets prefill_budget. Decided here,
+    // after the passthrough flags, on the final kv_unified, context_shift and
+    // cont_batching.
     paged_load_error.clear();
+    prefill_budget_report = nullptr;
 #if LOCALAI_HAS_SERVING_POLICY
     {
         const auto paged = serving_policy::resolve_paged(paged_kv, params.kv_unified, params.ctx_shift, !cont_batching_off);
@@ -2213,8 +2364,11 @@ static void params_parse(server_context& /*ctx_server*/, const backend::ModelOpt
         }
         params.paged_serving     = paged.on;
         params.paged_preempt     = paged.on && paged_preempt.value_or(true);
-        params.prefill_budget    = prefill_budget.value_or(serving_policy::default_prefill_budget);
+        params.prefill_budget    = serving_policy::resolve_prefill_budget(prefill_budget, paged.on);
+        prefill_budget_report    = llama_grpc::prefill_budget_switch(params.prefill_budget, prefill_budget.has_value());
         params.prefill_long      = prefill_long.value_or(serving_policy::default_prefill_long);
+        SRV_INF("paged serving: %s, prefill budget=%d (-1 = adaptive, 0 = off), prefill_long=%d\n",
+                paged.on ? "on" : "off", params.prefill_budget, params.prefill_long);
         params.kv_output_reserve = kv_output_reserve;
         params.paged_attach      = paged.on && slot_attach.value_or(true);
 #if LOCALAI_HAS_ADMISSION_ORDER
@@ -2253,6 +2407,202 @@ static void params_parse(server_context& /*ctx_server*/, const backend::ModelOpt
     (void) admission_order;
     (void) prefill_cap;
     (void) lazy_idle_save;
+#endif
+
+    // fit_stream: the model option, else the instance default LOCALAI_FIT_STREAM (off, auto
+    // or on), else llama.cpp's default (auto).
+    {
+        bool env_invalid = false;
+        const auto mode = llama_grpc::resolve_fit_stream(
+            fit_stream >= 0 ? std::optional<int>(fit_stream) : std::nullopt, std::getenv("LOCALAI_FIT_STREAM"), &env_invalid);
+        if (env_invalid) {
+            SRV_WRN("LOCALAI_FIT_STREAM: ignoring invalid value '%s' (expected auto, on or off)\n", std::getenv("LOCALAI_FIT_STREAM"));
+        }
+#if LOCALAI_HAS_FIT_STREAM
+        if (mode) {
+            params.localai_fit_stream = *mode;
+        }
+#else
+        if (mode) {
+            SRV_WRN("%s", "fit_stream: this llama.cpp build has no fit_stream, ignoring\n");
+        }
+#endif
+    }
+
+#if LOCALAI_HAS_MOE_CACHE_HOST
+    // the host tier feeds the device tier: without one (set here or reserved by the fit) it would
+    // leave the experts in the file with nothing to cache them
+    if (params.moe_cache_host_size > 0 && params.moe_cache_size == 0 && !params.fit_params) {
+        SRV_WRN("%s", "moe_cache_host_mib: needs moe_cache_mib when the memory fit is off, ignoring\n");
+        params.moe_cache_host_size = 0;
+    }
+#endif
+
+#if LOCALAI_HAS_SPEC_ADAPTIVE
+    {
+        // Passthrough flags (--spec-auto, --spec-adaptive and their --no-
+        // forms) have already set the fields; the model options still win.
+        std::optional<serving_policy::spec_mode> spec_mode_flag;
+        for (const auto & f : extra_flags) {
+            if (f.empty()) {
+                continue;
+            }
+            if (f[0] == "--spec-draft-n-max" || f[0] == "--draft-max" || f[0] == "--draft" || f[0] == "--draft-n") {
+                spec_n_max_set = true;
+            }
+            if (f[0] == "--spec-draft-p-min" || f[0] == "--draft-p-min") {
+                spec_p_min_set = true;
+            }
+            if (f[0] == "--spec-adaptive" || f[0] == "--no-spec-adaptive") {
+                spec_mode_flag = params.spec_adaptive ? serving_policy::spec_mode::adaptive : serving_policy::spec_mode::fixed;
+            }
+#if LOCALAI_HAS_SPEC_AUTO
+            if (f[0] == "--spec-auto") {
+                spec_mode_flag = serving_policy::spec_mode::automatic;
+            } else if (f[0] == "--no-spec-auto" && !spec_mode_flag) {
+                spec_mode_flag = params.spec_adaptive ? serving_policy::spec_mode::adaptive : serving_policy::spec_mode::fixed;
+            }
+#endif
+        }
+        std::vector<serving_policy::drafter_kind> drafters;
+        for (const auto t : params.speculative.types) {
+            switch (t) {
+                case COMMON_SPECULATIVE_TYPE_NONE:
+                    break;
+                case COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3:
+                    drafters.push_back(serving_policy::drafter_kind::draft_model);
+                    break;
+                case COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE:
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K:
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V:
+                case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
+                case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
+                    drafters.push_back(serving_policy::drafter_kind::ngram);
+                    break;
+                case COMMON_SPECULATIVE_TYPE_DRAFT_MTP:
+                    drafters.push_back(serving_policy::drafter_kind::mtp);
+                    break;
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
+                case COMMON_SPECULATIVE_TYPE_DRAFT_LILICORR:
+                    drafters.push_back(serving_policy::drafter_kind::block);
+                    break;
+                default:
+                    drafters.push_back(serving_policy::drafter_kind::other);
+                    break;
+            }
+        }
+        const auto mode = serving_policy::resolve_spec_mode(spec_mode_opt, spec_adaptive, spec_mode_flag,
+                                                            LOCALAI_HAS_SPEC_AUTO != 0, drafters);
+        params.spec_adaptive = mode == serving_policy::spec_mode::adaptive;
+#if LOCALAI_HAS_SPEC_AUTO
+        params.spec_auto = mode == serving_policy::spec_mode::automatic;
+#endif
+        const bool by_default = !spec_mode_opt && !spec_adaptive && !spec_mode_flag;
+        bool ceiling = false;
+        bool p_min_auto = false;
+        if (mode == serving_policy::spec_mode::automatic) {
+            const auto c = serving_policy::auto_draft_ceiling(drafters);
+            if (!spec_n_max_set && c.n_max > 0) {
+                params.speculative.draft.n_max = c.n_max;
+                ceiling = true;
+            }
+            if (!spec_p_min_set && c.p_min >= 0.0f) {
+                params.speculative.draft.p_min = c.p_min;
+                p_min_auto = true;
+            }
+#if LOCALAI_HAS_SERVING_POLICY
+            // Automatic mode decides per number of streams, so it pauses only where the
+            // drafter needs it (MTP above one stream). An explicit spec_max_streams still applies.
+            if (!spec_max_streams) {
+                params.spec_max_streams = c.max_streams;
+            }
+#endif
+        }
+        std::vector<std::string> type_names;
+        for (const auto t : params.speculative.types) {
+            if (t != COMMON_SPECULATIVE_TYPE_NONE) {
+                type_names.push_back(common_speculative_type_to_str(t));
+            }
+        }
+        if (mode == serving_policy::spec_mode::off) {
+            params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
+        }
+        draft_mode_report = nullptr;
+        if (!drafters.empty()) {
+            SRV_INF("spec_mode: %s%s, up to %d tokens\n", serving_policy::spec_mode_name(mode),
+                    by_default ? " (default; set spec_mode to auto, adaptive, fixed or off)" : "",
+                    params.speculative.draft.n_max);
+            // spec_mode, who set it, the drafters and the longest draft
+            // (n_max_set_by "auto" when automatic mode chose it).
+            draft_mode_report = {
+                {"mode", serving_policy::spec_mode_name(mode)},
+                {"set_by", spec_mode_opt || spec_adaptive ? "model" : (spec_mode_flag ? "flag" : "default")},
+                {"types", type_names},
+                {"n_max", params.speculative.draft.n_max},
+                {"n_max_set_by", ceiling ? "auto" : (spec_n_max_set ? "model" : "default")},
+                {"p_min", params.speculative.draft.p_min},
+                {"p_min_set_by", p_min_auto ? "auto" : (spec_p_min_set ? "model" : "default")},
+            };
+#if LOCALAI_HAS_SERVING_POLICY
+            // The stream count above which drafting pauses (0 never pauses):
+            // "model" (spec_max_streams), "auto" (automatic mode chose it for
+            // the drafter) or "default".
+            draft_mode_report["max_streams"]        = params.spec_max_streams;
+            draft_mode_report["max_streams_set_by"] = spec_max_streams ? "model"
+                : (mode == serving_policy::spec_mode::automatic ? "auto" : "default");
+#endif
+        }
+    }
+#else
+    if (spec_adaptive.value_or(false) || spec_mode_opt) {
+        SRV_WRN("%s", "spec_mode: this llama.cpp build has no adaptive draft length, ignoring\n");
+    }
+    (void) spec_n_max_set;
+    (void) spec_p_min_set;
+#endif
+
+#if LOCALAI_HAS_SPEC_VOCAB_TRIM
+    {
+        // The model option, else a --spec-draft-vocab passthrough flag (already in vocab_file), else
+        // draft_vocab_policy::default_mode.
+        // Auto trims the head of an MTP drafter only; the shortlist size comes from the vocabulary when the
+        // draft context is created, and the server keeps the faster of the shortlist and the full head.
+        auto & draft = params.speculative.draft;
+        const bool mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                                   COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+        draft_vocab_policy::option o = spec_vocab_trim.value_or(draft_vocab_policy::option{});
+        if (o.m == draft_vocab_policy::mode::unset) {
+            o.m = draft.vocab_file.empty() ? draft_vocab_policy::default_mode : draft_vocab_policy::mode::file;
+        }
+        switch (o.m) {
+            case draft_vocab_policy::mode::off:
+                draft.vocab_file.clear(); // the model option wins over a passthrough flag
+                break;
+            case draft_vocab_policy::mode::size:
+                draft.vocab_trim = o.size;
+                break;
+            case draft_vocab_policy::mode::file:
+                if (!o.path.empty()) {
+                    draft.vocab_file = o.path;
+                }
+                break;
+            case draft_vocab_policy::mode::automatic:
+                draft.vocab_auto = mtp && draft.vocab_file.empty();
+                if (draft.vocab_auto) {
+                    SRV_INF("%s", "spec_vocab_trim: auto (a shortlist of the vocabulary for the MTP head when it pays; set spec_vocab_trim:off to turn it off)\n");
+                }
+                break;
+            default:
+                break;
+        }
+    }
+#else
+    if (spec_vocab_trim && spec_vocab_trim->m != draft_vocab_policy::mode::off && spec_vocab_trim->m != draft_vocab_policy::mode::automatic) {
+        SRV_WRN("%s", "spec_vocab_trim: this llama.cpp build has no draft vocabulary trim, ignoring\n");
+    }
 #endif
 
 #ifndef LOCALAI_LLAMA_CPP_NO_SCORE_TASK
@@ -3066,6 +3416,9 @@ private:
     // the queue callbacks while the main loop uses them, and replaces the
     // model under it. So one process loads one model, once.
     std::mutex load_model_mutex;
+    // Progress of the load, for the LoadProgress RPC. It has its own mutex:
+    // the RPC must answer while LoadModel holds load_model_mutex.
+    llama_grpc::LoadProgressTracker load_progress;
 
 public:
     BackendServiceImpl(server_context& ctx) : ctx_server(ctx) {}
@@ -3144,6 +3497,136 @@ public:
         // Implement Health RPC
         reply->set_message("OK");
         return Status::OK;
+    }
+
+    // LoadProgress answers while LoadModel runs (see load_progress.h). It does
+    // not take load_model_mutex, which the running load holds.
+    grpc::Status LoadProgress(ServerContext* context, const backend::HealthMessage* /*request*/, backend::LoadProgressResponse* response) override {
+        auto auth = checkAuth(context);
+        if (!auth.ok()) return auth;
+        const auto snap = load_progress.snapshot();
+        response->set_reported(snap.reported);
+        response->set_progress(snap.progress);
+        response->set_stage(snap.stage);
+        return Status::OK;
+    }
+
+    // engine_defaults_report says which devices the model just loaded is on
+    // (shared or separate memory, GPU generation) and what each patch switch
+    // does there. The CUDA and HIP patches answer through the function
+    // patches/0090 adds to ggml-cuda's registry; a tree without it leaves
+    // those switches out.
+    nlohmann::json engine_defaults_report(const nlohmann::json & fit) {
+        const llama_model * model = ctx_server.impl->model_tgt;
+        if (model == nullptr) {
+            return nullptr;
+        }
+        std::vector<llama_grpc::report_device> devices;
+#if LOCALAI_HAS_MODEL_DEVICES
+        const int n_dev = llama_model_n_devices(model);
+        for (int i = 0; i < n_dev; i++) {
+            ggml_backend_dev_t dev = llama_model_get_device(model, i);
+            if (dev == nullptr) {
+                continue;
+            }
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            devices.push_back({
+                ggml_backend_dev_name(dev),
+                reg != nullptr ? ggml_backend_reg_name(reg) : "",
+                ggml_backend_dev_description(dev),
+                ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU,
+            });
+        }
+#endif
+        nlohmann::json cuda_report = nullptr;
+        for (size_t i = 0; i < ggml_backend_reg_count(); i++) {
+            ggml_backend_reg_t reg = ggml_backend_reg_get(i);
+            using report_fn = const char * (*)(void);
+            auto fn = (report_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_localai_patch_report");
+            if (fn == nullptr) {
+                continue;
+            }
+            const char * text = fn();
+            if (text != nullptr) {
+                cuda_report = nlohmann::json::parse(text, nullptr, false);
+                if (cuda_report.is_discarded()) {
+                    cuda_report = nullptr;
+                }
+            }
+            break;
+        }
+        const std::string load_mode = fit.is_object() ? fit.value("load_mode", std::string()) : std::string();
+        nlohmann::json out = llama_grpc::build_engine_defaults(devices, cuda_report, patch_switch_origin,
+            [](const char * name) -> const char * { return std::getenv(name); }, load_mode);
+        if (!draft_mode_report.is_null() && out.is_object()) {
+            out["drafting"] = draft_mode_report;
+        }
+        if (!prefill_budget_report.is_null()) {
+            out["switches"].push_back(prefill_budget_report);
+        }
+        return out;
+    }
+
+    // memory_fit_report collects what the memory fit decided for the model just
+    // loaded. params is the caller's copy of the load parameters, which holds the
+    // fit record after load_model() (patches/0060). Null when the llama.cpp tree has
+    // no fit record (a fork without the patches).
+    nlohmann::json memory_fit_report(const common_params & params) {
+#if LOCALAI_HAS_FIT_REPORT
+        const llama_model * model = ctx_server.impl->model_tgt;
+        if (model == nullptr) {
+            return nullptr;
+        }
+        const auto & fit = params.localai_fit;
+        llama_grpc::fit_report_input in;
+        in.fit_ran         = fit.ran;
+        in.fit_status      = fit.status;
+        in.fit_message     = fit.message;
+        in.n_gpu_layers_in = fit.ran ? fit.n_gpu_layers_in : params.n_gpu_layers;
+        in.n_gpu_layers    = fit.ran ? fit.n_gpu_layers    : params.n_gpu_layers;
+        in.n_ctx_requested = fit.ran ? fit.n_ctx_in        : uint32_t(params.n_ctx);
+        in.n_ctx_fit       = fit.ran ? fit.n_ctx           : uint32_t(params.n_ctx);
+        in.n_ctx           = fit.n_ctx_loaded > 0 ? fit.n_ctx_loaded : uint32_t(params.n_ctx);
+        in.n_layer         = uint32_t(llama_model_n_layer(model));
+#if LOCALAI_HAS_FIT_STREAM
+        in.stream.present          = !fit.fit_stream.empty();
+        in.stream.fit_stream       = fit.fit_stream;
+        in.stream.moe_cache_mib    = fit.moe_cache_mib;
+        in.stream.moe_cache_auto   = fit.moe_cache_auto;
+        in.stream.load_mode        = fit.load_mode;
+        in.stream.repack           = fit.repack;
+        in.stream.no_host          = fit.no_host;
+        in.stream.host_weights_mib = fit.host_weights_mib;
+        in.stream.ram_avail_mib    = fit.ram_avail_mib;
+        in.stream.streaming        = fit.streaming;
+        in.stream.reasons          = fit.reasons;
+#endif
+#if LOCALAI_HAS_MOE_STREAM
+        in.stream.moe_cache_host_mib = fit.moe_cache_host_mib;
+        in.stream.n_ubatch           = fit.n_ubatch;
+#endif
+        const int n_dev = llama_model_n_devices(model);
+        for (int i = 0; i < n_dev; i++) {
+            in.devices.push_back(ggml_backend_dev_name(llama_model_get_device(model, i)));
+            in.split.push_back(i < int(fit.tensor_split.size()) ? fit.tensor_split[i] : params.tensor_split[i]);
+        }
+        if (fit.ran) {
+            for (const auto & o : fit.overrides) {
+                in.overrides.push_back({o.first, o.second});
+            }
+        } else {
+            for (const auto & o : params.tensor_buft_overrides) {
+                if (o.pattern == nullptr) {
+                    break;
+                }
+                in.overrides.push_back({o.pattern, o.buft != nullptr && ggml_backend_buft_is_host(o.buft)});
+            }
+        }
+        return llama_grpc::build_fit_report(in);
+#else
+        (void) params;
+        return nullptr;
+#endif
     }
 
     grpc::Status LoadModel(ServerContext* context, const backend::ModelOptions* request, backend::Result* result) override {
@@ -3252,6 +3735,35 @@ public:
             }
         }, &error_capture_data);
         
+        // Report the load progress llama.cpp measures. server_context sets
+        // its own progress callback on the model params and forwards each
+        // value through the state callback, so that is where we listen; a
+        // load_progress_callback set on params would be overwritten. The
+        // callback runs on this thread; LoadProgress reads the tracker from
+        // another one.
+        ctx_server.set_state_callback([this](server_state state, json payload) {
+            if (state == SERVER_STATE_READY) {
+                load_progress.finish();
+                return;
+            }
+            if (state != SERVER_STATE_LOADING || !payload.is_object()) {
+                return;
+            }
+            if (payload.contains("value") && payload.contains("current")) {
+                std::vector<std::string> stages;
+                if (payload.contains("stages") && payload["stages"].is_array()) {
+                    for (const auto & st : payload["stages"]) {
+                        if (st.is_string()) {
+                            stages.push_back(st.get<std::string>());
+                        }
+                    }
+                }
+                load_progress.update(stages, payload.value("current", std::string()), payload.value("value", 0.0f));
+            } else if (payload.contains("stage") && payload["stage"].is_string()) {
+                load_progress.enter_stage(payload["stage"].get<std::string>());
+            }
+        });
+
         // load the model
         bool load_success = ctx_server.load_model(params);
         
@@ -3270,6 +3782,12 @@ public:
             // Add captured error details if available
             {
                 std::lock_guard<std::mutex> lock(error_capture_data.error_mutex);
+#if LOCALAI_HAS_FIT_STREAM
+                if (!params.localai_fit.refusal.empty()) {
+                    // fit_stream off: the model does not fit in memory and streaming is disabled
+                    error_msg += ". Error: " + params.localai_fit.refusal;
+                } else
+#endif
                 if (!error_capture_data.captured_error.empty()) {
                     error_msg += ". Error: " +
                                  localai::model_load_error_with_hint(error_capture_data.captured_error);
@@ -3325,7 +3843,29 @@ public:
         }
 #endif
 
+        // What the memory fit decided travels back in the load result, for the
+        // API and the UI (fit_report.h).
+        // So do the devices the model is on and what each patch switch does on
+        // them (patch_report.h).
+        {
+            nlohmann::json metadata = nlohmann::json::object();
+            const nlohmann::json fit = memory_fit_report(params);
+            if (!fit.is_null()) {
+                LOG_INF("memory fit: %s\n", fit.dump().c_str());
+                metadata["memory_fit"] = fit;
+            }
+            const nlohmann::json defaults = engine_defaults_report(fit);
+            if (!defaults.is_null()) {
+                LOG_INF("engine defaults: %s\n", defaults.dump().c_str());
+                metadata["engine_defaults"] = defaults;
+            }
+            if (!metadata.empty()) {
+                result->set_metadata(metadata.dump());
+            }
+        }
+
         //ctx_server.init();
+        load_progress.finish();
         result->set_message("Loading succeeded");
         result->set_success(true);
         loaded_model = true;
@@ -3513,6 +4053,9 @@ public:
                 bool has_grammar_from_go = data.contains("grammar") &&
                     data["grammar"].is_string() &&
                     !data["grammar"].get<std::string>().empty();
+                if (apply_template_response_format(request->metadata(), ctx_server.impl->chat_params.use_jinja, data)) {
+                    has_grammar_from_go = false;
+                }
 
                 SRV_INF("[TOOLS DEBUG] PredictStream: has_grammar_from_go=%d, data.contains(\"tools\")=%d, data.contains(\"grammar\")=%d\n",
                         has_grammar_from_go ? 1 : 0,
@@ -3897,6 +4440,7 @@ public:
                 reply.set_tokens(res_json.value("tokens_predicted", 0));
                 reply.set_prompt_tokens(res_json.value("tokens_evaluated", 0));
             }
+            reply.set_cached_tokens(llama_grpc::cached_tokens_from_result_json(res_json));
 
             // Timings: present as top-level "timings" in both formats
             if (res_json.contains("timings")) {
@@ -4122,6 +4666,9 @@ public:
                 bool has_grammar_from_go = data.contains("grammar") &&
                     data["grammar"].is_string() &&
                     !data["grammar"].get<std::string>().empty();
+                if (apply_template_response_format(request->metadata(), ctx_server.impl->chat_params.use_jinja, data)) {
+                    has_grammar_from_go = false;
+                }
 
                 SRV_INF("[TOOLS DEBUG] Predict: has_grammar_from_go=%d, data.contains(\"tools\")=%d, data.contains(\"grammar\")=%d\n",
                         has_grammar_from_go ? 1 : 0,
@@ -4510,6 +5057,7 @@ public:
                 reply->set_message(completion_text);
                 reply->set_tokens(tokens_predicted);
                 reply->set_prompt_tokens(tokens_evaluated);
+                reply->set_cached_tokens(llama_grpc::cached_tokens_from_result_json(result_json));
 
                 // Timings: present in both formats as a top-level "timings" object
                 if (result_json.contains("timings")) {

@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef, useState } from 'react'
+import { useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { renderMarkdown, highlightAll } from '../../utils/markdown'
 import { toolLine, toolOutput } from '../../utils/chatThread'
@@ -11,7 +11,9 @@ import { toolLabel, formatDuration, runTimes } from '../../utils/toolLabels'
 import Icon from '../Icon'
 import { openChatFile } from './chatActions'
 // eslint-disable-next-line no-unused-vars
-import ChangeNote from './ChangeNote'
+import StreamingMarkdown from './StreamingMarkdown'
+// eslint-disable-next-line no-unused-vars
+import ChangeNote, { AddonChanges } from './ChangeNote'
 // eslint-disable-next-line no-unused-vars
 import ChatAppFrame from '../ChatAppFrame'
 // eslint-disable-next-line no-unused-vars
@@ -21,6 +23,7 @@ import TriggerChangeCard from './TriggerChangeCard'
 import CommandsConsentCard from './CommandsConsentCard'
 import NetworkConsentCard from './NetworkConsentCard'
 import { EgressCardsContext } from './egressCardsContext'
+import PrepProgress from './PrepProgress'
 import { providerTag } from '../../utils/chatCommands'
 import { useAddonTitle } from '../../addons/useAddonRegistry'
 
@@ -223,18 +226,26 @@ function Step({ state, duration, children, detail, defaultOpen = false, testId, 
 // eslint-disable-next-line no-unused-vars
 function Reasoning({ text, live }) {
   const ref = useRef(null)
+  // The thinking stream grows a piece at a time: parsing the whole text on
+  // every flush is the cost this avoids. While live the segmenter keeps the
+  // work proportional to the trailing block; the full parse and the highlight
+  // happen once, when it settles.
+  const html = useMemo(() => (live ? '' : renderMarkdown(text || '')), [text, live])
   useEffect(() => {
     if (!ref.current) return
     if (live) ref.current.scrollTop = ref.current.scrollHeight
     else highlightAll(ref.current)
   }, [text, live])
-  return (
-    <div
-      ref={ref}
-      className={`cx-think${live ? ' cx-think--live' : ''}`}
-      dangerouslySetInnerHTML={{ __html: renderMarkdown(text || '') }}
-    />
-  )
+  if (live) {
+    return (
+      <div ref={ref} className="cx-think cx-think--live">
+        <StreamingMarkdown text={text || ''} />
+      </div>
+    )
+  }
+  // Settled text keeps today's path exactly: the html on the fold itself, so
+  // the fold's direct-child spacing still applies to its blocks.
+  return <div ref={ref} className="cx-think" dangerouslySetInnerHTML={{ __html: html }} />
 }
 
 // A reasoning line of the transcript or of the live turn. Folded, it is one
@@ -278,11 +289,11 @@ function NoteLine({ text }) {
 // as a badge on the line, and the group opens on it. Each call is a step of the
 // group, with the input and the output one click away.
 // eslint-disable-next-line no-unused-vars
-function ToolGroup({ facts, label, live, children, duration }) {
+function ToolGroup({ facts, label, hasProgress = false, children, duration }) {
   const { t } = useTranslation('chat')
   const [manual, setManual] = useState(null)
   const running = facts.active >= 0
-  const open = manual ?? (facts.failed > 0 && !running)
+  const open = manual ?? (hasProgress || (facts.failed > 0 && !running))
   const state = running ? 'running' : facts.failed > 0 ? 'failed' : 'done'
   const icon = { running: 'spinner', done: 'check', failed: 'alert-circle' }[state]
   const text = running
@@ -398,14 +409,14 @@ function ToolStep({ text, duration, card }) {
 // is one line, a note is quiet commentary, a call is a line of its own, and
 // calls in a row group from GROUP_MIN calls (the same rule as the live turn).
 // A stored turn starts folded. Add-on changes, refusals and trigger proposals
-// are listed under the fold, so their buttons and reasons stay in sight.
+// are listed under the fold (one card per add-on, see AddonChanges), so their
+// buttons and reasons stay in sight.
 export function ActivityGroup({ items, id, proposalTick = 0, withProposals = true, failedHint = 0 }) {
+  const { chatId } = useContext(EgressCardsContext)
   const [expanded, setExpanded] = useState(false)
   const { t, i18n } = useTranslation('chat')
-  const { t: tc } = useTranslation('chats')
 
   if (!items || items.length === 0) return null
-  const changes = items.filter(item => item.role === 'tool' && (addonChange(item.text) || toolRefusal(item.text)))
   const icon = items.some(i => i.role === 'reasoning') ? 'lightbulb' : 'wrench'
   const { steps } = runTimes(items)
   const dur = (i) => (steps[i] !== null ? formatDuration(steps[i], t, i18n.language) : '')
@@ -449,7 +460,7 @@ export function ActivityGroup({ items, id, proposalTick = 0, withProposals = tru
       >
         {list}
       </FoldFrame>
-      {changes.map((item) => <ChangeNote key={`c-${item.seq}`} text={item.text} t={tc} />)}
+      <AddonChanges items={items} durations={steps} chatId={chatId} />
       <NetworkCards items={items} />
       {withProposals && <ActivityProposals items={items} proposalTick={proposalTick} />}
     </>
@@ -493,7 +504,7 @@ export function AppRow({ chatId, row, onSend }) {
   return (
     <div className="cx-row" data-testid="chat-app-row">
       <div className="cx-who cx-who--tool" title={name}><Icon name="puzzle" /><span className="cx-step__line"><ToolText label={label} /></span></div>
-      {!row.live && <ChangeNote text={row.m.text} t={tc} />}
+      {!row.live && <ChangeNote chatId={chatId} text={row.m.text} t={tc} />}
       {app ? <ChatAppFrame chatId={chatId} app={app} onSend={onSend} t={tc} /> : null}
       {!app && loading ? <div className="ch-app" data-testid="chat-app"><div className="ch-app__state">{tc('app.loading')}</div></div> : null}
       {!app && !loading && fallback !== undefined ? (
@@ -536,6 +547,7 @@ export function StreamingFlow({ live, renderText }) {
         testId="chat-step"
         split={label.file && Boolean(label.arg)}
         defaultOpen={state === 'failed'}
+        after={!ended && state === 'running' && tc.progress ? <PrepProgress className="prep-progress--step" label={tc.progress.message} percent={tc.progress.percent} /> : null}
         detail={<ToolDetail name={tc.name} summary={tc.summary} output={tc.output} />}
       >
         <ToolText label={label} />
@@ -580,7 +592,7 @@ export function StreamingFlow({ live, renderText }) {
             const activeTool = facts.active >= 0 ? e.tools[facts.active].tool : null
             const label = activeTool ? labelText(toolLabel(activeTool.name, activeTool.summary, ''), t) : ''
             return (
-              <ToolGroup key={e.key} facts={facts} label={label} live duration={facts.total !== null ? fmt(facts.total) : ''}>
+              <ToolGroup key={e.key} facts={facts} label={label} hasProgress={!ended && e.tools.some(x => x.tool.state === 'running' && x.tool.progress)} duration={facts.total !== null ? fmt(facts.total) : ''}>
                 {e.tools.map(toolRow)}
               </ToolGroup>
             )

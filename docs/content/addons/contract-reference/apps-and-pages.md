@@ -60,6 +60,11 @@ verified package, relayed from the owner, with `X-Content-Type-Options: nosniff`
 the manifest names. A stale generation, an unknown or hidden app and an app without a
 verified icon give the same 403.
 
+`glyph` is `/api/addons/apps/{id}/glyph?generation=N` when the manifest declares
+`ui.glyph` and the receipt verified it. The route has the rules and headers of the
+icon route. The UI uses the glyph as a CSS mask in the text colour in the chat
+composer buttons, and the outlined first letter of the title when there is none.
+
 ### Start and stop
 
 `POST /api/addons/apps/{id}/start` and `.../stop` take
@@ -436,7 +441,7 @@ the add-on's ID to decide.
 |---|---|---|
 | `network-policy` | On the add-on's **Settings** tab: the network of the commands it runs (limit, preset of a new chat, ports, extra registries, always allowed hosts, private networks, and the audit; see [Network access]({{% relref "/addons/catalogue/work/sandbox-settings#network-access" %}})). In the chat's Tools menu: the **Network** row, while the add-on runs the chat's commands, with a link to the add-on's Settings tab for an administrator. On a network card: the same link. | Be granted a host operation that covers `egress.check` (for example `devbox=egress.` in `LOCALAI_ADDON_HOST_OPS`) and declare [`capabilities.network`]({{% relref "/addons/contract-reference/manifest-extensions#network-capability" %}}). A manifest written before that field existed and declares a tool that replaces `bash` keeps the control. |
 | `tool-providers` | On the add-on's **Settings** tab: the rows of Settings > Tools for the built-in tools it replaces (who serves the tool, the choice when several add-ons replace it, and the switch of the built-in tool). | Declare at least one tool that replaces a built-in tool (`shadows`). |
-| `sandbox-profiles` | On the add-on's **Settings** tab: the policy of its [sandbox profiles]({{% relref "/addons/catalogue/work/sandbox-settings#sandbox-profiles" %}}) (the default profile, who may use each one, the memory and disk quota and the pins to the previous image). In the chat's Tools menu: the **Profile** row. | Declare [`execution.profiles`]({{% relref "/addons/catalogue/work/sandbox-settings#sandbox-profiles" %}}) on the tool that replaces `bash`. It needs no host operation. |
+| `sandbox-profiles` | On the add-on's **Settings** tab: the policy of its [sandbox profiles]({{% relref "/addons/catalogue/work/sandbox-settings#sandbox-profiles" %}}) (the default profile, who may use each one, the memory and disk quota and the pins to the previous image). In the chat's Tools menu: the **Profile** row. | Declare [`execution.profiles`]({{% relref "/addons/catalogue/work/sandbox-settings#sandbox-profiles" %}}) on the tool that replaces `bash`. It needs no host operation. Declare also `execution.customProfiles` (feature level 22) if the add-on can run profiles that an administrator adds. |
 
 The network controls read the durable policy from the add-on owner, not the
 frontend's runtime settings. The form displays the owner's revision. **Apply** sends
@@ -461,7 +466,8 @@ These controls do not change native add-on settings declared in `settings.sectio
 
 The apps list carries the controls in `ui.controls`, with only those the add-on is
 entitled to now. A control whose grant was removed is dropped from the list, without an
-error. Declaring a control grants nothing: the host operation, the limit and the audit
+error. `ui.requestedControls` lists the manifest declarations separately, so the UI can
+explain a restriction without offering an editor. Declaring a control grants nothing: the host operation, the limit and the audit
 work the same with or without it. A manifest without `ui.controls` is valid, and an add-on
 with a control has a **Settings** tab even when it declares no `settings.sections`.
 

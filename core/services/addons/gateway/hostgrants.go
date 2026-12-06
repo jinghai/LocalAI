@@ -103,15 +103,18 @@ const (
 	HostGrantsInvalidRequest    = "invalid_request"
 	HostGrantsNotFound          = "not_found"
 	HostGrantsConfirmation      = "confirmation_mismatch"
+	HostGrantsUnsigned          = addons.CauseUnsignedNotAcknowledged
 )
 
 // HostGrantsError is a refusal the owner decided. It travels in the reply
 // envelope with status 200, because typedError would map several of these
 // to other statuses than the routes answer.
 type HostGrantsError struct {
-	Type    string `json:"type"`
-	Message string `json:"message"`
-	Status  int    `json:"status"`
+	LockedReason string `json:"lockedReason,omitempty"`
+	Operation    string `json:"operation,omitempty"`
+	Type         string `json:"type"`
+	Message      string `json:"message"`
+	Status       int    `json:"status"`
 }
 
 func (e *HostGrantsError) Error() string { return e.Message }
@@ -207,15 +210,20 @@ type HostApproval struct {
 	Ops      []string
 	Revision uint64
 	Nonce    string
-	// FromIndex, Reviewed and Unpinned come from the owner's record of the
+	// These fields come from the owner's record of the
 	// preview, never from the request: see addons.HostApproval.
-	FromIndex bool
-	Reviewed  []string
-	Unpinned  bool
+	ReviewedSourceID, ReviewedSourceFingerprint, ReviewedSigner string
+	ReviewedOfficial                                            bool
+	SandboxDefaults                                             bool
+	AcknowledgeUnsigned                                         bool
+	FromIndex                                                   bool
+	Reviewed                                                    []string
+	Unpinned                                                    bool
 }
 
 // ReleaseAccess is what the verified, staged package of a release asks for.
 type ReleaseAccess struct {
+	SourceFingerprint       string
 	AddonID, Title, Version string
 	// Digest is the digest of the staged package.
 	Digest string
@@ -226,12 +234,24 @@ type ReleaseAccess struct {
 	// official and pins one.
 	Signer             string
 	Required, Optional []string
+	// CredentialHosts are the registry hosts the package asks to set
+	// credentials for.
+	CredentialHosts []string
+	// AcknowledgeUnsignedRequired: see addons.HostAccessRelease.
+	AcknowledgeUnsignedRequired bool
+	// Package is the library identity of the staged package.
+	Package string `json:"-"`
+	// Key is its grant key.
+	Key string `json:"-"`
 	// Installed is true when the add-on is installed already, so the release
 	// would be an upgrade.
-	Installed bool
+	Installed       bool
+	InstallDefaults []string
 	// FromIndex says the answer is the index hint, with no download;
 	// Unpinned says the index names no digest. See addons.HostAccessRelease.
 	FromIndex, Unpinned bool
+	// SignedSourceID is the library a signed file names, empty otherwise.
+	SignedSourceID string `json:"-"`
 }
 
 // PendingUpgrade is a candidate release that waits for approval.
@@ -247,6 +267,10 @@ type InstalledAccess struct {
 	State string
 	// Identity is the trusted identity of the installed package.
 	Identity string
+	// Package is its library identity; see hostgrants.Context.Package.
+	Package string
+	// Key is its grant key; see hostgrants.Context.Key.
+	Key string
 	// Generation and OperationID name the installed generation and the
 	// lifecycle operation that completed it. A new UI entry of an add-on
 	// that has none takes them, so the entry counts at once.
@@ -306,6 +330,10 @@ type HostGrantsApprove struct {
 	Ops      []string `json:"ops"`
 	Revision uint64   `json:"revision"`
 	Nonce    string   `json:"nonce"`
+	// AcknowledgeUnsigned confirms trust in an unsigned package that asks
+	// for control of the instance. Without it such a package is refused with
+	// unsigned_not_acknowledged.
+	AcknowledgeUnsigned bool `json:"acknowledgeUnsigned,omitempty"`
 }
 
 // HostGrantsInstallRequest is the body of POST /api/addons/host-grants/install.
@@ -409,8 +437,8 @@ type HostOpView struct {
 	At       string `json:"at,omitempty"`
 	By       string `json:"by,omitempty"`
 	Required bool   `json:"required,omitempty"`
-	// Hint is true in a preview when the operation was granted before an
-	// earlier uninstall, so the dialog may tick it. It grants nothing.
+	// Hint preselects a first-install default or a grant held before uninstall.
+	// It grants nothing; the administrator can untick the operation.
 	Hint bool `json:"hint,omitempty"`
 }
 
@@ -510,6 +538,12 @@ type HostGrantsPreviewView struct {
 	// index, with no download. The install then holds the add-on, and asks
 	// again, when its verified manifest requests anything not listed here.
 	FromIndex bool `json:"fromIndex,omitempty"`
+	// CredentialHosts are the registry hosts an approval of credentials.set
+	// covers.
+	CredentialHosts []string `json:"credentialHosts,omitempty"`
+	// AcknowledgeUnsignedRequired is true when the approval of this unsigned
+	// package must carry acknowledgeUnsigned.
+	AcknowledgeUnsignedRequired bool `json:"acknowledgeUnsignedRequired,omitempty"`
 }
 
 // HostGrantsAddonResult is the response of an edit.

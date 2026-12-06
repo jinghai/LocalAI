@@ -327,7 +327,10 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if h == nil {
 		return nil, errors.New("studio provider: no handler is set yet")
 	}
-	ctx, cancel := context.WithCancel(req.Context())
+	// Studio chooses and runs the tools of its model calls itself (agent
+	// grants, chat switches, the act gate), so the route must add none of its
+	// own (mcp.auto, metadata). Marked here so no caller can leave it out.
+	ctx, cancel := context.WithCancel(auth.WithoutServerTools(req.Context()))
 	req = req.Clone(ctx)
 	req.RequestURI = req.URL.RequestURI()
 	req.Host = req.URL.Host
@@ -354,12 +357,13 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		_ = pr.CloseWithError(ctx.Err())
 		return nil, ctx.Err()
 	}
+	stop := context.AfterFunc(ctx, func() { _ = pr.CloseWithError(ctx.Err()) })
 	return &http.Response{
 		Status:     fmt.Sprintf("%d %s", w.status, http.StatusText(w.status)),
 		StatusCode: w.status,
 		Proto:      "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
 		Header:  w.snapshot,
-		Body:    &body{r: pr, cancel: cancel},
+		Body:    &body{r: pr, cancel: func() { stop(); cancel() }},
 		Request: req,
 	}, nil
 }

@@ -3,6 +3,7 @@ package studio_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"sync"
 
@@ -22,12 +23,31 @@ import (
 // each bash call and answers the status tool.
 type profileAddons struct {
 	isolatedAddons
-	mu     sync.Mutex
-	opts   []contract.ExecutionCall
-	status string
+	mu       sync.Mutex
+	opts     []contract.ExecutionCall
+	status   string
+	prepared [][4]string
+	probes   int  // status reads without a chat
+	bounded  bool // the last of them had a deadline
+}
+
+// CallProvider is the call without a chat.
+func (p *profileAddons) CallProvider(ctx context.Context, _, name string, _ json.RawMessage) (string, error) {
+	if !strings.HasSuffix(name, "__status") {
+		return "", errors.New("not a status read")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.probes++
+	_, p.bounded = ctx.Deadline()
+	return p.status, nil
 }
 
 func (p *profileAddons) Call(ctx context.Context, user, conv, name string, args json.RawMessage) (string, error) {
+	// As the real broker: a chat call names its chat.
+	if conv == "" {
+		return "", errors.New("addon tool arguments are invalid")
+	}
 	if strings.HasSuffix(name, "__status") {
 		p.mu.Lock()
 		defer p.mu.Unlock()
@@ -39,6 +59,11 @@ func (p *profileAddons) Call(ctx context.Context, user, conv, name string, args 
 		p.mu.Unlock()
 	}
 	return p.isolatedAddons.Call(ctx, user, conv, name, args)
+}
+
+func (p *profileAddons) PrepareProfile(_ context.Context, user, conv, addon, profile string) error {
+	p.prepared = append(p.prepared, [4]string{user, conv, addon, profile})
+	return nil
 }
 
 func (p *profileAddons) lastOpts() contract.ExecutionCall {
@@ -84,6 +109,11 @@ type profileRig struct {
 }
 
 func newProfileRig(script func(workspace.Actor, string) []studiotest.ToolStep) *profileRig {
+	return newProfileRigWith(script, nil)
+}
+
+// newProfileRigWith is newProfileRig with a last word on the dependencies.
+func newProfileRigWith(script func(workspace.Actor, string) []studiotest.ToolStep, more func(*profileRig, *studio.Deps)) *profileRig {
 	r := &profileRig{fa: newProfileAddons(alice, "bob", "root"), pol: &sandboxpolicy.Policy{}, admn: map[string]bool{"root": true}}
 	f := newFiles()
 	r.f = f
@@ -107,6 +137,9 @@ func newProfileRig(script func(workspace.Actor, string) []studiotest.ToolStep) *
 			r.mu.Lock()
 			defer r.mu.Unlock()
 			return *r.pol, nil
+		}
+		if more != nil {
+			more(r, d)
 		}
 	})
 	return r
@@ -158,6 +191,29 @@ var _ = Describe("sandbox profiles", func() {
 		v, _ = r.svc.SandboxProfiles(context.Background(), alice, id)
 		Expect(v.Profile).To(Equal("media"))
 		Expect(v.Source).To(Equal(studio.ProfileFromDefault))
+	})
+
+	It("prepares only an authorized unpinned selection in an isolated chat", func() {
+		ctx := context.Background()
+		r := newProfileRig(nil)
+		id := create(r.svc, alice)
+		_, err := r.svc.SandboxProfiles(ctx, alice, id)
+		Expect(err).NotTo(HaveOccurred())
+		_, _, _, err = r.svc.SandboxProfileChoices(ctx, alice)
+		Expect(err).NotTo(HaveOccurred())
+		r.setPolicy(sandboxpolicy.Policy{Access: map[string]sandboxpolicy.Access{"heavy": {Roles: []string{"admin"}}}, PinPrevious: []string{"media"}})
+		Expect(r.svc.SetSandboxProfile(ctx, alice, id, "heavy")).To(MatchError(studio.ErrSandboxProfileNotAllowed))
+		Expect(r.svc.SetSandboxProfile(ctx, "bob", id, "base")).NotTo(Succeed())
+		Expect(r.svc.SetSandboxProfile(ctx, alice, id, "missing")).NotTo(Succeed())
+		Expect(r.svc.SetSandboxProfile(ctx, alice, id, "media")).To(Succeed())
+		Expect(r.svc.SetSandboxProfile(ctx, alice, id, "")).To(Succeed())
+		r.fa.mode = "host"
+		Expect(r.svc.SetSandboxProfile(ctx, alice, id, "base")).To(Succeed())
+		Expect(r.fa.prepared).To(BeEmpty())
+		r.fa.mode = "isolated"
+		r.setPolicy(sandboxpolicy.Policy{})
+		Expect(r.svc.SetSandboxProfile(ctx, alice, id, "heavy")).To(Succeed())
+		Expect(r.fa.prepared).To(Equal([][4]string{{alice, id, "sandbox", "heavy"}}))
 	})
 
 	It("refuses an unknown profile and a chat of another user", func() {
@@ -273,7 +329,7 @@ var _ = Describe("sandbox profiles", func() {
 		Expect(addon).To(Equal("sandbox"))
 		Expect(def).To(Equal("media"))
 		Expect(list).To(HaveLen(3))
-		addon, list, err = r.svc.AdminSandboxProfiles(context.Background(), "root")
+		addon, list, _, err = r.svc.AdminSandboxProfiles(context.Background(), "root")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(addon).To(Equal("sandbox"))
 		Expect(list[1].MemoryMiB).To(Equal(4096))

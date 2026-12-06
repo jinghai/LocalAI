@@ -10,7 +10,11 @@ import {
 import {
   MOE_CACHE_PRESETS, cacheLabel, isLlamaCppBackend, parseMoeOptions, setMoeOptions,
 } from '../../../utils/moePlacement'
+import { autofitWords, streamingWords } from '../../../utils/autofit'
+import { useLoadedModel } from '../../../hooks/useLoadedModel'
 import Icon from '../../Icon'
+// eslint-disable-next-line no-unused-vars
+import { Callout } from '../../ui'
 import './placement.css'
 // eslint-disable-next-line no-unused-vars
 import MemoryBar from '../MemoryBar'
@@ -41,6 +45,11 @@ export default function PlacementSection({ model, values, onChange, headerAction
   const devices = useMemo(() => devicesFrom(resources), [resources])
 
   const mode = placementMode(values.gpu_layers)
+  // What llama.cpp's memory fit decided for the loaded model. The line about
+  // the layers is Auto's; the one about the SSD is true of any placement.
+  const { status: loadStatus, fit: memoryFit } = useLoadedModel(model)
+  const autofit = mode === 'auto' ? autofitWords(memoryFit) : null
+  const streaming = streamingWords(memoryFit)
   const layers = estimateLayers(mode, values.gpu_layers)
   const contextValue = Number(values.context_size) > 0 ? Number(values.context_size) : 0
   const estimate = usePlacementEstimate({
@@ -281,6 +290,21 @@ export default function PlacementSection({ model, values, onChange, headerAction
         {noGpuReason && <p className="dk-hint placement__hint" data-testid="placement-nogpu">{noGpuReason}</p>}
         {mode === 'auto' && !noGpuReason && (
           <p className="dk-hint placement__hint" data-testid="placement-auto-hint">{t('placement.autoHint')}</p>
+        )}
+        {autofit && (
+          <p className="placement__hint placement__autofit" role="status" data-testid="placement-autofit">
+            <Icon name="cpu" className="placement__autofit-icon" />
+            <span>{t(autofit.key, autofit.values)}</span>
+          </p>
+        )}
+        {mode === 'auto' && loadStatus === 'unloaded' && devices.kind === 'gpu' && isLlamaCppBackend(values.backend) && (
+          <p className="dk-hint placement__hint" data-testid="placement-autofit-unloaded">{t('placement.autofitUnloaded')}</p>
+        )}
+        {streaming && (
+          <Callout tone="warn" icon="hard-drive" title={t('placement.streaming.title')} role="status" testId="placement-streaming">
+            {[t(streaming.lead.key, streaming.lead.values), streaming.cache && t(streaming.cache.key, streaming.cache.values), t(streaming.slow)]
+              .filter(Boolean).join(' ')}
+          </Callout>
         )}
         {resourcesError && !resources && (
           <p className="dk-hint placement__hint" role="status">{t('placement.noMachine')}</p>

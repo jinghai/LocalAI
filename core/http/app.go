@@ -283,6 +283,7 @@ func API(application *application.Application) (*echo.Echo, error) {
 		return nil, fmt.Errorf("invalid --trusted-proxies: %w", err)
 	}
 	e.IPExtractor = clientAddrs.Extractor()
+	e.SchemeExtractor = clientAddrs.SchemeExtractor()
 
 	// Set body limit
 	e.Use(middleware.BodyLimitWithConfig(middleware.BodyLimitConfig{
@@ -402,6 +403,13 @@ func API(application *application.Application) (*echo.Echo, error) {
 
 	// Custom logger middleware using xlog
 	e.Use(accessLog(application.ApplicationConfig().LogClient, clientAddrs))
+
+	// Trace export. Registered before Recover so a panicking handler unwinds
+	// through this middleware and still ends its span with an error status;
+	// registered after the access logger so the span covers the whole request
+	// including auth and routing. No-op unless OTEL_TRACES_EXPORTER asks for
+	// OTLP.
+	e.Use(httpMiddleware.OTelTracing())
 
 	// Recover middleware
 	if !application.ApplicationConfig().Debug {
@@ -584,6 +592,9 @@ func API(application *application.Application) (*echo.Echo, error) {
 		if err := routes.RegisterAddonUserSettingsRoutesFor(e, application, gate); err != nil {
 			return nil, fmt.Errorf("register the add-on user settings routes: %w", err)
 		}
+		if err := routes.RegisterAddonDelegationRoutesFor(e, application, gate); err != nil {
+			return nil, fmt.Errorf("register the add-on delegation routes: %w", err)
+		}
 	} else {
 		routes.RegisterAddonsUnavailable(e, "/api/addons")
 		// Sharing lives in the add-on owner's policy store, so it is off too.
@@ -669,6 +680,7 @@ func API(application *application.Application) (*echo.Echo, error) {
 		if err := application.RegisterAddonWorkspace(application.StudioFiles()); err != nil {
 			return nil, err
 		}
+		application.SetAddonRecommendations(localai.AddonRecommendations(localai.NewRecommendedModelsService(application.ApplicationConfig(), nil)))
 		if err := application.RegisterAddonEgress(); err != nil {
 			return nil, err
 		}
@@ -685,6 +697,9 @@ func API(application *application.Application) (*echo.Echo, error) {
 			return nil, err
 		}
 		if err := application.RegisterAddonConnector(); err != nil {
+			return nil, err
+		}
+		if err := application.RegisterAddonDelegated(); err != nil {
 			return nil, err
 		}
 	} else {

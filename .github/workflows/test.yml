@@ -47,6 +47,7 @@ on:
     tags: ['*', '!dev-master']
     paths:
       - 'core/**'
+      - '!core/http/react-ui/e2e/*.spec.js'
       - 'pkg/**'
       - 'cmd/**'
       - 'internal/**'
@@ -54,6 +55,7 @@ on:
       - 'backend/*.proto'
       - 'backend/*/*.proto'
       - 'addons/**'
+      - '!addons/sandbox/images/guest/python-requirements.txt'
       - 'tests/**'
       - 'configuration/**'
       - 'swagger/**'
@@ -174,7 +176,7 @@ jobs:
         run: PATH="$PATH:$HOME/go/bin" make test-e2e-platform
       - name: Upload coverage report
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-linux
           path: |

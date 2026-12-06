@@ -9,6 +9,7 @@ import (
 	"io"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -90,6 +91,10 @@ func (p *OSSettings) validate(goos, arch string) error {
 // IconTypes maps the extensions an icon may have to their media type.
 var IconTypes = map[string]string{".png": "image/png", ".webp": "image/webp", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
 
+// GlyphTypes maps the extensions a glyph may have to their media type. The
+// host uses the alpha of a glyph as a mask, so only types with alpha qualify.
+var GlyphTypes = map[string]string{".png": "image/png", ".webp": "image/webp"}
+
 type VersionRange struct {
 	Min uint64 `json:"min"`
 	Max uint64 `json:"max"`
@@ -139,7 +144,36 @@ func (r VersionRange) isHostAPI() bool {
 // through the tool search).
 // Level 12: capabilities.events (event types an add-on reports to watches) and
 // capabilities.connector.kinds[].actions (buttons on a message).
-const HostFeatureLevel uint64 = 12
+// Level 13: optional resource preparation actions and per-invocation progress readers.
+// Level 14: capabilities.ui.glyph (a one-colour mark the host draws in the
+// text colour, beside the tile icon).
+// Level 15: request.privacy (the incognito level of a call). It is not a
+// manifest field: an add-on declares the level to receive it, see
+// PrivacyFeatureLevel.
+// Level 16: capabilities.toolDefinitions[].chatFiles (a write tool saves files
+// into the folder of the chat that called it, with workspace.import).
+// Level 17: capabilities.credentialHosts (the registry hosts that
+// credentials.set may write).
+// Level 18: capabilities.ui.setup (the page an administrator is sent to until
+// the add-on says its setup is done).
+// Level 19: typed events (see EventFeatureLevel): the lifecycle "occurred" and
+// the icon, hint, fieldsVersion, fields, dynamicFields, setup, detect and
+// minIntervalSeconds of capabilities.events[].
+// Level 20: data (data.cache: folders of the data directory that a backup
+// leaves out, see DataFeatureLevel).
+// Level 21: what a tool does (toolDefinitions[].effects, output and
+// idempotent), capabilities.subscribes with the events.deliver op, the
+// idempotency key of a call (see ActionsFeatureLevel), and the setup items of
+// an event of type resource or with a path.
+// Level 22: capabilities.toolDefinitions[].execution.customProfiles (the
+// provider runs profiles an administrator added).
+const HostFeatureLevel uint64 = 22
+
+// CustomProfilesFeatureLevel is the feature level of execution.customProfiles.
+const CustomProfilesFeatureLevel uint64 = 22
+
+// SetupPageFeatureLevel is the feature level of capabilities.ui.setup.
+const SetupPageFeatureLevel uint64 = 18
 
 // BaseFeatureLevel is the level of a manifest that sets no featureLevel.
 const BaseFeatureLevel uint64 = 1
@@ -178,6 +212,37 @@ func (m Manifest) RequiredFeatureLevel() uint64 {
 // usedFeatureLevel is the lowest level that holds every optional field the
 // manifest uses.
 func (m Manifest) usedFeatureLevel() uint64 {
+	for _, d := range m.Capabilities.ToolDefinitions {
+		if d.Execution != nil && d.Execution.CustomProfiles {
+			return CustomProfilesFeatureLevel
+		}
+	}
+	if len(m.Capabilities.Subscribes) > 0 || slices.ContainsFunc(m.Capabilities.ToolDefinitions, ToolDefinition.usesActionDeclarations) || m.usesSetupActions() {
+		return ActionsFeatureLevel
+	}
+	if m.Data != nil {
+		return DataFeatureLevel
+	}
+	if m.usesTypedEvents() {
+		return EventFeatureLevel
+	}
+	if u := m.Capabilities.UI; u != nil && u.Setup != "" {
+		return SetupPageFeatureLevel
+	}
+	if len(m.Capabilities.CredentialHosts) > 0 {
+		return CredentialHostsFeatureLevel
+	}
+	if slices.ContainsFunc(m.Capabilities.ToolDefinitions, func(d ToolDefinition) bool { return d.ChatFiles }) {
+		return 16
+	}
+	if u := m.Capabilities.UI; u != nil && u.Glyph != "" {
+		return 14
+	}
+	for _, d := range m.Capabilities.ToolDefinitions {
+		if d.Preparation != nil || d.Progress {
+			return 13
+		}
+	}
 	if len(m.Capabilities.Events) > 0 || m.usesConnectorActions() {
 		return 12
 	}
@@ -296,6 +361,9 @@ type Manifest struct {
 	// and description of the add-on are translated by the language maps of
 	// ui.title and ui.description.
 	I18n map[string]Translation `json:"i18n,omitempty"`
+	// Data describes the data directory: the cache folders a backup leaves
+	// out (see datapaths.go). Feature level 13.
+	Data *DataSettings `json:"data,omitempty"`
 }
 type Capabilities struct {
 	Service bool     `json:"service,omitempty"`
@@ -364,6 +432,17 @@ type Capabilities struct {
 	// Events declare the event types the add-on reports with the
 	// events.emit host operation (see events.go). Feature level 12.
 	Events []EventDeclaration `json:"events,omitempty"`
+
+	// CredentialHosts are the registry hosts for which the add-on asks to set
+	// a username and password with credentials.set, as host or host:port
+	// names. An administrator's approval of the operation covers these hosts
+	// only. Feature level 17.
+	CredentialHosts []string `json:"credentialHosts,omitempty"`
+
+	// Subscribes lists the event types of other add-ons that this add-on
+	// reacts to (see eventsubscribe.go). The host delivers them with the op
+	// events.deliver of the /events route. Feature level 21.
+	Subscribes []EventSubscription `json:"subscribes,omitempty"`
 }
 
 // ResourceTools maps the host's UI-only resource management operations to
@@ -494,8 +573,18 @@ type UI struct {
 	// MainPage is the route the Apps surface opens. It must be one of Pages;
 	// without it the addon has no Open action.
 	MainPage string `json:"mainPage,omitempty"`
+	// Setup is the page an administrator is sent to from the home page until
+	// the add-on calls setup.complete. It must be one of Pages, so it can only
+	// name a page of this add-on, and works only with a setup. grant. Feature
+	// level 18.
+	Setup string `json:"setup,omitempty"`
 	// Icon is a packaged immutable image, never a URL.
 	Icon string `json:"icon,omitempty"`
+	// Glyph is an optional packaged image of the icon's mark alone: one
+	// colour on a transparent canvas. The host uses its alpha as a mask and
+	// draws it in the text colour, where a coloured tile would not fit (a chat
+	// composer button). Feature level 14.
+	Glyph string `json:"glyph,omitempty"`
 	// Title and Description are plain text, either one string or a map of
 	// BCP 47 language tag to string.
 	Title       *Localized `json:"title,omitempty"`
@@ -593,6 +682,12 @@ func ParseManifest(data []byte) (Manifest, error) {
 		}
 		m.Capabilities.ToolDefinitions[i].InputSchema = c
 	}
+	// The examples of event fields are raw JSON too, echoed the same way.
+	for i := range m.Capabilities.Events {
+		if err := compactEventExamples(m.Capabilities.Events[i].Fields); err != nil {
+			return m, err
+		}
+	}
 	// Parsing validates intrinsic constraints without imposing this machine's platform.
 	h := HostCompatibility{Host: m.Host.Min, API: m.API.Min, Protocol: m.Protocol.Min, DataFormat: m.DataFormat.Min, FeatureLevel: m.RequiredFeatureLevel(), OS: m.OS, Arch: m.Arch}
 	if m.Capabilities.UI != nil {
@@ -627,17 +722,26 @@ func ValidateManifest(m Manifest, h HostCompatibility) error {
 	if m.FeatureLevel > MaxFeatureLevel {
 		return fmt.Errorf("invalid featureLevel")
 	}
+	if e := m.validateCredentialHosts(); e != nil {
+		return e
+	}
 	if used := m.usedFeatureLevel(); m.RequiredFeatureLevel() < used {
 		return fmt.Errorf("the manifest uses a field of feature level %d and must declare featureLevel %d", used, used)
 	}
 	if need := m.RequiredFeatureLevel(); need > h.EffectiveFeatureLevel() {
 		return &FeatureLevelRefusal{Need: need, Host: h.EffectiveFeatureLevel()}
 	}
+	if e := m.Data.validate(); e != nil {
+		return e
+	}
 	c := m.Capabilities
 	if (!c.Service && len(c.Tools) == 0 && c.UI == nil && c.Connector == nil) || !uniqueIDs(c.Tools) {
 		return fmt.Errorf("invalid capabilities")
 	}
 	for _, d := range c.ToolDefinitions {
+		if d.Preparation != nil && slices.Contains(c.AdminTools, d.Name) {
+			return fmt.Errorf("tool %s: an administrator tool cannot serve preparation", d.Name)
+		}
 		if d.Kind == ToolKindAction && !c.Actions {
 			return fmt.Errorf("tool %s is an action tool but the add-on does not declare actions", d.Name)
 		}
@@ -659,6 +763,9 @@ func ValidateManifest(m Manifest, h HostCompatibility) error {
 		return e
 	}
 	if e := validateEvents(m.ID, c); e != nil {
+		return e
+	}
+	if e := validateSubscriptions(m.ID, c, m); e != nil {
 		return e
 	}
 	if e := validateUserSettings(c.UserSettings); e != nil {
@@ -704,6 +811,9 @@ func ValidateManifest(m Manifest, h HostCompatibility) error {
 		if !relativePath(u.Entry) || !u.SDK.accepts(h.SDK) || !uniqueIDs(u.Pages) || !uniqueIDs(u.Navigation) {
 			return fmt.Errorf("invalid or incompatible UI")
 		}
+		if u.Setup != "" && !slices.Contains(u.Pages, u.Setup) {
+			return fmt.Errorf("ui.setup must be one of ui.pages")
+		}
 		seen := map[string]bool{u.Entry: true}
 		for _, css := range u.CSS {
 			if !relativePath(css) || seen[css] {
@@ -714,6 +824,12 @@ func ValidateManifest(m Manifest, h HostCompatibility) error {
 		if u.Icon != "" {
 			if !ValidIconPath(u.Icon) || seen[u.Icon] {
 				return fmt.Errorf("invalid UI icon")
+			}
+			seen[u.Icon] = true
+		}
+		if u.Glyph != "" {
+			if !ValidGlyphPath(u.Glyph) || seen[u.Glyph] {
+				return fmt.Errorf("invalid UI glyph")
 			}
 		}
 		if u.Title != nil && !u.Title.valid(MaxTitleChars) || u.Description != nil && !u.Description.valid(MaxDescriptionChars) {
@@ -747,6 +863,12 @@ var languageTag = regexp.MustCompile(`^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,3}$`)
 // image type. A URL, an absolute path and a traversal never are.
 func ValidIconPath(p string) bool {
 	return len(p) <= maxAssetPath && IconTypes[strings.ToLower(path.Ext(p))] != "" && relativePath(p)
+}
+
+// ValidGlyphPath reports whether p is a package-relative path of an image
+// type with alpha. A URL, an absolute path and a traversal never are.
+func ValidGlyphPath(p string) bool {
+	return len(p) <= maxAssetPath && GlyphTypes[strings.ToLower(path.Ext(p))] != "" && relativePath(p)
 }
 
 // ValidPlainText reports whether s is non-empty display text of at most max
@@ -865,4 +987,15 @@ func walkJSON(d *json.Decoder, depth int) error {
 	}
 	_, err = d.Token()
 	return err
+}
+
+// usesSetupActions reports whether a setup item of an event uses a field of
+// ActionsFeatureLevel.
+func (m Manifest) usesSetupActions() bool {
+	for _, d := range m.Capabilities.Events {
+		if slices.ContainsFunc(d.Setup, EventSetup.usesActions) {
+			return true
+		}
+	}
+	return false
 }

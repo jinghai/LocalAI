@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"text/template"
+	"time"
 
 	"github.com/mudler/LocalAI/core/schema"
 	"github.com/mudler/LocalAI/core/services/routing/piipattern"
@@ -75,6 +76,12 @@ type ModelConfig struct {
 	// batchFromHardware marks a Batch that ApplyHardwareDefaults wrote, so a
 	// later consumer can tell it from a `batch:` the user set.
 	batchFromHardware bool `yaml:"-" json:"-"`
+	// threadsDefaulted marks Threads written by SetDefaults from the
+	// application default, not set by a `threads:` of the model.
+	threadsDefaulted bool `yaml:"-" json:"-"`
+	// autoContextTarget is the window the automatic context size aimed at
+	// when it chose ContextSize (ContextAutoSized), 0 otherwise.
+	autoContextTarget int `yaml:"-" json:"-"`
 	// recurrentState is the per-sequence recurrent state of a hybrid or
 	// recurrent model from its GGUF header (0 otherwise), which
 	// ApplyHardwareDefaults counts per slot and per context checkpoint.
@@ -138,6 +145,9 @@ type ModelConfig struct {
 	functionCallString, functionCallNameString string         `yaml:"-" json:"-"`
 	ResponseFormat                             string         `yaml:"-" json:"-"`
 	ResponseFormatMap                          map[string]any `yaml:"-" json:"-"`
+	// ResponseFormatGrammar reports whether Grammar was compiled from
+	// ResponseFormatMap rather than supplied explicitly or generated for tools.
+	ResponseFormatGrammar bool `yaml:"-" json:"-"`
 
 	// MediaMarker is the runtime-discovered multimodal marker the backend expects
 	// in the prompt (e.g. "<__media__>" or a random "<__media_<rand>__>" picked by
@@ -191,6 +201,13 @@ type ModelConfig struct {
 
 	Description string `yaml:"description,omitempty" json:"description,omitempty"`
 	Usage       string `yaml:"usage,omitempty" json:"usage,omitempty"`
+
+	// LoadTimeout is how long the backend's LoadModel may run without progress
+	// (a Go duration, for example "40m"), in distributed mode. It replaces the
+	// budget derived from the checkpoint size and LOCALAI_NATS_MODEL_LOAD_TIMEOUT
+	// for this model. A backend that reports load progress extends it while
+	// the progress moves. Empty keeps the derived budget.
+	LoadTimeout string `yaml:"load_timeout,omitempty" json:"load_timeout,omitempty"`
 	Disabled    *bool  `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 	Pinned      *bool  `yaml:"pinned,omitempty" json:"pinned,omitempty"`
 
@@ -239,7 +256,7 @@ type CompressionConfig struct {
 
 // @Description Admission-control limits applied per request. The
 // admission middleware enforces these before invoking the handler;
-// requests that exceed a limit get 503 with a Retry-After hint so
+// requests that exceed a limit get 429 with a Retry-After hint so
 // clients back off rather than pile on. Per-model so cloud passthroughs
 // can have a stricter ceiling than local models.
 type LimitsConfig struct {
@@ -2094,6 +2111,7 @@ func (cfg *ModelConfig) SetDefaults(opts ...ConfigLoaderOption) {
 
 	if cfg.Threads == nil {
 		cfg.Threads = &threads
+		cfg.threadsDefaulted = true
 	}
 
 	if cfg.F16 == nil {
@@ -2149,7 +2167,48 @@ func (cfg *ModelConfig) SetDefaults(opts ...ConfigLoaderOption) {
 // and '_'. Validate runs for every request, so it is compiled once.
 var backendNameRe = regexp.MustCompile(`^[a-zA-Z0-9-_]+$`)
 
+// DirectModelURLDownload returns the download_files entry that stands in for
+// a direct http(s) URL in parameters.model, and true when the config needs
+// one: the backend opens one local file (LoadsLocalModelFile), the config
+// declares no artifacts, and the URL is one preload leaves alone.
+//
+// Preload downloads only references it can resolve to a file
+// (huggingface://, github://, ...). A plain URL resolves to itself and is
+// kept on purpose, because backends such as mlx or vllm fetch the URL or
+// repository themselves (#7460). For a single-file backend that URL can
+// never load: the backend gets it joined onto the models path.
+func (c *ModelConfig) DirectModelURLDownload() (File, bool) {
+	if len(c.Artifacts) > 0 || !LoadsLocalModelFile(c.Backend) {
+		return File{}, false
+	}
+	uri := downloader.URI(c.Model)
+	if !uri.LooksLikeHTTPURL() || uri.ResolveURL() != c.Model {
+		return File{}, false
+	}
+	fileName, _ := uri.FilenameFromUrl()
+	return File{Filename: fileName, URI: uri}, true
+}
+
+// directModelURLError refuses the configs DirectModelURLDownload matches and
+// tells the operator the form that works, instead of a load failure on every
+// request.
+func (c *ModelConfig) directModelURLError() error {
+	f, ok := c.DirectModelURLDownload()
+	if !ok {
+		return nil
+	}
+	return fmt.Errorf("parameters.model is a URL (%s), but backend %q loads a local file and LocalAI does not download a URL given there; "+
+		"list the URL under download_files and set the model to its file name: "+
+		"download_files: [{filename: %s, uri: %s}] and parameters: {model: %s}",
+		c.Model, c.Backend, f.Filename, c.Model, f.Filename)
+}
+
 func (c *ModelConfig) Validate() (bool, error) {
+	if c.LoadTimeout != "" {
+		if d, err := time.ParseDuration(c.LoadTimeout); err != nil || d <= 0 {
+			return false, fmt.Errorf("load_timeout: %q is not a positive duration such as \"40m\"", c.LoadTimeout)
+		}
+	}
 	for _, operation := range c.ThreeDOperations() {
 		for _, parameter := range operation.Parameters {
 			if parameter.Default != "" {
@@ -2230,6 +2289,10 @@ func (c *ModelConfig) Validate() (bool, error) {
 	}
 
 	if err := c.validateProfileFields(); err != nil {
+		return false, err
+	}
+
+	if err := c.directModelURLError(); err != nil {
 		return false, err
 	}
 
@@ -3004,6 +3067,22 @@ func (c *ModelConfig) warnRemovedAgentOptions() {
 		xlog.Warn("Deprecated agent options are ignored: the chats loop has no planning, plan re-evaluation, loop detection or reasoning switch",
 			"model", c.Name, "file", c.modelConfigFile, "options", strings.Join(removed, ", "))
 	}
+}
+
+// ThreadsAreDefault reports whether the thread count comes from the
+// application default rather than a `threads:` of the model.
+func (c *ModelConfig) ThreadsAreDefault() bool {
+	return c.threadsDefaulted
+}
+
+// AutoContextTargetUsed returns the window the automatic context size aimed at
+// when it chose the context size of this model, or 0 when the context size
+// was not chosen that way.
+func (c *ModelConfig) AutoContextTargetUsed() int {
+	if !c.ContextAutoSized {
+		return 0
+	}
+	return c.autoContextTarget
 }
 
 // BatchIsManaged reports whether the physical batch is a LocalAI default

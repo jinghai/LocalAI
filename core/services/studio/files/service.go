@@ -32,8 +32,11 @@ var ErrUnavailable = errors.New("files are off")
 
 // Service gives each user a personal folder in a workspace store.
 type Service struct {
-	ws     workspace.Store
-	reason string
+	outputMu    sync.Mutex // serializes retained-output quota admission on the designated add-on owner
+	outputs     OutputStore
+	outputQuota int64
+	ws          workspace.Store
+	reason      string
 
 	mu    sync.Mutex
 	homes map[string]bool // principals whose home is known to exist
@@ -44,6 +47,10 @@ type Service struct {
 	blobs BlobOpener // nil: earlier versions cannot be read
 
 	maxFileSize int64 // the largest upload the server takes, in bytes; 0: no limit known
+
+	// addonAccess is the per-user add-on check (WithAddonAccess); nil
+	// allows every add-on.
+	addonAccess AddonAccess
 
 	// index holds the text of the documents, for search and read_file. Nil:
 	// documents are found by name only.

@@ -6,8 +6,9 @@
 // credential is sent, so a machine that presents another key never sees the
 // password.
 //
-// A session has no terminal, no standard input and no environment variables.
-// There is no shell, file transfer, port forwarding, agent forwarding or jump
+// A session has no terminal and no environment variables. Standard input is
+// used only by the file upload, which sends the bytes of one file.
+// There is no interactive shell, port forwarding, agent forwarding or jump
 // host. The credential never appears in an error built here.
 package sshclient
 
@@ -173,6 +174,7 @@ type Result struct {
 	StdoutTruncated bool
 	StderrTruncated bool
 	TimedOut        bool
+	Cancelled       bool
 	Duration        time.Duration
 }
 
@@ -182,13 +184,32 @@ type Result struct {
 // and the result holds the output so far with TimedOut set: the command may
 // keep running on the host.
 func (c *Conn) Run(ctx context.Context, command string, timeout time.Duration, onStart func() error, scrub func(string) string) (Result, error) {
+	return c.RunCaptured(ctx, command, timeout, onStart, scrub, nil, nil)
+}
+
+// RunCaptured also drains each raw stream to its streaming scrubber. Writers
+// must accept all bytes even if their retained-output quota is exhausted.
+func (c *Conn) RunCaptured(ctx context.Context, command string, timeout time.Duration, onStart func() error, scrub func(string) string, stdout, stderr io.Writer) (Result, error) {
+	return c.RunWithInput(ctx, command, nil, timeout, onStart, scrub, stdout, stderr)
+}
+
+// RunWithInput is RunCaptured with standard input: stdin is sent to the
+// command and then closed. A nil stdin sends nothing, as for Run.
+func (c *Conn) RunWithInput(ctx context.Context, command string, stdin io.Reader, timeout time.Duration, onStart func() error, scrub func(string) string, stdout, stderr io.Writer) (Result, error) {
 	sess, err := c.client.NewSession()
 	if err != nil {
 		return Result{}, ErrNoSession
 	}
 	defer func() { _ = sess.Close() }()
 	out, errw := &capture{}, &capture{}
+	sess.Stdin = stdin
 	sess.Stdout, sess.Stderr = out, errw
+	if stdout != nil {
+		sess.Stdout = io.MultiWriter(out, stdout)
+	}
+	if stderr != nil {
+		sess.Stderr = io.MultiWriter(errw, stderr)
+	}
 	if onStart != nil {
 		if err := onStart(); err != nil {
 			return Result{}, err
@@ -212,12 +233,15 @@ func (c *Conn) Run(ctx context.Context, command string, timeout time.Duration, o
 		c.Close()
 		<-done
 	case <-ctx.Done():
-		res.TimedOut = true
+		res.Cancelled = true
 		c.Close()
 		<-done
 	}
 	res.Duration = time.Since(started)
-	if !res.TimedOut {
+	if ctx.Err() != nil && waitErr != nil {
+		res.Cancelled = true
+	}
+	if !res.TimedOut && !res.Cancelled {
 		var exit *ssh.ExitError
 		var missing *ssh.ExitMissingError
 		switch {

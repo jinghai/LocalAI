@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { SETTINGS_VIEW, addonSettingsAddress, legacySectionTarget, paneView } from '../../src/utils/addonSettings.js'
 import {
-  HOST_CONTROL_IDS, NETWORK_POLICY, NETWORK_POLICY_FIELDS, TOOL_PROVIDERS, appsWithControl, controlsOf, hasAddonSettings, hasControl, ownedByControl,
+  HOST_CONTROL_IDS, NETWORK_POLICY, NETWORK_POLICY_FIELDS, TOOL_PROVIDERS, appsWithControl, controlsOf, hasAddonSettings, hasControl, networkControlRestricted, ownedByControl,
 } from '../../src/addons/hostControls.js'
 import { FIELD_BY_KEY, getValue, isChanged } from '../../src/utils/settingsSchema.js'
 import { THEME_TOKENS } from '../../src/addons/sdk.js'
@@ -47,6 +47,12 @@ test('add-on settings: the host draws the controls the apps list gives an add-on
   assert.deepEqual(controlsOf(null), [])
   assert.equal(hasControl(devbox, NETWORK_POLICY), true)
   assert.equal(hasControl(devbox, TOOL_PROVIDERS), false)
+  const restricted = { ...devbox, ui: ui([], { requestedControls: [NETWORK_POLICY] }) }
+  assert.equal(networkControlRestricted(restricted), true)
+  assert.equal(hasAddonSettings(restricted), true)
+  assert.equal(hasControl(restricted, NETWORK_POLICY), false)
+  assert.equal(networkControlRestricted({ ...devbox, ui: ui([NETWORK_POLICY], { requestedControls: [NETWORK_POLICY] }) }), false)
+  assert.equal(networkControlRestricted(plain), false)
   // A control gives the add-on a Settings tab, as its own section does.
   assert.equal(hasAddonSettings(devbox), true)
   assert.equal(hasAddonSettings(plain), false)
@@ -103,7 +109,7 @@ test('add-on settings: the SDK settings kit is the host\'s, registered for every
     assert.match(components, new RegExp(`export function ${name}\\(`), name)
     assert.match(services, new RegExp(`\\b${name}\\b`), name)
   }
-  for (const cls of ['ad-kit-section', 'ad-kit-field', 'ad-kit-choice__option', 'ad-kit-row', 'ad-kit-code', 'ad-slot--block']) {
+  for (const cls of ['ao-kit-section', 'ao-kit-field', 'ao-kit-choice__option', 'ao-kit-row', 'ao-kit-code', 'ao-slot--block']) {
     assert.ok(shell.includes(`.${cls}`), cls)
   }
   // Every token an add-on gets is a custom property the theme defines.

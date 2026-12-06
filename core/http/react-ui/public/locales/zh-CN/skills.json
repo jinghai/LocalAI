@@ -24,7 +24,7 @@
     "invalid": "已跳过：不是有效的技能",
     "invalidWhy": "已跳过此技能：{{reason}}",
     "shadowed": "被 {{layer}} 技能隐藏",
-    "shadowedLong": "被同名的 {{layer}} 技能隐藏",
+    "shadowedLong": "被 {{layer}} 中的同名技能隐藏",
     "providedBy": "由 {{name}} 提供",
     "proposedBy": "由 {{name}} 提出并经你确认。仅该智能体使用。",
     "replacedBy": "已被 {{name}} 替换",
@@ -39,9 +39,9 @@
   "empty": {
     "title": "未找到技能",
     "text": "创建或导入一个技能以开始。",
-    "stepWrite": "编写一个技能：一个名称、一句说明何时使用的描述，以及具体指令。",
-    "stepTry": "在列表中查看它：会显示谁在使用以及内容是什么。",
-    "stepAdd": "需要使用时，把它添加到智能体。"
+    "stepWrite": "编写技能：填写名称、适用场景说明和具体指令。",
+    "stepTry": "在列表中检查：其中显示使用者和技能内容。",
+    "stepAdd": "需要使用时，将其添加到智能体。"
   },
   "toasts": {
     "loadFailed": "加载技能失败",
@@ -53,7 +53,7 @@
     "label": "显示",
     "all": "全部",
     "used": "已使用",
-    "unused": "未使用"
+    "unused": "尚未使用"
   },
   "list": {
     "label": "技能",
@@ -64,21 +64,21 @@
     "menu": "{{name}} 的操作"
   },
   "pane": {
-    "back": "全部技能",
-    "pick": "选择一个技能查看其内容和使用者。",
+    "back": "所有技能",
+    "pick": "选择技能以查看其内容和使用情况。",
     "tabs": "技能分区",
     "tab": {
       "overview": "概览",
       "instructions": "指令"
     },
-    "tokens": "约 {{count}} 个 token",
+    "tokens": "约 {{count}} 个词元",
     "tokensTitle": "估算方式：字符数除以四",
-    "tokensExplain": "只有任务与描述相符时，聊天才会读取技能，在此之前不占用任何内容。读取时约占 {{count}} 个 token（估算）。",
-    "noContent": "此技能没有指令内容。",
-    "startsWith": "开头为",
-    "showAll": "显示全部指令",
+    "tokensExplain": "聊天仅在任务匹配技能描述时读取技能，此前不会增加上下文。读取时约占 {{count}} 个词元（估算值）。",
+    "noContent": "此技能没有指令。",
+    "startsWith": "开头内容",
+    "showAll": "显示所有指令",
     "loading": "加载中...",
-    "loadFailed": "无法读取此技能。"
+    "loadFailed": "无法读取技能。"
   },
   "layers": {
     "label": "层级",
@@ -91,17 +91,17 @@
     "project": "项目"
   },
   "edit": {
-    "back": "返回技能",
+    "back": "返回技能列表",
     "titleNew": "新技能",
     "titleEdit": "编辑：{{name}}",
     "basic": "基本信息",
     "content": "内容",
     "layer": "层级",
-    "layerHelp": "“个人”只有你能用。“共享”所有用户都可读取。",
-    "name": "名称（仅小写字母和连字符）",
-    "nameLocked": "名称创建后不可更改。",
+    "layerHelp": "个人技能仅属于你自己，共享技能可供所有用户读取。",
+    "name": "名称（仅限小写字母和连字符）",
+    "nameLocked": "名称创建后无法更改。",
     "description": "描述（何时使用）",
-    "descriptionHelp": "聊天会读取这一行来判断此技能是否适合当前任务。",
+    "descriptionHelp": "聊天通过这段说明判断技能是否适用于当前任务。",
     "body": "技能内容（Markdown）",
     "cancel": "取消",
     "save": "保存更改",
@@ -109,7 +109,7 @@
     "saving": "保存中...",
     "created": "技能已创建",
     "updated": "技能已更新",
-    "required": "名称和描述为必填项",
+    "required": "必须填写名称和描述",
     "saveFailed": "保存失败",
     "loadFailed": "加载技能失败",
     "readOnly": "此技能在这里是只读的。内置技能随服务器提供，来自你文件的技能请在“文件”中修改。",

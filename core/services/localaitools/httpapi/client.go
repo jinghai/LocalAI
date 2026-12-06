@@ -925,6 +925,9 @@ func (c *Client) SetNodeLimits(ctx context.Context, req localaitools.SetNodeLimi
 		if req.ModelSwap != nil {
 			body["model_swap"] = *req.ModelSwap
 		}
+		if req.DistributedMemoryEviction != nil {
+			body["distributed_memory_eviction"] = *req.DistributedMemoryEviction
+		}
 		err = c.do(ctx, http.MethodPut, routeNodeLimits(req.NodeID), body, &out)
 	}
 	if err != nil {
@@ -1014,6 +1017,8 @@ type brandingResponse struct {
 	LogoURL           string `json:"logo_url"`
 	LogoHorizontalURL string `json:"logo_horizontal_url"`
 	FaviconURL        string `json:"favicon_url"`
+	AccentLight       string `json:"accent_light"`
+	AccentDark        string `json:"accent_dark"`
 }
 
 func (c *Client) GetBranding(ctx context.Context) (*localaitools.Branding, error) {

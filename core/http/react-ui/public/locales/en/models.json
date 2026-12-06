@@ -1,6 +1,6 @@
 {
   "lifecycle": {
-    "update": {"update": "Update available", "edited": "Update available, needs your choices", "updating": "Upgrading", "failed": "Upgrade failed", "held": "Held at this version"},
+    "update": {"update": "Update available", "edited": "Update available, needs your choices", "updating": "Upgrading", "failed": "Upgrade failed", "held": "Held at this version", "adopt": "No gallery recorded, adopt it"},
     "supporting": "Find a model that fits this machine, install it, and look after the ones you have.",
     "title": "Models",
     "navLabel": "Model lifecycle",
@@ -30,7 +30,8 @@
     "toasts": {
       "loaded": "Loaded {{model}}", "stopped": "Stopped {{model}}", "enabled": "Enabled {{model}}",
       "disabled": "Disabled {{model}}", "pinned": "Pinned {{model}}", "unpinned": "Unpinned {{model}}",
-      "deleted": "Deleted {{model}}", "reloaded": "Model configs reloaded"
+      "deleted": "Deleted {{model}}", "reloaded": "Model configs reloaded",
+      "deleteQueued": "The delete of {{model}} is queued. It starts when the model operations that run now end, and the files stay on disk until then. Activity shows its progress."
     },
     "confirm": {
       "stopTitle": "Stop Model", "stopMessage": "Stop model {{model}}?",
@@ -524,6 +525,8 @@
       "removing_other": "Deleting {{count}} models...",
       "removed_one": "Deleted {{count}} model.",
       "removed_other": "Deleted {{count}} models.",
+      "queued_one": "The delete of {{models}} is queued. It starts when the model operations that run now end, and the files stay on disk until then. Activity shows its progress.",
+      "queued_other": "The delete of {{count}} models is queued: {{models}}. It starts when the model operations that run now end, and the files stay on disk until then. Activity shows its progress.",
       "failed": "Could not delete {{model}}: {{message}}",
       "skipped": "Not deleted, because they were loaded in the meantime: {{models}}",
       "abandoned_one": "You left the page, so {{count}} model was not deleted.",
@@ -741,15 +744,35 @@
     }
   },
   "placement": {
+    "autofitUnloaded": "Load the model to see where llama.cpp places it.",
+    "autofit": {
+      "some": "Placement chosen by llama.cpp: {{gpu}} of {{total}} layers on the GPU.",
+      "all": "Placement chosen by llama.cpp: all {{total}} layers on the GPU.",
+      "someMoe": "Placement chosen by llama.cpp: {{gpu}} of {{total}} layers on the GPU, experts of {{moe}} layers in system memory.",
+      "allMoe": "Placement chosen by llama.cpp: all {{total}} layers on the GPU, experts of {{moe}} layers in system memory.",
+      "cpu": "Placement chosen by llama.cpp: all {{total}} layers on the CPU.",
+      "failed": "Auto could not place the model, so the load used the values of the model file: {{reason}}",
+      "failedNoReason": "Auto could not place the model, so the load used the values of the model file.",
+      "error": "Auto could not measure the model: {{reason}}",
+      "errorNoReason": "Auto could not measure the model."
+    },
+    "streaming": {
+      "title": "Disk streaming is on.",
+      "noFit": "The model needs {{need}} of system memory and {{avail}} are available, so experts are read from the SSD.",
+      "on": "Streaming is set to On, so experts are read from the SSD even when the model fits in memory.",
+      "plain": "Experts are read from the SSD.",
+      "cache": "The expert cache on the GPU is {{size}}.",
+      "slow": "Expect slower replies."
+    },
     "title": "Placement",
     "runOn": "Run this model on",
     "modes": {
       "cpu": "CPU only",
-      "auto": "Auto",
+      "auto": "Auto (recommended)",
       "custom": "Custom",
       "autoWrites": "writes nothing"
     },
-    "autoHint": "gpu_layers stays unset. LocalAI then asks for every layer on the GPU, and the llama.cpp engine lowers that to what fits. Other engines read an unset value as their own default.",
+    "autoHint": "LocalAI leaves the layer count to llama.cpp, which puts every layer on the GPU when it fits and fewer when it does not. gpu_layers stays unset. Other engines read an unset value as their own default.",
     "noGpu": "No GPU was found, so this model runs on the CPU.",
     "noMachine": "This machine's memory could not be read, so there is no memory view.",
     "layers": "GPU layers",
@@ -960,5 +983,51 @@
     "toastDone_other": "Connected {{name}}. Added {{count}} models.",
     "toastSkipped": "{{count}} model was not added.",
     "toastSkipped_other": "{{count}} models were not added."
+  },
+  "host": {
+    "chipAria": "Your host: {{summary}}. Show the memory, GPU and disk.",
+    "gpu": "GPU",
+    "memory": "Memory",
+    "disk": "Disk",
+    "noGpu": "None found",
+    "ramValue": "{{free}} free of {{total}}",
+    "diskValue": "{{free}} free of {{total}}",
+    "memoryShort": "{{memory}} memory",
+    "cluster": "{{memory}} on {{node}}, the largest of {{nodes}} nodes",
+    "node": "{{memory}} on {{node}}",
+    "diskText": "{{free}} free of {{total}} on the models disk. {{low}}"
+  },
+  "add": {
+    "menuLabel": "Ways to add a model",
+    "writeLabel": "Write a configuration",
+    "writeDescription": "Set the backend, the files and the options by hand.",
+    "importLabel": "Import a model",
+    "importDescription": "From a Hugging Face reference, a URL or a path on this host.",
+    "remoteDescription": "Use models that run on another server or service."
+  },
+  "toolbar": {
+    "contextButton": "Context {{size}}",
+    "contextTitle": "Context length",
+    "contextHelp": "Sizes and fit on this page are estimated at this context length.",
+    "filtersAria": "Filters, {{count}} active",
+    "clearAll": "Clear all",
+    "done": "Done",
+    "useCases": "Use cases",
+    "backend": "Backend",
+    "activeLabel": "Active filters",
+    "remove": "Remove filter: {{name}}",
+    "clear": "Clear",
+    "backendChip": "Backend: {{name}}",
+    "everyBuild": "Every build",
+    "p2pSource": "Peer-to-peer source",
+    "basisGpu": "Fit for {{memory}} of GPU memory",
+    "basisRam": "Fit for {{memory}} of memory",
+    "basisCluster": "Fit for {{memory}} on {{node}}",
+    "keysTitle": "Keyboard shortcuts",
+    "keysButtonTitle": "Keyboard shortcuts (?)",
+    "keysOpen": "open the model page",
+    "keysHelp": "show this list",
+    "densityTitle": "Compact rows (D)",
+    "reloadTitle": "Read the model configurations from disk again"
   }
 }

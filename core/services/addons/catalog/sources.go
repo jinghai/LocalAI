@@ -59,6 +59,11 @@ type Source struct {
 	// as a tombstone, so the default is not added again at the next start; a
 	// tombstone is never enabled and never listed by the management view.
 	Removed bool `json:"removed,omitempty"`
+	// FromFile marks a library that a signed file added. It serves only
+	// FileAddons: nobody chose it, so nothing else it lists is offered.
+	FromFile bool `json:"fromFile,omitempty"`
+	// FileAddons are the add-ons installed from a file of this library.
+	FileAddons []string `json:"fileAddons,omitempty"`
 	// Suspended is runtime state, never stored: the host-wide "official
 	// libraries" switch is off and this is a shipped default. The record keeps
 	// its own Enabled value, so turning the switch back on restores it.
@@ -365,6 +370,22 @@ func (s *Sources) State(sourceID string) (RefreshState, bool) {
 	return c.state(), true
 }
 
+// ValidSourceID reports whether id can name a library.
+func ValidSourceID(id string) bool { return idPattern.MatchString(id) }
+
+// Configured returns the library the host has under this ID, disabled and
+// suspended ones included; a removed one is not there. It has no administrator
+// check: it is for the owner to compare a claim with, never to answer a request.
+func (s *Sources) Configured(sourceID string) (Source, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	src, ok := s.sources[sourceID]
+	if !ok || src.Removed {
+		return Source{}, false
+	}
+	return src, true
+}
+
 // Get returns a value copy only after authoritative administrator validation.
 func (s *Sources) Get(ctx context.Context, actor contract.Actor, sourceID string) (Source, error) {
 	if e := ctx.Err(); e != nil {
@@ -429,6 +450,9 @@ func (s *Sources) apply(src Source) (map[string]Source, error) {
 		return next, nil
 	}
 	src.Default, src.Format = false, ""
+	// A save keeps a library from a file limited; removing it and adding it
+	// again makes it the administrator's own.
+	src.FromFile, src.FileAddons = old.FromFile, old.FileAddons
 	if had {
 		src.Suspended = old.Suspended
 		src.Default, src.Format = old.Default, old.Format
@@ -566,10 +590,9 @@ func (s *Sources) Refresh(ctx context.Context, sourceID string) (RefreshResult, 
 			text = string(r[:maxRefreshErrorChars]) + "..."
 		}
 		s.cache[sourceID] = cached{result: result, failed: true, err: text}
-		if errors.Is(e, ErrCredential) {
-			return result, e
-		}
-		return result, ErrRefresh
+		// e carries the cause and still matches ErrRefresh (errors.Is), so the
+		// caller and the log say what failed, not only that a refresh failed.
+		return result, e
 	}
 	result.Count = len(releases)
 	result.Skipped = len(skipped.Skipped)
@@ -644,14 +667,19 @@ func (s *Sources) fetch(ctx context.Context, src Source) ([]Release, IndexResult
 	}
 	indexed, e := ReadIndex(data, ReadableKinds...)
 	releases := indexed.Releases
-	if e != nil || releases == nil {
+	if e != nil {
+		// The decoder says which field or value it refused; keep that text so
+		// the cause reaches the log and the Sources page, not only a generic line.
+		return nil, IndexResult{}, fmt.Errorf("%w: the answer is not a valid library index: %w", ErrRefresh, e)
+	}
+	if releases == nil {
 		return nil, IndexResult{}, fmt.Errorf("%w: the answer is not a valid library index", ErrRefresh)
 	}
 	seen := map[string]bool{}
 	for i := range releases {
 		r := &releases[i]
 		if !validFetchedRelease(*r, src.AllowLoopbackHTTP) || !validKindFields(*r) || !validEntryUI(r.UI) || !validRequirements(r.Requires) || !validEntryTools(*r) {
-			return nil, IndexResult{}, fmt.Errorf("%w: the index has an entry that is not valid", ErrRefresh)
+			return nil, IndexResult{}, fmt.Errorf("%w: the index has an entry that is not valid: %q", ErrRefresh, r.ID)
 		}
 		r.Selection = ""
 		r.SourceID = src.ID
@@ -663,7 +691,7 @@ func (s *Sources) fetch(ctx context.Context, src Source) ([]Release, IndexResult
 		r.Policy = src.Policy
 		key := releaseKey(*r)
 		if seen[key] {
-			return nil, IndexResult{}, fmt.Errorf("%w: the index lists an entry twice", ErrRefresh)
+			return nil, IndexResult{}, fmt.Errorf("%w: the index lists the entry %q twice", ErrRefresh, r.ID)
 		}
 		seen[key] = true
 	}

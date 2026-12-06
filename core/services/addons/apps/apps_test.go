@@ -106,6 +106,18 @@ var _ = Describe("apps list", func() {
 		s.Receipt.Icon = nil
 		Expect(Build([]Snapshot{s}, false)[0].Icon).To(BeEmpty())
 	})
+	It("links a verified glyph by the generation, and never one the receipt did not verify", func() {
+		ui := page("home")
+		ui.Glyph = "ui/glyph.png"
+		s := snapshot("notes", true, "running", ui)
+		Expect(Build([]Snapshot{s}, false)[0].Glyph).To(BeEmpty(), "no verified glyph, no link")
+		s.Receipt.Glyph = &packages.PackageIcon{Path: "ui/glyph.png", Digest: "sha256:cccc", Size: 10, MediaType: "image/png"}
+		Expect(Build([]Snapshot{s}, false)[0].Glyph).To(Equal("/api/addons/apps/notes/glyph?generation=3"))
+		// A receipt glyph for another path than the manifest names is not linked.
+		s.Receipt.Glyph.Path = "ui/other.png"
+		Expect(Build([]Snapshot{s}, false)[0].Glyph).To(BeEmpty())
+		Expect(Build([]Snapshot{snapshot("plain", true, "running", page("home"))}, false)[0].Glyph).To(BeEmpty())
+	})
 	It("describes the immutable UI assets of an enabled addon by the package digest and never otherwise", Label("assets"), func() {
 		hex := strings.Repeat("ab", 32)
 		ui := page("home")
@@ -213,6 +225,7 @@ var _ = Describe("apps list", func() {
 		}
 		Expect(byID["sandbox"].UI.Controls).To(Equal([]string{"network-policy", "tool-providers"}))
 		Expect(byID["devbox"].UI.Controls).To(Equal([]string{"network-policy", "tool-providers"}), "a second add-on reuses the control with its grant")
+		Expect(byID["plain"].UI.RequestedControls).To(Equal([]string{"network-policy", "tool-providers"}))
 		Expect(byID["plain"].UI.Controls).To(Equal([]string{"tool-providers"}), "no grant, no network policy")
 		b, err := json.Marshal(byID["devbox"])
 		Expect(err).NotTo(HaveOccurred())
@@ -293,7 +306,7 @@ var _ = Describe("apps list", func() {
 			ui := page("home")
 			ui.Controls = []string{contract.ControlNetworkPolicy}
 			s := snapshot(id, true, "running", ui, "q")
-			s.Receipt.Manifest.Capabilities.Network = &contract.NetworkCapability{Kind: contract.NetworkKindEgressCheck, Title: title,
+			s.Receipt.Manifest.Capabilities.Network = &contract.NetworkCapability{Kind: contract.NetworkKindEgressCheck, ExactDestinations: true, Title: title,
 				Presets: []contract.NetworkPreset{{ID: "off", Title: "Closed"}}}
 			s.HostOps = grants
 			s.Receipt.Digest = "sha256:" + strings.Repeat("a", 64)
@@ -304,7 +317,7 @@ var _ = Describe("apps list", func() {
 			byID[a.ID] = a
 		}
 		Expect(byID["runbox"].UI.Controls).To(Equal([]string{"network-policy"}), "no tool shadows bash: the declaration attaches the control")
-		Expect(byID["runbox"].Network).To(Equal(&NetworkView{Kind: contract.NetworkKindEgressCheck, Title: "Runbox network", Presets: []contract.NetworkPreset{{ID: "off", Title: "Closed"}}}))
+		Expect(byID["runbox"].Network).To(Equal(&NetworkView{Kind: contract.NetworkKindEgressCheck, ExactDestinations: true, Title: "Runbox network", Presets: []contract.NetworkPreset{{ID: "off", Title: "Closed"}}}))
 		Expect(byID["boxy"].Network.Title).To(Equal(byID["boxy"].Title), "the add-on title is the fallback")
 		Expect(byID["nogrant"].Network).To(BeNil(), "no grant, no network")
 		b, err := json.Marshal(byID["runbox"])

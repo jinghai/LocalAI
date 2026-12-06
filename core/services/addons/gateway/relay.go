@@ -187,7 +187,7 @@ func (g *Gateway) Relay(ctx context.Context, a contract.Actor, r RelayRequest, w
 	if e := g.revalidate(ctx, a); e != nil {
 		return e
 	}
-	if r.Kind != "status" && r.Kind != "progress" && r.Kind != "file" && r.Kind != "asset" && r.Kind != "icon" && r.Kind != "json" {
+	if r.Kind != "status" && r.Kind != "progress" && r.Kind != "file" && r.Kind != "asset" && r.Kind != "icon" && r.Kind != "glyph" && r.Kind != "json" {
 		return ErrForbidden
 	}
 	if r.Kind == "json" && (g.Admission == nil || g.Resolver == nil) && g.Forward == nil {
@@ -233,6 +233,9 @@ func (g *Gateway) Relay(ctx context.Context, a contract.Actor, r RelayRequest, w
 	}()
 	if g.Forward != nil {
 		return g.Forward.Relay(ctx, a, r, w)
+	}
+	if e := g.allowAddon(ctx, a, r.Request.AddonID); e != nil {
+		return e
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -302,6 +305,8 @@ func (g *Gateway) Relay(ctx context.Context, a contract.Actor, r RelayRequest, w
 		return g.asset(ctx, a, r, w)
 	case "icon":
 		return g.icon(ctx, a, r, w)
+	case "glyph":
+		return g.glyph(ctx, a, r, w)
 	}
 	return ErrForbidden
 }

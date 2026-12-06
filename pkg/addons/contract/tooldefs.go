@@ -84,6 +84,8 @@ const (
 // served by the host from the verified manifest: the model sees this schema
 // and nothing the add-on process says at run time.
 type ToolDefinition struct {
+	// ChatOutputs opts a write tool into chat-scoped publication of Result.Outputs.
+	ChatOutputs bool `json:"chatOutputs,omitempty"`
 	// Name is one of capabilities.tools.
 	Name string `json:"name"`
 	// Description is plain text for the model.
@@ -116,6 +118,10 @@ type ToolDefinition struct {
 	// administrator. It is never offered to a model, a chat or an agent. The
 	// page has no resource to name, so it must be a read tool without one.
 	UIOnly bool `json:"uiOnly,omitempty"`
+	// Progress marks the optional per-invocation status reader (feature level 13).
+	Progress bool `json:"progress,omitempty"`
+	// Preparation declares a host-only action that schedules work for a provider-local key.
+	Preparation *ResourcePreparation `json:"preparation,omitempty"`
 	// Deferred says that a chat offers this tool through the tool search
 	// (tool_search, tool_describe and tool_call) instead of as a typed tool, so
 	// its schema is not sent on every turn. It changes the model's prompt only:
@@ -151,6 +157,28 @@ type ToolDefinition struct {
 	// there; a key that is not listed is never shown in a chat. At most
 	// MaxSummaryFields keys.
 	SummaryFields []string `json:"summaryFields,omitempty"`
+	// Effects say what a call does (feature level 21, see tooleffects.go):
+	// for a tool that acts, any of EffectSends, EffectDeletes and
+	// EffectChanges, plus EffectReadsOutside; for a read tool,
+	// EffectReadsOutside or EffectReadsOwn. A tool that acts and declares no
+	// effects counts as one that may send or delete, so an unattended run
+	// asks a person before each call.
+	Effects []string `json:"effects,omitempty"`
+	// Output declares the fields of the JSON object a call returns, in the
+	// format of the fields of an event, so that an automation step can offer
+	// them to the next steps. Feature level 21.
+	Output []EventField `json:"output,omitempty"`
+	// Idempotent says that a call made twice with the same idempotency key
+	// (Request.IdempotencyKey) acts once, so the host may retry a call whose
+	// outcome it does not know. Feature level 21.
+	Idempotent bool `json:"idempotent,omitempty"`
+	// ChatFiles lets a write tool save files into the folder of the chat that
+	// called it (feature level 16). Its apply, and no other request, may call
+	// the host operation workspace.import, and only into that chat's folder,
+	// never over a file that is there. The tool keeps its kind, its role
+	// check and its approval; the add-on still needs the grant of
+	// workspace.import. A call that no chat made cannot save a file.
+	ChatFiles bool `json:"chatFiles,omitempty"`
 }
 
 // ReplaceableTool says what a tool that shadows a built-in chat tool must look
@@ -271,9 +299,8 @@ func validateToolDefinitions(defs []ToolDefinition, tools []string) error {
 // of such an add-on names its resource with the slot argument and not with
 // resourceId, so its schema is checked with ValidateCredentialedToolSchema.
 //
-// jobsTool is the tool ExecutionProvider.Jobs binds, or "". It is the one
-// page-only tool that may be an action tool: the host's own job tool calls it,
-// and no model and no page does.
+// jobsTool is the tool ExecutionProvider.Jobs binds, or "". It and the optional
+// resource preparation action are for the host, never a model or page.
 func validateToolDefinitionsFor(defs []ToolDefinition, tools []string, credentialed bool, jobsTool string) error {
 	if len(defs) == 0 {
 		return nil
@@ -285,6 +312,7 @@ func validateToolDefinitionsFor(defs []ToolDefinition, tools []string, credentia
 	for _, t := range tools {
 		declared[t] = true
 	}
+	preparations := map[string]bool{}
 	seen := map[string]bool{}
 	shadowed := map[string]bool{}
 	total := 0
@@ -308,10 +336,19 @@ func validateToolDefinitionsFor(defs []ToolDefinition, tools []string, credentia
 		if total > MaxToolDefinitionBytes {
 			return fmt.Errorf("tool definitions are too large")
 		}
+		if d.ChatOutputs && d.Kind != ToolKindWrite {
+			return fmt.Errorf("chatOutputs requires a write tool")
+		}
+		if d.ChatFiles && (d.Kind != ToolKindWrite || d.UIOnly) {
+			return fmt.Errorf("tool %s: chatFiles requires a write tool that a chat can call", d.Name)
+		}
 		if d.Approval != "" && (d.Approval != ApprovalAlways || d.Kind != ToolKindWrite) {
 			return fmt.Errorf("tool %s: approval is %q for a write tool only", d.Name, ApprovalAlways)
 		}
 		if err := d.validateDisplay(); err != nil {
+			return err
+		}
+		if err := d.validateEffects(); err != nil {
 			return err
 		}
 		if d.ApprovalOverridable && d.Approval != ApprovalAlways {
@@ -324,7 +361,16 @@ func validateToolDefinitionsFor(defs []ToolDefinition, tools []string, credentia
 		if err := check(d.InputSchema, d.Kind); err != nil {
 			return fmt.Errorf("tool %s: %w", d.Name, err)
 		}
-		if d.UIOnly && !IsResourceless(d) && (d.Kind != ToolKindAction || d.Name != jobsTool) {
+		if d.Progress && !IsProgressDefinition(d) {
+			return fmt.Errorf("tool %s: invalid progress reader", d.Name)
+		}
+		if p := d.Preparation; p != nil {
+			if !ValidPreparation(d) || preparations[p.Kind] || d.Name == jobsTool {
+				return fmt.Errorf("tool %s: invalid or repeated resource preparation", d.Name)
+			}
+			preparations[p.Kind] = true
+		}
+		if d.UIOnly && !IsResourceless(d) && (d.Kind != ToolKindAction || d.Name != jobsTool) && d.Preparation == nil {
 			return fmt.Errorf("tool %s: a page-only tool must be a read tool without a resource", d.Name)
 		}
 		if d.Deferred && d.UIOnly {

@@ -109,7 +109,9 @@ and reconciling the operation before further use.
 
 An administrator gives an add-on its host operations in the browser, at install and at upgrade. No file edit and no restart are needed. The policy file and flags still work. They are a floor that the UI shows and cannot change, and the deny rules of the file always win. Only the administrator's own browser session can change host access. An API key, a tool call or an agent cannot grant, revoke, edit a deny rule or change the blanket switch. Each refusal of such a caller is written to the audit file with the kind of credential.
 
-**With sign-in off, UI grants are locked.** Without sign-in every caller that reaches the port is the same local owner, and the checks that tell a person from a script are headers that the caller sets. So in that mode the UI cannot change host access by default: the policy file and flags still grant, every write route answers `403 locked_by_deployment`, and the page and the install dialog show the operations read-only with the reason. To allow UI changes anyway, start with `--addon-host-ui-grants-without-auth`. The server then logs a warning, and anyone who can reach the port can grant host operations, set deny rules and turn the blanket switch on. Turn sign-in on instead when other people or programs can reach the server.
+**With sign-in off, UI grants are locked.** Without sign-in every caller that reaches the port is the same local owner, and the checks that tell a person from a script are headers that the caller sets. So in that mode the UI cannot change host access by default: the policy file and flags still grant, attempts to change grants answer `403 locked_by_deployment`, and the page and the install dialog show the operations read-only with the reason. To allow UI changes anyway, start with `--addon-host-ui-grants-without-auth`. The server then logs a warning, and anyone who can reach the port can grant host operations, set deny rules and turn the blanket switch on. Turn sign-in on instead when other people or programs can reach the server.
+
+A reviewed library install can proceed under the lock if all required operations are already allowed. The UI cannot name operations to grant, and blanket approval does not apply. The only exception is the verified first-install network defaults of the official Sandbox when sign-in is off. A missing required grant disables installation in the preview (`canInstall: false`). At submit time, a lock refusal can include `error.lockedReason` (`no_auth` or `deployment`); a `blocked_by_policy` refusal can include `error.operation` naming the denied operation. File installs still require unlocked UI grants.
 
 The owner never grants what the verified package does not declare. A grant is always the operations you approved, that the package declares, and that this LocalAI supports.
 
@@ -159,7 +161,7 @@ Each change is written to the audit file before it is applied. If the audit file
 
 ### Blanket approval
 
-The switch **Approve everything an add-on asks for** is off by default. When it is on, an add-on that you install or upgrade gets the host operations that its manifest declares as required, without the install step. The scope is **Official library** or **Any library**. You can also include optional operations, and you can apply the switch to add-ons that are already installed. It never grants an operation that the manifest does not declare, and it never overrides a deny rule.
+The switch **Approve everything an add-on asks for** is off by default. When it is on, an add-on that you install or upgrade gets the host operations that its manifest declares as required, without the install step. The scope is **Official library** or **Any library**. You can also include optional operations, and you can apply the switch to add-ons that are already installed. It never grants an operation that the manifest does not declare, and it never overrides a deny rule. It never grants a [privileged operation](#privileged-operations).
 
 To turn it on you type a sentence that matches the scope. The dialog states the risk first. For **Any library**, every entry of every library that you configured receives the operations its manifest declares, so a malicious or compromised entry gets them at once. A deployment can set the switch with `--addon-host-blanket`. The page then shows it read-only.
 
@@ -289,6 +291,47 @@ read-only floor in the UI.
 | `--addon-host-ui-grants-without-auth` | `LOCALAI_ADDON_HOST_UI_GRANTS_WITHOUT_AUTH` | Lets the UI change host grants although sign-in is off. Off by default: with sign-in off the UI grants are locked, because anyone who can reach the port could change them. Logs a warning when set. |
 | `--addon-host-blanket=off\|official\|any` | `LOCALAI_ADDON_HOST_BLANKET` | Fixes the blanket approval mode. The UI then shows it as set by the deployment. Unset leaves the choice to the administrator. The deployment value is applied when it is read and is never copied into `host-grants.json`: remove the flag and the switch returns to what an administrator set in the UI. |
 
+### Privileged operations
+
+Some operations control the instance itself. Their names start with `system.`,
+`models.recommend`, `models.install`, `models.status`, `backends.`,
+`settings.updates.`, `credentials.`, `branding.` or `setup.`. This version
+registers only the
+[registry credential operations]({{% relref "/addons/contract-reference/host-operations" %}}#registry-credentials).
+The rules for their grants apply to all these names, and so do the rules for
+[calls without a user]({{% relref "/addons/contract-reference/host-operations" %}}#system-operations).
+
+- **Policy file and flags.** A grant counts only while the package that runs is
+  the one that the [preinstall file]({{% relref "/addons/install-and-update#preinstall-add-ons" %}})
+  names for that add-on ID: the same library ID, library URL and channel, a
+  verified signature, and the same exact signer identity and issuer. Without a
+  preinstall entry the grant gives nothing. An add-on of the same ID from a file,
+  another library or another signer gets nothing. A library whose signer is a
+  pattern cannot match. The preinstall file works on a single node only, so
+  in distributed mode the policy file grants no privileged operation.
+- **Administrator.** A grant counts only when an administrator made it at
+  install, at upgrade or on the Host access page. Blanket approval and
+  first-install defaults never make one. While UI grants are locked, stored ones
+  do not count either.
+- **What an approval is for.** A privileged grant of an administrator, and the
+  credential hosts approved with it, belong to one grant key. For a signed
+  package the key is the library ID, the library URL and the whole signer
+  policy that was verified (issuer, identity or pattern, source repository), so
+  later versions keep the grant. The official library keeps one key across
+  LocalAI releases. **An unsigned package has no signer, so its key is its
+  digest: every new file needs a new approval of these powers.**
+- **Another key.** A package with another key does not get the stored grant. The
+  install or upgrade review lists the operation as not allowed, and you can
+  leave it off. If the add-on holds such a grant, a replacement with another key
+  waits for a review, also when nothing new is asked. If an approved upgrade
+  fails, the earlier package keeps its grant. If you later restore an earlier
+  package of another key, approve the operation again.
+- **Older grants.** A stored grant without a key gives no privileged operation.
+- **Library preview.** When a library lists a privileged operation for a package,
+  LocalAI downloads and verifies the package before it shows the host access.
+
+Deny rules win over all of these.
+
 ### Breaking upgrade change: standalone and custom deployments
 
 **The generic binary no longer grants host operations by default.** Upgrading
@@ -332,7 +375,8 @@ The reviewed deployment file contains exactly:
 
 This file is host-owned deployment policy, not authority supplied by a manifest
 or catalog. Grants trust addon identity, not a verified signature or provenance.
-Installing different code under a granted ID gives that code the selected grants.
+Installing different code under a granted ID gives that code the selected grants,
+except [privileged operations](#privileged-operations).
 Protect the file against writes by addons and untrusted users. Review and reduce
 the grants if you do not intend to trust every listed ID.
 

@@ -17,14 +17,14 @@ The app needs Android 8.0 (API level 26) or later on a 64-bit ARM device (`arm64
 The app is not in an app store. You download the APK file from the LocalAI releases and install it yourself ("sideloading").
 
 1. When the app is released, open the [latest release](https://github.com/mudler/LocalAI/releases/latest) in the browser on your phone.
-2. Download `LocalAI-Android.apk`.
+2. Download `LocalAI-Android.apk` for the stable app. If the release offers only `LocalAI-Android-experimental-debug-key.apk`, that is the development app for manual testing. Each build uses a new signing key: to replace a previous development build, uninstall it first. This removes its saved servers and sign-ins but does not affect the stable app.
 3. Open the downloaded file. Android asks if the browser may install unknown apps.
 4. Select **Settings**, turn on **Allow from this source**, and go back.
 5. Select **Install**.
 
 Android asks for the consent in step 4 only once for each browser. The app cannot skip or change this step.
 
-The release also has `LocalAI-Android.apk.sha256`. To check the download on a computer before you copy the file to the phone, run this command in the folder with both files:
+Download the matching `.apk.sha256` file. To check the download on a computer before you copy the file to the phone, run this command in the folder with both files (substitute the experimental filename if needed):
 
 ```bash
 sha256sum --check LocalAI-Android.apk.sha256
@@ -121,6 +121,22 @@ Other apps on the phone can connect to the local address of a P2P server, as on 
 
 While the app's own P2P connection to a server is not open, another app can take the local address of that server. For this reason the app shows the page of a P2P server, and sends it your sign-in, only while its own connection listens on that address. At other times the server shows as not reachable. If another app holds the address, the P2P connection fails with "address already in use": close that app, or restart the phone. The app tries to connect again by itself.
 
+## Phone notifications
+
+The app can tell you when a model install that you started on your default server finishes or fails. Turn on **Phone notifications** in **Settings**. It is off by default. On Android 13 and later, the app then asks for the permission to show notifications; if you deny it, the setting stays off.
+
+- The app follows the inbox of the default server only. For a P2P server, it follows the inbox only while its P2P connection is open.
+- When you turn the setting on, the app reads the inbox as it is and shows nothing for the items that are already there. It shows only results that come after.
+- One install gives one notification. A notification does not mark the item read in the server's inbox, and dismissing it does not delete the item.
+- Select the notification, or **View details**, to open the server and its **Models** page, also when the app was closed.
+- The notification says only **Model installed** or **Model install failed**. It never shows the model name, the server name or address, or an error. On the lock screen it says **LocalAI job finished** or **LocalAI job needs attention**.
+- If the app was away for a long time and more items came than it can read at once, it shows one **Check your LocalAI inbox** notification instead.
+- When you sign out of the server, remove it, or turn the setting off, its notifications go away.
+
+Android shows two channels that you can change in the Android settings: **Job updates** (quiet) and **Needs attention**. The app never changes a channel after you change it.
+
+The app reads the inbox while it runs, also in the background, but it starts no service for this. When Android pauses or closes the app, for example in battery saver mode, the notifications come when you open the app again. A server without the notification inbox (an older LocalAI) sends no notifications; the rest of the app works as before.
+
 ## Updates
 
 The app checks for a new version once a day, when you open it. Open **Settings > Updates** to see the installed version and the channel, to check by hand with **Check now**, or to turn off **Check automatically**.
@@ -156,7 +172,7 @@ Each pull request and each push to `master` that changes the app also builds a d
 | Permission | Why the app needs it |
 |---|---|
 | Internet, network state | To reach your servers, and to restart P2P connections when the network changes. |
-| Notifications (Android 13 and later) | To show the notification of the P2P service. The app asks the first time you add a P2P server. |
+| Notifications (Android 13 and later) | To show the notification of the P2P service, and the phone notifications of model installs. The app asks the first time you add a P2P server, and when you turn on **Phone notifications**. |
 | Foreground service | To keep P2P connections open while you use another app. |
 | Install apps, update without user action | To install its own updates after you select **Update now**. |
 | Camera | To scan invite QR codes, and for server pages that use the camera. Android asks when the app first needs it. |
@@ -191,6 +207,8 @@ When a P2P connection fails, the app tries again by itself, after 1 second, then
 If the phone was away from the server for a long time, the saved routes can be out of date. Ask the server owner for a new invite and scan or paste it. The app sees that the server is already saved and shows **Update routes** instead of **Pair**. It connects with the routes of the invite and does not use the invite code. It saves new routes only when the server gives them over that connection, so an invite that someone else wrote cannot change the saved routes. Then ask the server owner to cancel the unused invite on the server: **Cluster**, then **Sharing**.
 
 ### The server page does not open
+
+When the server answers but its page does not load, or the page stops working, the app shows **The page of (server name) did not load** or **stopped working**, with the reason. Select **Try again**. If you report the problem, include that reason.
 
 The app needs Android System WebView (or Chrome) version 111 or later. Update **Android System WebView** in the app store of your phone.
 

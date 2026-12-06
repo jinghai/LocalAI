@@ -7,16 +7,16 @@
   "off": "页面不可用：{{reason}}",
   "justNow": "刚刚",
   "card": {
-    "changed": "更改于 {{when}}",
+    "changed": "修改于 {{when}}",
     "author": {
-      "you": "由你",
-      "assistant": "由助手"
+      "you": "由你创建",
+      "assistant": "由助手创建"
     },
     "open": "打开",
     "pin": "固定到侧边栏",
     "unpin": "从侧边栏取消固定",
-    "pinFailed": "固定未保存：{{message}}",
-    "ask": "让助手修改此页面",
+    "pinFailed": "无法保存固定状态：{{message}}",
+    "ask": "请助手修改此页面",
     "list": "你的页面",
     "changedBy": {
       "you": "{{when}}由你修改",
@@ -44,7 +44,7 @@
     "othersEdit": "其他人可编辑"
   },
   "empty": {
-    "title": "还没有页面",
+    "title": "尚无页面",
     "text": "页面是一个小工具，比如任务看板或阅读清单。可以在聊天中让助手做一个，或从现成的页面开始。",
     "starter": "从任务看板开始",
     "starting": "正在复制页面",
@@ -57,30 +57,30 @@
   },
   "view": {
     "runsAsYou": "以你的身份运行",
-    "runsAsYouHint": "页面以你的权限读写其文件夹中的文件。它无法访问网络或你的其他文件。",
+    "runsAsYouHint": "页面以你的权限读写其所在文件夹的文件，无法访问网络或你的其他文件。",
     "updated": {
-      "you": "{{when}}由你更新",
-      "assistant": "{{when}}由助手更新"
+      "you": "由你更新于 {{when}}",
+      "assistant": "由助手更新于 {{when}}"
     },
     "reload": "重新加载",
-    "ask": "让助手修改此页面",
-    "askPrompt": "修改 pages/{{name}}/ 中的页面，使其 ",
-    "sandbox": "沙盒框架，仅限自己的文件夹",
+    "ask": "请助手修改此页面",
+    "askPrompt": "修改 pages/{{name}}/ 中的页面，使其满足以下要求：",
+    "sandbox": "沙盒框架，仅限自身文件夹",
     "frameTitle": "页面：{{title}}",
     "loading": "正在加载页面",
-    "notFound": "没有名为 {{name}} 的页面。",
-    "failed": "页面加载失败：{{message}}",
-    "back": "全部页面",
-    "navigated": "页面试图打开其他地址，已被阻止。重新加载即可再次启动。",
-    "untrusted": "此页面来自共享文件夹。在你允许之前不会运行。",
+    "notFound": "不存在名为 {{name}} 的页面。",
+    "failed": "无法加载页面：{{message}}",
+    "back": "所有页面",
+    "navigated": "页面尝试打开其他地址，已被阻止。重新加载可再次启动。",
+    "untrusted": "此页面来自共享文件夹，只有你允许后才会运行。",
     "startPage": "起始页",
     "makeStart": "设为我的第一个固定页面",
     "startAlone": "这是你唯一固定的页面。",
     "startFailed": "无法保存起始页：{{message}}"
   },
   "send": {
-    "label": "此页面想向助手发送一条消息",
-    "to": "发送到",
+    "label": "此页面请求向助手发送消息",
+    "to": "发送至",
     "pageChat": "此页面的聊天",
     "send": "发送",
     "dismiss": "关闭",

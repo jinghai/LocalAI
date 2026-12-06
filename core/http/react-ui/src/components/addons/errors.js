@@ -7,8 +7,31 @@ function serverReason(error) {
 
 // The cause of a failed install or upgrade of an add-on that needs a newer LocalAI.
 const NEEDS_NEWER_HOST = 'needs_newer_host'
+// A refusal of a change to an add-on the server requires (a page that is out of date can still ask).
+const REQUIRED = 'required_by_deployment'
 
-const HOST_REFUSALS = new Set(['not_human_surface', 'locked_by_deployment', 'blocked_by_policy', 'revision_conflict', 'approval_stale', 'approval_required'])
+// Refusals of a signed file that may not take the place of what is here.
+const FILE_REFUSALS = { identity_changed: 'errors.identityChanged', incompatible_data_format: 'errors.incompatibleData' }
+
+const HOST_REFUSALS = new Set(['not_human_surface', 'locked_by_deployment', 'blocked_by_policy', 'revision_conflict', 'approval_stale', 'approval_required', 'unsigned_not_acknowledged'])
+
+export function lockWords(reason, t) {
+  if (reason === 'no_auth') return t('hostAccess.lockedNoAuth')
+  if (reason === 'deployment') return t('hostAccess.locked')
+  return t('hostAccess.errors.locked_by_deployment')
+}
+
+// The words for an install the owner refused because UI grants are locked. It
+// says the install was not queued and why, from the structured reason only;
+// an older server without a reason gets the neutral words of describeError.
+export function describeInstallRefusal(error, t) {
+  const details = error?.details || error
+  if (error?.type === 'locked_by_deployment') {
+    if (details?.lockedReason === 'no_auth') return t('hostAccess.errors.install_locked_no_auth')
+    if (details?.lockedReason === 'deployment') return t('hostAccess.errors.install_locked_deployment')
+  }
+  return describeError(error, t)
+}
 
 // One message per kind of answer, the same on every page. The server's words
 // are never shown as success and never hidden behind a generic "failed". A
@@ -16,9 +39,17 @@ const HOST_REFUSALS = new Set(['not_human_surface', 'locked_by_deployment', 'blo
 // untranslated, and the generic text only when it has none.
 export function describeError(error, t) {
   const kind = error && error.kind
+  // HTTP exceptions wrap the wire error; a refused queue item carries it directly.
+  const details = error?.details || error
+  if (error?.type === 'locked_by_deployment') return lockWords(details.lockedReason, t)
+  if (error?.type === 'blocked_by_policy' && typeof details.operation === 'string' && details.operation.trim()) {
+    return t('hostAccess.cannotInstallBlocked', { ops: details.operation })
+  }
   // The typed refusals of the host access routes have words of their own.
   if (error && error.type && HOST_REFUSALS.has(error.type)) return t(`hostAccess.errors.${error.type}`)
   if (error && error.type === NEEDS_NEWER_HOST) return t('errors.needsNewerHost')
+  if (error && error.type === REQUIRED) return t('errors.requiredByDeployment')
+  if (error && Object.hasOwn(FILE_REFUSALS, error.type || '')) return t(FILE_REFUSALS[error.type])
   switch (kind) {
     case 'auth': return t('errors.auth')
     case 'denied': return serverReason(error) || t('errors.denied')
@@ -35,7 +66,7 @@ export function describeError(error, t) {
 // none: the list on the page shows the new state.
 export function describeOutcome(outcome, t, error) {
   // A failed install or upgrade of an add-on that needs a newer LocalAI says so.
-  if (error && error.type === NEEDS_NEWER_HOST) return describeError(error, t)
+  if (error && (HOST_REFUSALS.has(error.type) || error.type === NEEDS_NEWER_HOST || error.type === REQUIRED || Object.hasOwn(FILE_REFUSALS, error.type || ''))) return describeError(error, t)
   switch (outcome) {
     case 'completed': return ''
     case 'failed': return t('actions.failed')

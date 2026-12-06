@@ -159,6 +159,15 @@ type ToolDefinition struct {
 	// call that waits for a confirmation; the model never sees them.
 	Title         string   `json:"-"`
 	SummaryFields []string `json:"-"`
+	// Effects are what the tool declares it does (see
+	// contract.ToolDefinition.Effects). The chat consumer reads them to
+	// decide whether a call of an unattended run waits for a person.
+	Effects []string `json:"-"`
+	// ChatFiles is true for a write tool that saves files into the folder of
+	// the chat that called it (see contract.ToolDefinition.ChatFiles). The
+	// chat consumer lists those files on the call's card. It is not part of
+	// the wire form.
+	ChatFiles bool `json:"-"`
 }
 
 // ResultKind says what a ToolResult carries.
@@ -345,6 +354,7 @@ type ProposalRef struct {
 // chat with a button, and the model cannot, because the undo route accepts the
 // person's own browser session only. When it kept none, Reason says why.
 type AppliedRef struct {
+	ChatOutputs bool `json:"chatOutputs,omitempty"`
 	// ID is the operation ID of the change.
 	ID         string          `json:"id"`
 	AddonID    string          `json:"addonId"`
@@ -405,6 +415,9 @@ type ToolResult struct {
 	// Upstream is the status that the service behind the add-on answered, for
 	// the code upstream_refused. Message says in a sentence what to change.
 	Upstream int `json:"upstream,omitempty"`
+	// Payload is the whole payload of the receipt of a ResultApplied, for a
+	// host caller that reads the result itself. A model never gets it.
+	Payload json.RawMessage `json:"-"`
 }
 
 // ProposalNote is what the model is told after a proposal.
@@ -429,8 +442,8 @@ const noUndoReason = "the add-on keeps no change set for it"
 type Applier interface {
 	// ConfirmProposal applies the stored proposal once.
 	ConfirmProposal(ctx context.Context, actor contract.Actor, id, digest string) (gateway.Proposal, error)
-	// CancelProposal withdraws a pending proposal.
-	CancelProposal(ctx context.Context, actor contract.Actor, id string) (gateway.Proposal, error)
+	// WithdrawProposal takes back the proposal the adapter has just stored.
+	WithdrawProposal(ctx context.Context, actor contract.Actor, id string) error
 }
 
 var _ Applier = (*gateway.Gateway)(nil)
@@ -850,7 +863,7 @@ func definition(a apps.App, d contract.ToolDefinition) (ToolDefinition, bool) {
 	}
 	def := ToolDefinition{Name: name, AddonID: a.ID, Tool: d.Name, Kind: d.Kind, Description: d.Description, Parameters: params, InstalledAt: a.InstalledAt, OwnerData: a.OwnerData, Permission: contract.ToolPermission(a.Credentialed || a.OwnerData || (a.Resources != nil && a.Resources.AgentScoped), d), Credentialed: a.Credentialed, ApprovalOverridable: d.ApprovalOverridable && d.Approval == contract.ApprovalAlways,
 		ResourceArgument: a.ResourceArgument, ResourceLabel: a.ResourceLabel, ResourceScoped: a.Resources != nil && a.Resources.AgentScoped,
-		Title: d.Title, SummaryFields: slices.Clone(d.SummaryFields), Deferred: d.Deferred}
+		Title: d.Title, SummaryFields: slices.Clone(d.SummaryFields), Deferred: d.Deferred, Effects: slices.Clone(d.Effects), ChatFiles: d.ChatFiles && d.Kind == contract.ToolKindWrite}
 	// Checked again for the same reason as the schema: a manifest that names a
 	// tool outside the list, or a shadow of the wrong kind or schema, never
 	// shadows it.
@@ -1048,6 +1061,31 @@ func (t *ToolAdapter) ExecuteChat(ctx context.Context, actor contract.Actor, cal
 	return t.execute(hostops.WithBinding(ctx, b), actor, call.conversation, name, arguments)
 }
 
+// IsAction says whether name is an action tool of an add-on the actor can
+// see. An action works for one conversation, so a caller that is no chat has
+// to name one with ExecuteChat.
+func (t *ToolAdapter) IsAction(ctx context.Context, actor contract.Actor, name string) (bool, error) {
+	addonID, tool, ok := ParseToolName(name)
+	if !ok {
+		return false, ErrUnknownTool
+	}
+	list, err := t.visible(ctx, actor)
+	if err != nil {
+		return false, err
+	}
+	for _, a := range list {
+		if a.ID != addonID {
+			continue
+		}
+		for _, d := range a.ToolDefinitions {
+			if d.Name == tool {
+				return d.Kind == contract.ToolKindAction, nil
+			}
+		}
+	}
+	return false, ErrUnknownTool
+}
+
 // ExecuteIn runs one tool call of a conversation. The conversation ID comes
 // from the consumer's authenticated request, never from the arguments: it is
 // used only when the call names no resource, to resolve the conversation's
@@ -1073,6 +1111,9 @@ func (t *ToolAdapter) execute(ctx context.Context, actor contract.Actor, convers
 		if res.Proposal != nil {
 			res.Proposal.Connection = acted.line
 		}
+	}
+	if res.Applied != nil && res.Applied.ChatOutputs {
+		fitOutputReceipt(&res, res.Applied.Result)
 	}
 	return res, err
 }
@@ -1178,6 +1219,8 @@ func (t *ToolAdapter) executeTool(ctx context.Context, actor contract.Actor, con
 		return ToolResult{}, gateway.ErrUnavailable
 	}
 	request := contract.Request{AddonID: app.ID, ResourceID: resource, OperationID: op, Generation: app.Generation, Arguments: body}
+	stopProgress := watchToolProgress(ctx, t.backend.Dispatch, t.newID, actor, request, def.Kind, app.ToolDefinitions)
+	defer stopProgress()
 	if def.Kind == contract.ToolKindAction {
 		ab, ok := t.backend.(ActBackend)
 		if !ok {
@@ -1244,7 +1287,7 @@ func (t *ToolAdapter) applyNow(ctx context.Context, actor contract.Actor, name s
 		var unavailable *gateway.ProposalUnavailable
 		if !errors.As(err, &unknown) && !errors.As(err, &unavailable) {
 			// The caller's context may be over; the withdrawal must still run.
-			_, _ = t.apply.CancelProposal(context.WithoutCancel(ctx), actor, p.ID)
+			_ = t.apply.WithdrawProposal(context.WithoutCancel(ctx), actor, p.ID)
 		}
 		return refusedResult(name, err)
 	}
@@ -1260,8 +1303,18 @@ func (t *ToolAdapter) applyNow(ctx context.Context, actor contract.Actor, name s
 	if done.Receipt != nil && len(done.Receipt.Result.Payload) <= MaxAppliedBytes {
 		ref.Result = done.Receipt.Result.Payload
 	}
+	note := applyUndoNote(&ref, receiptPayload(done))
+	result := ToolResult{Kind: ResultApplied, Tool: name, Applied: &ref, Note: note, Payload: receiptPayload(done)}
+	if done.ChatOutputs {
+		result.Applied.ChatOutputs = true
+		result.Applied.Result = receiptPayload(done)
+	}
+	return result, nil
+}
+
+func applyUndoNote(ref *AppliedRef, payload json.RawMessage) string {
 	note := AppliedNote
-	n, _ := contract.ParseUndoNote(receiptPayload(done))
+	n, _ := contract.ParseUndoNote(payload)
 	switch {
 	case n.Available:
 		ref.Undoable, ref.ChangeID, ref.Undo = true, n.ID, n.Summary
@@ -1271,7 +1324,7 @@ func (t *ToolAdapter) applyNow(ctx context.Context, actor contract.Actor, name s
 	default:
 		ref.Reason = noUndoReason
 	}
-	return ToolResult{Kind: ResultApplied, Tool: name, Applied: &ref, Note: note}, nil
+	return note
 }
 
 func receiptPayload(p gateway.Proposal) json.RawMessage {

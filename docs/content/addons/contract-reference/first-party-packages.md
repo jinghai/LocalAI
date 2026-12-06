@@ -132,8 +132,8 @@ place that decides what an event may publish. Its output is what the workflow us
 | Push to `master` | `sha-<12 hex of the commit>` | `development` |
 | Push to another branch | none | none: a branch push never publishes, whatever its name |
 | Push of a `v<semver>` tag | `<semver>` | none: a tag alone never advances `latest` |
-| Published, stable, non-draft release | `<semver>`, the index of the tag push; nothing is built | `latest`, after complete publication |
-| Published pre-release | `<semver>`, the index of the tag push; nothing is built | none |
+| Current latest stable, non-draft release | `<semver>`, the index of the tag push; nothing is built | `latest`, after complete publication |
+| Other published release (older stable or pre-release) | `<semver>`, the index of the tag push; nothing is built | none |
 
 The names in this table are the part after the add-on id. The registry tag is `<id>-<name>`,
 for example `tables-sha-4edf30cda051` or `voice-development`.
@@ -164,13 +164,19 @@ The workflow `.github/workflows/addons-package.yml` has these jobs.
 | `package` | Needs `plan` and `validate`. One native runner for each enabled platform of each add-on: builds the executable and UI, runs `package.sh` and the native runtime check, uploads the layout. | none |
 | `publish` | One leg for each add-on. Needs `plan`, `validate` and every package leg. Joins the legs of the add-on, pushes platform digests and the index by digest to the repository of the add-on, tags the immutable version, signs by digest (keyless, OCI 1.1 referrers, new bundle format) and verifies with the exact identity of this workflow. | registry login and `id-token: write` |
 | `promote` | One leg for each add-on. Needs `publish`, and through it `validate`. Moves the aliases of a push, serialized by add-on and channel. | registry login |
-| `tag-run` | Release event only. Waits for a successful run of this workflow for the tag push of the same commit. | `actions: read` |
-| `promote-release` | Release event only, one leg for each add-on of the plan. Needs `tag-run`. Reads `<id>-<version>` from the registry, checks with `addonpkg verify-published` that it is a complete index of that add-on, version and commit, signed (index and every platform image) by this workflow at `refs/tags/v<version>`, then moves `latest` to it. | registry login |
 
-A release builds its packages once. The tag push builds, publishes and signs them; the
-release event of the same tag runs no `validate`, `sandbox-image`, `package` or
-`publish` job, so it never pushes an index or a guest image. It promotes and attaches
-what the tag push published, after that run ended green.
+Release finalization needs two things: a public release and the pinned catalog from
+its matching tag push. If the tag build finishes first, the release event uses its
+artifact. If the release is already public when the tag run renders the catalog,
+that run can finish the release. Neither path polls for the other or rebuilds on
+the release event. A draft gets no catalog. Before attachment, the registry must
+serve the pinned package digests and Sandbox guest images.
+
+Each public release gets its own `addons-index.yaml`. Retrying with identical bytes
+is safe; a different existing catalog is an error, never an invitation to overwrite
+it. Only the current latest stable release can advance `<id>-latest`.
+`addonpkg verify-published` verifies the immutable add-on index, its revision and
+platform images against the signing identity of the tag before promotion.
 
 An add-on with no enabled platform gets no legs. On a pull request or a branch push this
 fails nothing. On an event that publishes, the plan fails for that add-on and nothing is
@@ -235,6 +241,7 @@ An add-on that holds `sandbox=workspace.`, `office=workspace.` or `web=workspace
 - `workspace.changes` lists the change sets after a revision.
 - `workspace.admin` answers only when the user of the request is an administrator, and is refused for anyone else. An add-on uses it to guard a setting; it never decides who is an administrator itself.
 - `workspace.export` copies one file of the user into the data directory, and `workspace.import` (an `act` request) writes one file of the data directory into the files of the user, with the version check of the files API.
+- `workspace.import` with `"chatFolder": true` takes a file name as `path` and writes the file into the folder of the chat of the call (`Chats/<folder>/`, which the host makes when it is missing). A call that no chat made, or a chat that keeps no file (incognito), is refused. The apply of a write tool that declares `chatFiles` (feature level 16) may call `workspace.import` too, although it is an `apply` request and not an `act` request. That call must set `chatFolder` and must not set `overwrite` or `baseVersion`: it saves a new file in the folder of the chat that proposed the change and nowhere else. When the name is taken, the host keeps the file that is there and gives the new file another name (`conflictOf` names the one asked for). Any other `apply` request, a preview and a call that no chat made still cannot import.
 
 Every call runs as the user of the live request, never as a user named in the arguments. `dir` is a relative folder inside the add-on's data directory; an absolute path, a parent reference or a symbolic link is refused.
 
@@ -245,6 +252,7 @@ What a call can reach depends on who made the request:
   - In a chat whose agent has a folder (see [Folders of an agent]({{%relref "/features/chats-and-agents/chats-agents#folders-of-an-agent" %}})), `/` is the agent's folder. A path names a file inside it: `/Other/x` is `Other/x` inside the folder, not a folder of the home. The add-on can also name the chat's own folder as `/workspace/chat/x`, and the shared folders as `/workspace/shared-<name>/x` (read only). A path with a parent reference, NUL or a control character is refused. An encoded or look-alike separator (`..%2f`, `%2e%2e`, a backslash, U+2024, U+FF0F) is part of a name. A path outside these folders is not found. The agent's mode applies: a read-only folder takes no file.
   - When an add-on mounts its `/` at `home`, the host also mounts the chat's folder at `chat` in a chat whose agent has a folder, so the Sandbox sees `/workspace/home` and `/workspace/chat` as the chat's file tools do. No add-on needs a change for this.
   - `workspace.changes` lists only the change sets inside the chat's folders, and a `workspace.commit` entry outside every mount comes back as an `outside-view` conflict.
+  - A change that waits for a person keeps the chat it was proposed in. Its apply acts with that chat's access, also when the person confirms it later in the browser or in a messaging chat. A proposal stored by an older release has no chat and applies as a call that no chat made.
   - A call whose chat the host cannot resolve (the chat is gone, its agent's folder is missing, or the binding names another user than the actor) is refused with `bad_request`. It never falls back to the home. An action always works for one chat, so an action request that carries no binding and whose resource names no chat of the user is refused too.
 - **A call that no chat made**, such as a call from the add-on's own page or the OpenAI-compatible route, works on the user's whole home, as the Files page does. The person acts with their own rights there.
 
