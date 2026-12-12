@@ -118,4 +118,36 @@ inline std::optional<draft_sampling> parse_draft_sampling(const std::string & va
     return std::nullopt;
 }
 
+// apply_request_reasoning_budget forwards a per-request reasoning budget from
+// gRPC metadata ("reasoning_budget_tokens", or its alias "thinking_budget_tokens")
+// to the top level of the chat request body that llama.cpp's
+// oaicompat_chat_params_parse reads, and strips both engine keys from
+// chat_template_kwargs so they are not passed into the chat template.
+// Missing or invalid values leave body_json untouched.
+template <typename Metadata, typename Json>
+void apply_request_reasoning_budget(const Metadata & metadata, Json & body_json) {
+    static constexpr const char * kKeys[] = {
+        "reasoning_budget_tokens",
+        "thinking_budget_tokens",
+    };
+    for (const char * key : kKeys) {
+        const auto it = metadata.find(key);
+        if (it == metadata.end()) {
+            continue;
+        }
+        const auto budget = parse_reasoning_budget_tokens(it->second);
+        if (!budget) {
+            continue;
+        }
+        body_json["reasoning_budget_tokens"] = *budget;
+        auto ctk = body_json.find("chat_template_kwargs");
+        if (ctk != body_json.end() && ctk->is_object()) {
+            for (const char * k : kKeys) {
+                ctk->erase(k);
+            }
+        }
+        return;
+    }
+}
+
 } // namespace llama_grpc
