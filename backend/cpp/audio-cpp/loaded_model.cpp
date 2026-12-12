@@ -391,6 +391,9 @@ LoadedModel::LoadedModel(const std::string &resolved_path,
     // could have caught.
     session_options_.backend.type = parse_backend_type(options.backend);
     session_options_.backend.device = options.device;
+    if (!options.backend_impl.empty()) {
+        session_options_.backend.impl = options.backend_impl;
+    }
     if (options.threads > 0) {
         session_options_.backend.threads = options.threads;
     }

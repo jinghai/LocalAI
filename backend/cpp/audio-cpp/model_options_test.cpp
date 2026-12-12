@@ -46,6 +46,7 @@ static void test_defaults() {
     // grpc-server merges the AUDIOCPP_DEFAULT_BACKEND fallback only when the
     // model's options chose nothing.
     check(!r.options.backend_set, "backend_set defaults to false");
+    check(r.options.backend_impl.empty(), "backend_impl defaults to empty");
     check(r.options.device == 0, "device defaults to 0");
     check(r.options.threads == 0, "threads defaults to 0");
     check(r.options.busy_timeout_ms == 0, "busy_timeout_ms defaults to 0");
@@ -85,6 +86,14 @@ static void test_scalar_options() {
           "HIP backend option is accepted");
     check(parse_model_options({"backend:rocm"}).error.empty(),
           "ROCm backend alias is accepted");
+
+    auto hip_impl = parse_model_options({"backend:hip", "backend_impl:gfx1151_v1"});
+    check(hip_impl.error.empty(), "backend_impl option is accepted");
+    check(hip_impl.options.backend == "hip", "backend paired with backend_impl parsed");
+    check(hip_impl.options.backend_impl == "gfx1151_v1", "backend_impl value parsed");
+    auto empty_impl = parse_model_options({"backend_impl:"});
+    check(empty_impl.error.empty() && empty_impl.options.backend_impl.empty(),
+          "empty backend_impl keeps default empty string");
 }
 
 // Values containing colons must survive: split on the FIRST colon only.

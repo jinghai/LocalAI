@@ -23,6 +23,9 @@ struct ModelOptions {
     // and a legitimate explicit choice, so the value alone cannot tell them
     // apart, and a caller merging in its own fallback needs the difference.
     bool backend_set = false;
+    // Optional ggml backend implementation name (e.g. "gfx1151_v1" for HIP on
+    // Strix Halo). Empty keeps the backend's default implementation.
+    std::string backend_impl;
     int device = 0;
     // True once a `device:` entry has been seen. 0 is both the default and a
     // legitimate device index, so the value alone cannot tell an explicit

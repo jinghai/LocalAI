@@ -121,6 +121,8 @@ ParsedOptions parse_model_options(const std::vector<std::string> &entries) {
             }
             parsed.options.backend = value;
             parsed.options.backend_set = true;
+        } else if (key == "backend_impl") {
+            parsed.options.backend_impl = value;
         } else if (key == "model_spec_override") {
             parsed.options.model_spec_override = value;
         } else if (key == "device") {
@@ -153,9 +155,10 @@ ParsedOptions parse_model_options(const std::vector<std::string> &entries) {
             // Quotes the whole entry, not just the key: an entry like ":value"
             // has an empty key and would otherwise leave nothing to grep for.
             parsed.error = "audio-cpp: unknown option key '" + entry +
-                           "'. Known keys: family, task, backend, device, "
-                           "threads, model_spec_override, busy_timeout_ms, "
-                           "live_idle_timeout_ms, load.<key>, session.<key>";
+                           "'. Known keys: family, task, backend, backend_impl, "
+                           "device, threads, model_spec_override, "
+                           "busy_timeout_ms, live_idle_timeout_ms, "
+                           "load.<key>, session.<key>";
             return parsed;
         }
     }
