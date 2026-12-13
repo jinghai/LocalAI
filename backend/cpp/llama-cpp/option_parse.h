@@ -124,6 +124,7 @@ inline std::optional<draft_sampling> parse_draft_sampling(const std::string & va
 // oaicompat_chat_params_parse reads, and strips both engine keys from
 // chat_template_kwargs so they are not passed into the chat template.
 // Missing or invalid values leave body_json untouched.
+// A per-request -1 keeps the model's configured budget (it does not mean "unlimited").
 template <typename Metadata, typename Json>
 void apply_request_reasoning_budget(const Metadata & metadata, Json & body_json) {
     static constexpr const char * kKeys[] = {
@@ -140,10 +141,10 @@ void apply_request_reasoning_budget(const Metadata & metadata, Json & body_json)
             continue;
         }
         body_json["reasoning_budget_tokens"] = *budget;
-        auto ctk = body_json.find("chat_template_kwargs");
-        if (ctk != body_json.end() && ctk->is_object()) {
+        if (body_json.contains("chat_template_kwargs") && body_json["chat_template_kwargs"].is_object()) {
+            auto & ctk = body_json["chat_template_kwargs"];
             for (const char * k : kKeys) {
-                ctk->erase(k);
+                ctk.erase(k);
             }
         }
         return;

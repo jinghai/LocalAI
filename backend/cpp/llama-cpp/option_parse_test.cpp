@@ -31,178 +31,104 @@ static void budget_case(const char * in, std::optional<int> want) {
     check(llama_grpc::parse_reasoning_budget_tokens(in) == want, "parse_reasoning_budget_tokens", in);
 }
 
+// Contract stub for llama.cpp's common_json (the real request body type in grpc-server.cpp):
+// it offers contains/operator[]/is_object/erase, but no find() and no iterator arrow.
+struct common_json_stub {
+    bool                                    is_obj = true;
+    int                                     number = 0;
+    std::map<std::string, common_json_stub> members;
+    bool             is_object() const { return is_obj; }
+    bool             contains(const std::string & key) const { return members.count(key) > 0; }
+    common_json_stub & operator[](const char * key) { return members[key]; }
+    void               erase(const std::string & key) { members.erase(key); }
+    common_json_stub & operator=(int value) { number = value; return *this; }
+};
+
 static void test_apply_request_reasoning_budget() {
     using json = nlohmann::json;
     using metadata_map = std::map<std::string, std::string>;
 
-    // 1. Primary key: positive, zero, and -1 all forward as integers and strip engine keys.
-    {
-        const struct {
-            const char * raw;
-            int want;
-        } valid_cases[] = {
-            {"256", 256},
-            {"0", 0},
-            {"-1", -1},
-            {" 64", 64},
-            {"+64", 64},
-        };
-        for (const auto & tc : valid_cases) {
-            metadata_map meta = {{"reasoning_budget_tokens", tc.raw}};
-            json body = {
-                {"model", "test"},
-                {"chat_template_kwargs", {
-                    {"enable_thinking", true},
-                    {"reasoning_budget_tokens", tc.raw},
-                }},
-            };
-            llama_grpc::apply_request_reasoning_budget(meta, body);
-            check(body.contains("reasoning_budget_tokens") && body["reasoning_budget_tokens"] == tc.want,
-                  "apply primary budget value", tc.raw);
-            check(!body["chat_template_kwargs"].contains("reasoning_budget_tokens"),
-                  "strip primary key from chat_template_kwargs", tc.raw);
-            check(body["chat_template_kwargs"]["enable_thinking"] == true,
-                  "preserve sibling chat_template_kwargs", tc.raw);
+    // 1. Valid primary, alias, precedence, and invalid-primary fallback.
+    auto apply_case = [](const char * label, const metadata_map & meta, int want) {
+        json kwargs = {{"enable_thinking", true}, {"reasoning_budget_tokens", "x"}, {"thinking_budget_tokens", "y"}};
+        for (const auto & kv : meta) {
+            kwargs[kv.first] = kv.second;
         }
+        json body = {{"model", "test"}, {"chat_template_kwargs", kwargs}};
+        llama_grpc::apply_request_reasoning_budget(meta, body);
+        check(body.contains("reasoning_budget_tokens") && body["reasoning_budget_tokens"] == want, "apply budget value", label);
+        check(!body["chat_template_kwargs"].contains("reasoning_budget_tokens"), "strip reasoning_budget_tokens", label);
+        check(!body["chat_template_kwargs"].contains("thinking_budget_tokens"), "strip thinking_budget_tokens", label);
+        check(body["chat_template_kwargs"]["enable_thinking"] == true, "preserve sibling chat_template_kwargs", label);
+    };
+    const struct { const char * label; metadata_map meta; int want; } cases[] = {
+        {"primary 256", {{"reasoning_budget_tokens", "256"}}, 256},
+        {"primary 0", {{"reasoning_budget_tokens", "0"}}, 0},
+        {"primary -1", {{"reasoning_budget_tokens", "-1"}}, -1},
+        {"alias 64", {{"thinking_budget_tokens", "64"}}, 64},
+        {"primary wins", {{"reasoning_budget_tokens", "64"}, {"thinking_budget_tokens", "4096"}}, 64},
+        {"primary valid, alias bad", {{"reasoning_budget_tokens", "128"}, {"thinking_budget_tokens", "bad"}}, 128},
+        {"fallback alias", {{"reasoning_budget_tokens", "bad"}, {"thinking_budget_tokens", "128"}}, 128},
+    };
+    for (const auto & tc : cases) {
+        apply_case(tc.label, tc.meta, tc.want);
     }
 
-    // 2. Missing key (empty metadata or unrelated keys): body_json untouched.
-    {
-        const metadata_map metas[] = {
-            {},
-            {{"enable_thinking", "true"}, {"other", "123"}},
-        };
-        for (const auto & meta : metas) {
-            const json original = {
-                {"model", "test"},
-                {"chat_template_kwargs", {{"enable_thinking", true}}},
-            };
-            json body = original;
-            llama_grpc::apply_request_reasoning_budget(meta, body);
-            check(body == original, "missing key leaves body_json untouched", "missing");
+    // 2. No-op metadata combinations (empty, unrelated, missing+invalid alias, both invalid): body_json untouched.
+    const metadata_map noop_metas[] = {
+        {},
+        {{"enable_thinking", "true"}, {"other", "123"}},
+        {{"thinking_budget_tokens", "bad"}},
+        {{"reasoning_budget_tokens", "bad"}, {"thinking_budget_tokens", "bad"}},
+    };
+    for (const auto & meta : noop_metas) {
+        json kwargs = {{"enable_thinking", true}};
+        for (const auto & kv : meta) {
+            kwargs[kv.first] = kv.second;
         }
+        const json original = {{"model", "test"}, {"chat_template_kwargs", kwargs}};
+        json body = original;
+        llama_grpc::apply_request_reasoning_budget(meta, body);
+        check(body == original, "no-op metadata leaves body_json untouched", "noop");
     }
 
     // 3. Invalid values: body_json and chat_template_kwargs untouched.
-    {
-        const char * invalid_values[] = {
-            "abc",
-            "-2",
-            "",
-            "1.5",
-            "64abc",
-            "64 ",
-            "99999999999999999999",
-        };
-        for (const char * raw : invalid_values) {
-            metadata_map meta = {{"reasoning_budget_tokens", raw}};
-            const json original = {
-                {"model", "test"},
-                {"chat_template_kwargs", {
-                    {"enable_thinking", true},
-                    {"reasoning_budget_tokens", raw},
-                }},
-            };
-            json body = original;
-            llama_grpc::apply_request_reasoning_budget(meta, body);
-            check(body == original, "invalid budget leaves body_json untouched", raw);
-        }
+    const char * invalid_values[] = {"abc", "-2", "", "1.5", "64abc", "64 ", "99999999999999999999"};
+    for (const char * raw : invalid_values) {
+        const metadata_map meta = {{"reasoning_budget_tokens", raw}};
+        const json original = {{"model", "test"}, {"chat_template_kwargs", {{"enable_thinking", true}, {"reasoning_budget_tokens", raw}}}};
+        json body = original;
+        llama_grpc::apply_request_reasoning_budget(meta, body);
+        check(body == original, "invalid budget leaves body_json untouched", raw);
     }
 
-    // 4. Alias key: thinking_budget_tokens maps to top-level reasoning_budget_tokens.
+    // 4. common_json contract stub: strips keys while keeping siblings, absent kwargs, non-object kwargs.
+    const metadata_map meta32 = {{"reasoning_budget_tokens", "32"}};
     {
-        metadata_map meta = {{"thinking_budget_tokens", "64"}};
-        json body = {
-            {"model", "test"},
-            {"chat_template_kwargs", {
-                {"enable_thinking", true},
-                {"thinking_budget_tokens", "64"},
-            }},
-        };
-        llama_grpc::apply_request_reasoning_budget(meta, body);
-        check(body.contains("reasoning_budget_tokens") && body["reasoning_budget_tokens"] == 64,
-              "alias sets reasoning_budget_tokens", "thinking_budget_tokens=64");
-        check(!body["chat_template_kwargs"].contains("thinking_budget_tokens"),
-              "alias stripped from chat_template_kwargs", "thinking_budget_tokens=64");
-        check(body["chat_template_kwargs"]["enable_thinking"] == true,
-              "alias preserves other chat_template_kwargs", "thinking_budget_tokens=64");
-    }
-
-    // 5. Precedence: primary wins over alias, and both keys are stripped from chat_template_kwargs.
-    {
-        metadata_map meta = {
-            {"reasoning_budget_tokens", "64"},
-            {"thinking_budget_tokens", "4096"},
-        };
-        json body = {
-            {"chat_template_kwargs", {
-                {"enable_thinking", true},
-                {"reasoning_budget_tokens", "64"},
-                {"thinking_budget_tokens", "4096"},
-            }},
-        };
-        llama_grpc::apply_request_reasoning_budget(meta, body);
-        check(body["reasoning_budget_tokens"] == 64, "primary wins over alias", "64 vs 4096");
-        check(!body["chat_template_kwargs"].contains("reasoning_budget_tokens"),
-              "primary stripped when both present", "64 vs 4096");
-        check(!body["chat_template_kwargs"].contains("thinking_budget_tokens"),
-              "alias stripped when both present", "64 vs 4096");
-        check(body["chat_template_kwargs"]["enable_thinking"] == true,
-              "other kwargs preserved when both present", "64 vs 4096");
-    }
-
-    // 6. Fallback: invalid primary falls back to valid alias, and both keys are stripped.
-    {
-        metadata_map meta = {
-            {"reasoning_budget_tokens", "bad"},
-            {"thinking_budget_tokens", "128"},
-        };
-        json body = {
-            {"chat_template_kwargs", {
-                {"enable_thinking", true},
-                {"reasoning_budget_tokens", "bad"},
-                {"thinking_budget_tokens", "128"},
-            }},
-        };
-        llama_grpc::apply_request_reasoning_budget(meta, body);
-        check(body["reasoning_budget_tokens"] == 128, "invalid primary falls back to alias", "bad + 128");
-        check(!body["chat_template_kwargs"].contains("reasoning_budget_tokens"),
-              "invalid primary stripped on fallback", "bad + 128");
-        check(!body["chat_template_kwargs"].contains("thinking_budget_tokens"),
-              "alias stripped on fallback", "bad + 128");
-        check(body["chat_template_kwargs"]["enable_thinking"] == true,
-              "other kwargs preserved on fallback", "bad + 128");
-    }
-
-    // 7. Edge cases: no chat_template_kwargs created; non-object chat_template_kwargs does not crash;
-    //    ordered_json compatibility (as used by llama.cpp server code).
-    {
-        metadata_map meta = {{"reasoning_budget_tokens", "32"}};
-        json body = {{"model", "test"}};
-        llama_grpc::apply_request_reasoning_budget(meta, body);
-        check(body["reasoning_budget_tokens"] == 32, "budget set without chat_template_kwargs", "32");
-        check(!body.contains("chat_template_kwargs"),
-              "does not create chat_template_kwargs when absent", "32");
+        common_json_stub body;
+        body["chat_template_kwargs"]["enable_thinking"] = 1;
+        body["chat_template_kwargs"]["reasoning_budget_tokens"] = 32;
+        body["chat_template_kwargs"]["thinking_budget_tokens"] = 64;
+        llama_grpc::apply_request_reasoning_budget(meta32, body);
+        check(body.contains("reasoning_budget_tokens") && body["reasoning_budget_tokens"].number == 32, "stub budget set", "32");
+        check(!body["chat_template_kwargs"].contains("reasoning_budget_tokens") &&
+              !body["chat_template_kwargs"].contains("thinking_budget_tokens"), "stub strips engine keys", "32");
+        check(body["chat_template_kwargs"].contains("enable_thinking") &&
+              body["chat_template_kwargs"]["enable_thinking"].number == 1, "stub preserves sibling key", "32");
     }
     {
-        metadata_map meta = {{"reasoning_budget_tokens", "32"}};
-        json body = {{"chat_template_kwargs", nullptr}};
-        llama_grpc::apply_request_reasoning_budget(meta, body);
-        check(body["reasoning_budget_tokens"] == 32, "budget set with null chat_template_kwargs", "null");
-        check(body["chat_template_kwargs"].is_null(), "null chat_template_kwargs preserved", "null");
+        common_json_stub body;
+        llama_grpc::apply_request_reasoning_budget(meta32, body);
+        check(body["reasoning_budget_tokens"].number == 32, "stub budget set without kwargs", "32");
+        check(!body.contains("chat_template_kwargs"), "stub does not create absent kwargs", "32");
     }
     {
-        metadata_map meta = {{"reasoning_budget_tokens", "512"}};
-        nlohmann::ordered_json body = {
-            {"chat_template_kwargs", {
-                {"enable_thinking", true},
-                {"reasoning_budget_tokens", "512"},
-            }},
-        };
-        llama_grpc::apply_request_reasoning_budget(meta, body);
-        check(body["reasoning_budget_tokens"] == 512, "ordered_json budget set", "512");
-        check(!body["chat_template_kwargs"].contains("reasoning_budget_tokens"),
-              "ordered_json strips budget key", "512");
+        common_json_stub body;
+        body["chat_template_kwargs"].is_obj = false;
+        body["chat_template_kwargs"].number = 9;
+        llama_grpc::apply_request_reasoning_budget(meta32, body);
+        check(body["reasoning_budget_tokens"].number == 32, "stub budget set with non-object kwargs", "non-object");
+        check(!body["chat_template_kwargs"].is_object() && body["chat_template_kwargs"].number == 9, "stub preserves non-object kwargs", "non-object");
     }
 }
 
