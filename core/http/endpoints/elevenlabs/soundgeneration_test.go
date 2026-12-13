@@ -3,11 +3,14 @@ package elevenlabs_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -38,6 +41,9 @@ type soundBackend struct {
 	cancel     context.CancelFunc
 	prediction *pb.PredictOptions
 	audio      *pb.SoundGenerationRequest
+	srcPath    string
+	srcContent []byte
+	srcReadErr error
 	ctx        context.Context
 }
 
@@ -62,6 +68,10 @@ func (b *soundBackend) Predict(ctx context.Context, in *pb.PredictOptions, _ ...
 func (b *soundBackend) SoundGeneration(ctx context.Context, in *pb.SoundGenerationRequest, _ ...ggrpc.CallOption) (*pb.Result, error) {
 	b.audio = in
 	b.ctx = ctx
+	if in.Src != nil && *in.Src != "" {
+		b.srcPath = *in.Src
+		b.srcContent, b.srcReadErr = os.ReadFile(*in.Src)
+	}
 	if err := os.WriteFile(in.Dst, []byte("fLaC test"), 0600); err != nil {
 		return nil, err
 	}
@@ -341,5 +351,76 @@ var _ = Describe("Sound Expansion HTTP", func() {
 		Expect(request()).To(MatchError(ContainSubstring("context canceled")))
 		Expect(fake.ctx.Err()).To(MatchError(context.Canceled))
 		Expect(fake.audio).To(BeNil())
+	})
+	Context("source_audio passthrough", func() {
+		BeforeEach(func() {
+			input.ExpansionModel = nil
+		})
+		It("leaves Src nil when source_audio is omitted", func() {
+			Expect(request()).To(Succeed())
+			Expect(fake.audio).NotTo(BeNil())
+			Expect(fake.audio.Src).To(BeNil())
+		})
+		It("decodes raw base64 source_audio into a temp file and cleans it up", func() {
+			payload := []byte("RIFF\x24\x00\x00\x00WAVEfmt test-wav-payload")
+			input.SourceAudio = base64.StdEncoding.EncodeToString(payload)
+			Expect(request()).To(Succeed())
+			Expect(fake.audio).NotTo(BeNil())
+			Expect(fake.audio.Src).NotTo(BeNil())
+			Expect(fake.srcReadErr).NotTo(HaveOccurred())
+			Expect(fake.srcContent).To(Equal(payload))
+			Expect(filepath.Base(fake.srcPath)).To(HavePrefix("soundgen-src-"))
+			Expect(filepath.Ext(fake.srcPath)).To(Equal(".wav"))
+			_, statErr := os.Stat(fake.srcPath)
+			Expect(os.IsNotExist(statErr)).To(BeTrue())
+		})
+		It("strips data URI prefix, detects format extensions, and cleans up temp files", func() {
+			cases := []struct {
+				prefix  string
+				payload []byte
+				ext     string
+			}{
+				{"data:audio/wav;base64,", []byte("RIFF1234WAVEpayload"), ".wav"},
+				{"data:audio/flac;base64,", []byte("fLaCpayload"), ".flac"},
+				{"data:audio/ogg;base64,", []byte("OggSpayload"), ".ogg"},
+				{"data:audio/mpeg;base64,", []byte("ID3payload"), ".mp3"},
+				{"", []byte{0xFF, 0xFB, 0x90, 0x00}, ".mp3"},
+			}
+			for _, tc := range cases {
+				fake.srcPath = ""
+				fake.srcContent = nil
+				fake.srcReadErr = nil
+				input.SourceAudio = tc.prefix + base64.StdEncoding.EncodeToString(tc.payload)
+				Expect(request()).To(Succeed())
+				Expect(fake.srcReadErr).NotTo(HaveOccurred())
+				Expect(fake.srcContent).To(Equal(tc.payload))
+				Expect(filepath.Ext(fake.srcPath)).To(Equal(tc.ext))
+				_, statErr := os.Stat(fake.srcPath)
+				Expect(os.IsNotExist(statErr)).To(BeTrue())
+			}
+		})
+		It("returns HTTP 400 for invalid base64 or malformed data URI", func() {
+			for _, bad := range []string{"!!!not-base64!!!", "data:audio/wav,notbase64", "data:audio/wav;base64"} {
+				fake.audio = nil
+				input.SourceAudio = bad
+				err := request()
+				Expect(err).To(HaveOccurred())
+				var httpErr *echo.HTTPError
+				Expect(errors.As(err, &httpErr)).To(BeTrue())
+				Expect(httpErr.Code).To(Equal(http.StatusBadRequest))
+				Expect(fake.audio).To(BeNil())
+			}
+		})
+		It("returns HTTP 400 when source_audio exceeds the 50 MiB limit", func() {
+			// 50 MiB + 1 byte encoded length exceeds the pre-decode cap without allocating a huge buffer.
+			oversized := strings.Repeat("AAAA", ((50*1024*1024+1024*1024)/3)+16)
+			input.SourceAudio = oversized
+			err := request()
+			Expect(err).To(HaveOccurred())
+			var httpErr *echo.HTTPError
+			Expect(errors.As(err, &httpErr)).To(BeTrue())
+			Expect(httpErr.Code).To(Equal(http.StatusBadRequest))
+			Expect(fake.audio).To(BeNil())
+		})
 	})
 })

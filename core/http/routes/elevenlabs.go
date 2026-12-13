@@ -2,6 +2,7 @@ package routes
 
 import (
 	"github.com/labstack/echo/v4"
+	echomiddleware "github.com/labstack/echo/v4/middleware"
 	"github.com/mudler/LocalAI/core/config"
 	"github.com/mudler/LocalAI/core/http/endpoints/elevenlabs"
 	"github.com/mudler/LocalAI/core/http/middleware"
@@ -26,6 +27,7 @@ func RegisterElevenLabsRoutes(app *echo.Echo,
 	soundGenHandler := elevenlabs.SoundGenerationEndpoint(cl, ml, appConfig, authDB)
 	app.POST("/v1/sound-generation",
 		soundGenHandler,
+		echomiddleware.BodyLimit("72M"),
 		re.BuildFilteredFirstAvailableDefaultModel(config.BuildUsecaseFilterFn(config.FLAG_SOUND_GENERATION)),
 		re.SetModelAndConfig(func() schema.LocalAIRequest { return new(schema.ElevenLabsSoundGenerationRequest) }))
 

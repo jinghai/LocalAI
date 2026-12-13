@@ -1,9 +1,14 @@
 package elevenlabs
 
 import (
+	"bytes"
+	"encoding/base64"
+	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/labstack/echo/v4"
 	"github.com/mudler/LocalAI/core/backend"
@@ -16,6 +21,61 @@ import (
 	"github.com/mudler/xlog"
 	"gorm.io/gorm"
 )
+
+const (
+	maxSourceAudioBytes = 50 * 1024 * 1024 // 50 MiB decoded limit
+	// Reject oversized base64 strings before allocating the decode buffer
+	// while leaving headroom for optional line breaks in standard base64.
+	maxSourceAudioEncodedLen = ((maxSourceAudioBytes+2)/3)*4 + 1024*1024
+)
+
+func detectAudioExtension(data []byte) string {
+	switch {
+	case bytes.HasPrefix(data, []byte("RIFF")):
+		return ".wav"
+	case bytes.HasPrefix(data, []byte("fLaC")):
+		return ".flac"
+	case bytes.HasPrefix(data, []byte("OggS")):
+		return ".ogg"
+	case bytes.HasPrefix(data, []byte("ID3")),
+		len(data) >= 2 && data[0] == 0xFF && (data[1] == 0xFB || data[1] == 0xF3 || data[1] == 0xF2):
+		return ".mp3"
+	default:
+		return ".wav"
+	}
+}
+
+func decodeSourceAudio(raw string) ([]byte, string, error) {
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(strings.ToLower(s), "data:") {
+		comma := strings.IndexByte(s, ',')
+		if comma < 0 {
+			return nil, "", fmt.Errorf("invalid source_audio data URI: missing comma separator")
+		}
+		header := strings.ToLower(strings.TrimSpace(s[:comma]))
+		if !strings.HasSuffix(header, ";base64") {
+			return nil, "", fmt.Errorf("invalid source_audio data URI: expected base64 encoding")
+		}
+		s = strings.TrimSpace(s[comma+1:])
+	}
+	if s == "" {
+		return nil, "", fmt.Errorf("source_audio must not be empty")
+	}
+	if len(s) > maxSourceAudioEncodedLen {
+		return nil, "", fmt.Errorf("source_audio exceeds maximum decoded size of %d bytes", maxSourceAudioBytes)
+	}
+	data, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil, "", fmt.Errorf("invalid source_audio base64: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, "", fmt.Errorf("source_audio must not be empty")
+	}
+	if len(data) > maxSourceAudioBytes {
+		return nil, "", fmt.Errorf("source_audio exceeds maximum decoded size of %d bytes", maxSourceAudioBytes)
+	}
+	return data, detectAudioExtension(data), nil
+}
 
 // SoundGenerationEndpoint is the ElevenLabs SoundGeneration endpoint https://elevenlabs.io/docs/api-reference/sound-generation
 // @Summary Generates audio from the input text.
@@ -56,11 +116,49 @@ func SoundGenerationEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader
 			}
 		}
 
+		var (
+			srcBytes []byte
+			srcExt   string
+		)
+		if input.SourceAudio != "" {
+			var err error
+			srcBytes, srcExt, err = decodeSourceAudio(input.SourceAudio)
+			if err != nil {
+				return echo.NewHTTPError(http.StatusBadRequest, err.Error()).SetInternal(err)
+			}
+		}
+
 		expandedInput, err := backend.ExpandSoundRequest(c.Request().Context(), *input, cl, ml, appConfig)
 		if err != nil {
 			return echo.NewHTTPError(400, err.Error()).SetInternal(err)
 		}
 		input = &expandedInput
+
+		var sourceFile *string
+		if len(srcBytes) > 0 {
+			audioDir := filepath.Join(appConfig.GeneratedContentDir, "audio")
+			if err := os.MkdirAll(audioDir, 0750); err != nil {
+				return echo.NewHTTPError(http.StatusInternalServerError, fmt.Sprintf("failed creating audio directory: %v", err)).SetInternal(err)
+			}
+			tmpFile, err := os.CreateTemp(audioDir, "soundgen-src-*"+srcExt)
+			if err != nil {
+				return echo.NewHTTPError(http.StatusInternalServerError, fmt.Sprintf("failed creating temporary source audio file: %v", err)).SetInternal(err)
+			}
+			tmpPath := tmpFile.Name()
+			if absPath, absErr := filepath.Abs(tmpPath); absErr == nil {
+				tmpPath = absPath
+			}
+			defer os.Remove(tmpPath)
+			if _, err := tmpFile.Write(srcBytes); err != nil {
+				_ = tmpFile.Close()
+				return echo.NewHTTPError(http.StatusInternalServerError, fmt.Sprintf("failed writing temporary source audio file: %v", err)).SetInternal(err)
+			}
+			if err := tmpFile.Close(); err != nil {
+				return echo.NewHTTPError(http.StatusInternalServerError, fmt.Sprintf("failed closing temporary source audio file: %v", err)).SetInternal(err)
+			}
+			srcBytes = nil
+			sourceFile = &tmpPath
+		}
 
 		xlog.Debug("Sound Generation Request about to be sent to backend", "modelFile", "modelFile", "backend", cfg.Backend)
 
@@ -76,7 +174,7 @@ func SoundGenerationEndpoint(cl *config.ModelConfigLoader, ml *model.ModelLoader
 		filePath, _, err := backend.SoundGeneration(
 			c.Request().Context(),
 			input.Text, input.Duration, input.Temperature, input.DoSample,
-			nil, nil,
+			sourceFile, nil,
 			input.Think, input.Caption, input.Lyrics, bpm, input.Keyscale,
 			language, input.Timesignature,
 			input.Instrumental, input.Params,

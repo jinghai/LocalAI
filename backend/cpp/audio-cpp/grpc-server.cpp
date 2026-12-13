@@ -1284,35 +1284,20 @@ public:
                     "audio-cpp: SoundGeneration needs a dst output path");
             }
 
-            // DO NOT WIRE src INTO THE HTTP LAYER UNTIL THE PIN IS BUMPED PAST
-            // THE FIX. Setting src on a stable_audio model CORRUPTS THE HEAP AND
-            // ABORTS THE PROCESS in the pinned upstream: "free(): invalid size"
-            // / "munmap_chunk(): invalid pointer", SIGABRT, backend gone. It is
-            // upstream's, not this handler's, and it was attributed rather than
-            // assumed: upstream's own audiocpp_cli, built from this same
-            // checkout, aborts identically with --audio at exit 134, at both
-            // 44.1 kHz stereo and 24 kHz mono, and completes cleanly with no
-            // --audio at all. It is therefore neither caused nor worsened by
-            // reading the clip at its native rate below.
-            //
-            // The only thing keeping that off the network today is an OMISSION:
-            // core/http/endpoints/elevenlabs/soundgeneration.go passes nil for
-            // sourceFile, and schema.ElevenLabsSoundGenerationRequest has no
-            // field for it, so the sole caller that can set src is
-            // core/cli/soundgeneration.go. Adding the field to that schema turns
-            // a local CLI crash into a remotely reachable heap corruption with
-            // fully attacker-influenced input. Nobody reading that Go schema
-            // would know why the field is missing, which is why this is written
-            // here as well as in the task report.
-            //
-            // No family blocklist is applied: ace_step's editing routes
-            // legitimately need src, and a family-specific guard here would rot.
+            // Setting src on a stable_audio model CORRUPTS THE HEAP AND ABORTS
+            // THE PROCESS in the pinned upstream ("free(): invalid size" /
+            // "munmap_chunk(): invalid pointer", SIGABRT). Guard it explicitly
+            // here so ace_step and mulacover can safely accept source_audio over
+            // HTTP without exposing stable_audio to the upstream crash.
             std::optional<engine::runtime::AudioBuffer> source;
             if (request->has_src() && !request->src().empty()) {
+                if (model->family() == "stable_audio") {
+                    throw audiocpp_backend::ConfigError(
+                        "audio-cpp: stable_audio does not support source_audio (upstream heap bug)");
+                }
                 // Native rate and channels. ace_step resamples left and right
-                // separately and stable_audio resamples per channel, so a
-                // downmix here would delete the stereo image of the very clip
-                // they are editing.
+                // separately, so a downmix here would delete the stereo image of
+                // the clip they are editing.
                 source = audiocpp_backend::read_audio_file(
                     request->src(), kVoiceReferenceSampleRate);
             }

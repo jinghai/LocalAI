@@ -541,6 +541,34 @@ static void test_sound_generation_full() {
           "sound: src passes through at its own rate and channel count");
 }
 
+static void test_sound_generation_mulacover_duration() {
+    backend::SoundGenerationRequest request;
+    request.set_duration(15.0f);
+    request.set_lyrics("hello cover");
+    (*request.mutable_params())["tags"] = "pop, piano";
+
+    const auto mula_task = build_sound_generation_request(
+        request, clip(48000, 2), "mulacover");
+    check(option_or(mula_task.options, "duration_sec", "").rfind("15.", 0) == 0,
+          "sound mulacover: duration lands as duration_sec");
+    check(!has_key(mula_task.options, "duration_seconds"),
+          "sound mulacover: duration_seconds is omitted");
+    check(!has_key(mula_task.options, "duration"),
+          "sound mulacover: duration alias is omitted");
+    check(mula_task.audio_input.has_value() &&
+              mula_task.audio_input->sample_rate == 48000,
+          "sound mulacover: source audio passes through");
+
+    const auto ace_task = build_sound_generation_request(
+        request, clip(48000, 2), "ace_step");
+    check(option_or(ace_task.options, "duration_seconds", "").rfind("15.", 0) == 0,
+          "sound ace_step: duration still lands as duration_seconds");
+    check(option_or(ace_task.options, "duration", "").rfind("15.", 0) == 0,
+          "sound ace_step: duration alias preserved");
+    check(!has_key(ace_task.options, "duration_sec"),
+          "sound ace_step: duration_sec is not emitted");
+}
+
 
 // ---------------------------------------------------------------------------
 // apply_transform_text_input
@@ -722,6 +750,7 @@ int main() {
     test_sound_generation_minimal();
     test_sound_generation_caption_style();
     test_sound_generation_full();
+    test_sound_generation_mulacover_duration();
     test_transform_text_absent();
     test_transform_text_canonical_key();
     test_transform_text_alias_key();

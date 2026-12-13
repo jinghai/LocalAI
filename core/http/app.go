@@ -93,6 +93,10 @@ func bodyLimitSkipper(cfg *config.ApplicationConfig) func(echo.Context) bool {
 			// Only the multipart form carries files; a JSON message keeps the
 			// general limit.
 			return strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data")
+		case r.Method == http.MethodPost && c.Path() == "/v1/sound-generation":
+			// Sound generation accepts base64-encoded source_audio up to 50 MiB
+			// decoded (~67 MiB base64); the route enforces its own 72M body limit.
+			return true
 		}
 		return false
 	}

@@ -195,15 +195,16 @@ build_sound_generation_request(const backend::SoundGenerationRequest &request,
     // time. So a forward-tolerant alias is free; it is just not a feature.
 
     if (request.has_duration()) {
-        // duration_seconds is the key that works, and it works everywhere:
-        // ace_step (request_parser.cpp), heartmula (session.cpp, which also
-        // refuses a non-positive value) and stable_audio (request.cpp) all read
-        // it. This is the SoundGeneration analogue of Task 9's return_timestamps.
-        task.options["duration_seconds"] = std::to_string(request.duration());
-        // The proto field's own name. Read by exactly one family, omnivoice, and
-        // omnivoice advertises Tts rather than AudioGeneration, so this RPC can
-        // never route to it: DEAD here, kept only as a forward-tolerant alias.
-        task.options["duration"] = std::to_string(request.duration());
+        if (family == "mulacover") {
+            // MuLaCover validates request options strictly against its spec
+            // contract, which only accepts duration_sec and rejects unknown keys.
+            task.options["duration_sec"] = std::to_string(request.duration());
+        } else {
+            // duration_seconds is the key that works across ace_step, heartmula
+            // and stable_audio; duration rides along as a forward-tolerant alias.
+            task.options["duration_seconds"] = std::to_string(request.duration());
+            task.options["duration"] = std::to_string(request.duration());
+        }
     }
     if (request.has_temperature()) {
         // Read by heartmula. ace_step's sampling temperature is a different,
