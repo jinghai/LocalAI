@@ -4214,6 +4214,7 @@ public:
                         SRV_WRN("failed to parse chat_template_kwargs metadata: %s\n", e.what());
                     }
                 }
+                llama_grpc::apply_request_reasoning_budget(metadata, body_json);
 
                 // Debug: Print full body_json before template processing (includes messages, tools, tool_choice, etc.)
                 SRV_DBG("[CONVERSATION DEBUG] PredictStream: Full body_json before oaicompat_chat_params_parse:\n%s\n", body_json.dump(2).c_str());
@@ -4826,6 +4827,7 @@ public:
                         SRV_WRN("failed to parse chat_template_kwargs metadata: %s\n", e.what());
                     }
                 }
+                llama_grpc::apply_request_reasoning_budget(predict_metadata, body_json);
 
                 // Debug: Print full body_json before template processing (includes messages, tools, tool_choice, etc.)
                 SRV_DBG("[CONVERSATION DEBUG] Predict: Full body_json before oaicompat_chat_params_parse:\n%s\n", body_json.dump(2).c_str());
