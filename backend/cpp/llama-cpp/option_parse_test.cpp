@@ -12,6 +12,7 @@
 
 #include <cstdio>
 #include <map>
+#include <stdexcept>
 #include <string>
 
 static int failures = 0;
@@ -40,7 +41,12 @@ struct common_json_stub {
     bool             is_object() const { return is_obj; }
     bool             contains(const std::string & key) const { return members.count(key) > 0; }
     common_json_stub & operator[](const char * key) { return members[key]; }
-    void               erase(const std::string & key) { members.erase(key); }
+    void               erase(const std::string & key) {
+        if (!is_obj) {
+            throw std::runtime_error("erase on a non-object");
+        }
+        members.erase(key);
+    }
     common_json_stub & operator=(int value) { number = value; return *this; }
 };
 
