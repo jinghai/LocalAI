@@ -168,8 +168,37 @@ build_sound_generation_request(const backend::SoundGenerationRequest &request,
     // src is the input clip for the editing routes. ace_step's repaint, cover
     // and edit routes need it; stable_audio uses it as init_audio or
     // inpaint_audio; heartmula refuses it outright.
+    //
+    // soulx_singer is the exception: it is not an editing route. Its gen task
+    // never reads audio_input; it sings against
+    // `request.voice ? request.voice : voice_` and then voice->speaker->audio,
+    // and throws "SoulX-Singer requires reference voice audio" without one
+    // (src/models/soulx_singer/session.cpp). Left in audio_input, the uploaded
+    // clip reached a family that never looked there, and the request died of a
+    // missing reference while the reference sat one field away. So on that
+    // family the clip is the reference voice, in the same shape
+    // build_tts_request uses for a speaker clip and the AudioTransform handler
+    // uses for a reference: VoiceReference::audio at the file's own rate and
+    // channel count, because the family converts it itself (mixdown, then
+    // sinc-hann to its own rate, src/models/soulx_singer/runtime.cpp
+    // encode_scores). The caller has already read the file at
+    // kVoiceReferenceSampleRate, so nothing is folded here.
+    //
+    // It is NOT also kept in audio_input: this family ignores that field, and
+    // a second copy of the largest allowed upload would be 50 MiB of nothing.
+    // No src means no voice condition is invented: the family's own refusal
+    // above has to stay reachable, since a made-up reference would be a
+    // silently wrong voice instead of an error.
     if (source_audio.has_value()) {
-        task.audio_input = std::move(*source_audio);
+        if (family == "soulx_singer") {
+            engine::runtime::VoiceReference reference;
+            reference.audio = std::move(*source_audio);
+            engine::runtime::VoiceCondition condition;
+            condition.speaker = std::move(reference);
+            task.voice = std::move(condition);
+        } else {
+            task.audio_input = std::move(*source_audio);
+        }
     }
 
     // Generic options are copied first so typed request fields remain authoritative

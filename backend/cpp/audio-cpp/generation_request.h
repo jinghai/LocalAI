@@ -72,6 +72,13 @@ build_tts_request(const backend::TTSRequest &request,
 // when the field was set and non-empty. Same reasoning as above.
 // family comes from LoadedModel::family(), never from the request model name.
 // Marked expansions reject families without a verified field mapping.
+//
+// WHERE THE CLIP LANDS DEPENDS ON THE FAMILY. soulx_singer never reads
+// audio_input on its gen task; it sings against request.voice->speaker->audio
+// and refuses without one ("SoulX-Singer requires reference voice audio"). So
+// on that family the clip is handed over as the reference voice in task.voice.
+// On every other family it stays in task.audio_input, as it always has. With
+// no src, nothing is invented: the family's own refusal stays reachable.
 engine::runtime::TaskRequest
 build_sound_generation_request(const backend::SoundGenerationRequest &request,
                                std::optional<engine::runtime::AudioBuffer> source_audio,

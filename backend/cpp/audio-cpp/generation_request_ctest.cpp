@@ -569,6 +569,83 @@ static void test_sound_generation_mulacover_duration() {
           "sound ace_step: duration_sec is not emitted");
 }
 
+// ---------------------------------------------------------------------------
+// Reference voice on SoundGeneration
+//
+// soulx_singer is the one SoundGeneration family whose gen task never reads
+// audio_input: run() takes `request.voice ? request.voice : voice_` and then
+// voice->speaker->audio, and throws "SoulX-Singer requires reference voice
+// audio" when neither is there (src/models/soulx_singer/session.cpp). A `src`
+// clip left in audio_input therefore reaches a family that never looks at that
+// field, and the request dies of a missing reference while the reference sits
+// one field away. The clip has to be handed over where the family looks.
+//
+// Every other family is pinned unchanged in BOTH directions, because
+// audio_input is load-bearing for them (ace_step's repaint/cover routes,
+// mulacover), and a reference the family did not ask for is not free.
+
+static void test_sound_generation_reference_voice() {
+    backend::SoundGenerationRequest request;
+    request.set_text("a cover of the uploaded song");
+    (*request.mutable_params())["reference_metadata_file"] = "/models/ref.json";
+    (*request.mutable_params())["target_metadata_file"] = "/models/target.json";
+
+    // soulx_singer + src: the clip is the speaker reference, and only that.
+    const auto source = clip(44100, 2);
+    const auto svs = build_sound_generation_request(
+        request, source, "soulx_singer");
+    check(svs.voice.has_value() && svs.voice->speaker.has_value(),
+          "sound svs: src produces a voice condition with a speaker reference");
+    check(svs.voice->speaker->audio.has_value() &&
+              svs.voice->speaker->audio->sample_rate == 44100 &&
+              svs.voice->speaker->audio->channels == 2 &&
+              svs.voice->speaker->audio->samples == source.samples,
+          "sound svs: the reference clip arrives intact, at its own rate and channels");
+    check(!svs.voice->speaker->cached_voice_id.has_value(),
+          "sound svs: a clip is a reference, not a preset name");
+    check(!svs.voice->style.has_value(),
+          "sound svs: no style condition is invented alongside the clip");
+    check(!svs.audio_input.has_value(),
+          "sound svs: src does not also land in audio_input");
+    check(svs.text_input.has_value() &&
+              svs.text_input->text == "a cover of the uploaded song",
+          "sound svs: text still reaches the transcript");
+    check(option_or(svs.options, "reference_metadata_file", "") ==
+              "/models/ref.json" &&
+              option_or(svs.options, "target_metadata_file", "") ==
+              "/models/target.json",
+          "sound svs: the two metadata files still pass through by name");
+    check(!has_key(svs.options, "src"),
+          "sound svs: src still never crosses the option boundary");
+
+    // Every other family + src: exactly what it was before. stable_audio is in
+    // the list only to pin the builder; the handler refuses its src before this
+    // function is ever reached (upstream heap bug), and that guard is not
+    // touched.
+    for (const char *family : {"ace_step", "mulacover", "stable_audio",
+                               "unknown", ""}) {
+        const auto other =
+            build_sound_generation_request(request, clip(48000, 1), family);
+        const std::string label =
+            std::string("sound ") + (family[0] ? family : "<empty family>");
+        check(other.audio_input.has_value() &&
+                  other.audio_input->sample_rate == 48000 &&
+                  other.audio_input->channels == 1 &&
+                  other.audio_input->samples == clip(48000, 1).samples,
+              label + ": src still lands in audio_input");
+        check(!other.voice.has_value(),
+              label + ": src does not become a voice condition");
+    }
+
+    // soulx_singer without src: nothing is fabricated. The family's own
+    // "requires reference voice audio" refusal has to stay reachable, since
+    // an invented reference would be a silently wrong voice instead.
+    const auto bare =
+        build_sound_generation_request(request, std::nullopt, "soulx_singer");
+    check(!bare.voice.has_value() && !bare.audio_input.has_value(),
+          "sound svs: no src means no voice condition and no audio input");
+}
+
 
 // ---------------------------------------------------------------------------
 // apply_transform_text_input
@@ -751,6 +828,7 @@ int main() {
     test_sound_generation_caption_style();
     test_sound_generation_full();
     test_sound_generation_mulacover_duration();
+    test_sound_generation_reference_voice();
     test_transform_text_absent();
     test_transform_text_canonical_key();
     test_transform_text_alias_key();

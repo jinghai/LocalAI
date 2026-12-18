@@ -1297,7 +1297,9 @@ public:
                 }
                 // Native rate and channels. ace_step resamples left and right
                 // separately, so a downmix here would delete the stereo image of
-                // the clip they are editing.
+                // the clip they are editing. soulx_singer takes the same clip
+                // as its reference voice instead of as audio_input; that split
+                // is made in build_sound_generation_request, by family.
                 source = audiocpp_backend::read_audio_file(
                     request->src(), kVoiceReferenceSampleRate);
             }
